@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from decimal import Decimal
 from typing import Any, Dict, Optional, Tuple
 
@@ -8,11 +9,14 @@ from qwed_tax.numeric import decimal_text, parse_decimal_input
 
 # Prohibited purposes (FEMA Schedule I and LRS restrictions), matched as
 # whole words or phrases in the purpose text, so a word that merely contains
-# one ("EMBRACING", "TERRACING") is not read as "RACING" (#66).
+# one ("EMBRACING", "TERRACING") is not read as "RACING" (#66). Inflections
+# are listed explicitly; "BETTER" is deliberately absent.
 _PROHIBITED_WORDS = frozenset({
-    "GAMBLING", "GAMBLE", "GAMBLES", "BET", "BETS", "BETTING", "WAGER", "WAGERS", "WAGERING",
-    "CASINO", "CASINOS", "LOTTERY", "LOTTERIES", "LOTTO", "RACING", "SWEEPSTAKE", "SWEEPSTAKES",
-    "GAMING", "POKER", "ROULETTE", "JACKPOT",
+    "GAMBLING", "GAMBLE", "GAMBLES", "GAMBLED", "GAMBLER", "GAMBLERS",
+    "BET", "BETS", "BETTING", "BETTED", "BETTOR", "BETTORS",
+    "WAGER", "WAGERS", "WAGERING", "WAGERED",
+    "CASINO", "CASINOS", "LOTTERY", "LOTTERIES", "LOTTO", "LOTTOS", "RACING", "SWEEPSTAKE", "SWEEPSTAKES",
+    "GAMING", "POKER", "ROULETTE", "JACKPOT", "JACKPOTS",
 })
 _PROHIBITED_PHRASES = frozenset({
     ("MARGIN", "TRADING"), ("MARGIN", "CALL"), ("MARGIN", "CALLS"),
@@ -47,7 +51,12 @@ _PURPOSE_CHARS = re.compile(r"[A-Z0-9_]+")
 
 
 def _is_prohibited(purpose: str) -> bool:
-    words = re.findall(r"[A-Z]+", purpose.upper())
+    # Format characters (zero-width space, joiners) are dropped and
+    # compatibility forms folded first, so they cannot hide a prohibited word.
+    # This only widens the prohibited screen; recognising a purpose still
+    # needs plain ASCII.
+    visible = "".join(ch for ch in purpose if unicodedata.category(ch) != "Cf")
+    words = re.findall(r"[A-Z]+", unicodedata.normalize("NFKC", visible).upper())
     pairs = set(zip(words, words[1:]))
     return (
         any(word in _PROHIBITED_WORDS for word in words)
@@ -107,7 +116,7 @@ class RemittanceGuard:
                 "error": "BLOCKED: Financial year usage must be non-negative.",
                 "audit_trace": build_trace(LRS_LIMIT, "NEGATIVE_USAGE", {"financial_year_usage": decimal_text(usage)}),
             }
-        
+
         # 1. Prohibited Transactions Check (Schedule I), on whole words
         prohibited, canonical_purpose = _classify_purpose(purpose)
         purpose_text = purpose if isinstance(purpose, str) else None
@@ -139,9 +148,10 @@ class RemittanceGuard:
                      "BLOCKED: Transaction exceeds LRS limit ($250,000). "
                      f"Remaining: ${decimal_text(limit - usage)}"
                  ),
-                 "audit_trace": build_trace(LRS_LIMIT, "LIMIT_EXCEEDED", {"amount_usd": decimal_text(current_txn), "usage": decimal_text(usage), "limit": decimal_text(limit)}),
+                 "purpose": canonical_purpose,
+                 "audit_trace": build_trace(LRS_LIMIT, "LIMIT_EXCEEDED", {"amount_usd": decimal_text(current_txn), "usage": decimal_text(usage), "limit": decimal_text(limit), "purpose": canonical_purpose}),
              }
-            
+
         return {
             "verified": True,
             "purpose": canonical_purpose,
@@ -204,12 +214,12 @@ class RemittanceGuard:
         """
         amt = parse_decimal_input(amount_inr, "amount_inr")
         threshold = Decimal("700000") # 7 Lakhs exemption
-        
+
         if amt <= threshold:
             return Decimal("0")
-            
+
         taxable_amount = amt - threshold
-        
+
         p = purpose.upper()
         if "EDUCATION" in p:
             rate = Decimal("0.005") if is_loan_funded else Decimal("0.05")
@@ -217,5 +227,5 @@ class RemittanceGuard:
             rate = Decimal("0.05")
         else:
             rate = Decimal("0.20") # New 20% rule for tours/investments (Oct 1 2023)
-            
+
         return taxable_amount * rate

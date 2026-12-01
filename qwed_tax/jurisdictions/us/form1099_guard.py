@@ -33,7 +33,10 @@ class Form1099Guard:
         - ``False``: the amount is below the threshold; ``form`` is None.
         - ``"UNVERIFIABLE"`` (a string, not a bool): the guard cannot answer,
           because no rule is configured for the payment type, or the amount
-          is negative or non-finite. ``form`` is None. Callers must check for
+          is not a ``Decimal`` (for example a float assigned after
+          construction; ``ContractorPayment`` does not validate assignment),
+          or is negative or non-finite. ``form`` is None, and ``reason``
+          names the received type or value. Callers must check for
           this value explicitly; it is truthy, so ``if filing_required:``
           would wrongly read it as "filing required".
         """

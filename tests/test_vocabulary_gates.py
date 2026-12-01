@@ -141,6 +141,41 @@ class TestITCNegativeAmounts:
         assert res["eligible_itc"] == "0"
         assert InputCreditGuard.to_diagnostic(res).status is BLOCKED
 
+    @pytest.mark.parametrize(
+        "amount, tax_paid, field, outcome",
+        [
+            # cubic P1 / CodeAnt: these must not be expanded in fixed-point.
+            ("-1E-1000000000", "1", "amount", "NEGATIVE_AMOUNT"),
+            ("-1E-999999999", "1", "amount", "NEGATIVE_AMOUNT"),
+            ("1000", "-1E-999999999", "tax_paid", "NEGATIVE_AMOUNT"),
+            ("-1E+999999999", "1", "amount", "NEGATIVE_AMOUNT"),
+            # positive values outside the exact range reached decimal_text in
+            # the gift and eligible branches
+            ("1E-999999999", "1", "amount", "OUT_OF_RANGE"),
+            ("1000", "1E+999999999", "tax_paid", "OUT_OF_RANGE"),
+            ("1E+1000", "1", "amount", "OUT_OF_RANGE"),
+            ("0." + "0" * 1000 + "1", "1", "amount", "OUT_OF_RANGE"),
+        ],
+        ids=lambda v: v[:16] if isinstance(v, str) else repr(v),
+    )
+    @pytest.mark.parametrize("category", ["gift to employee", "office supplies"])
+    def test_extreme_values_fail_closed_with_compact_evidence(self, category, amount, tax_paid, field, outcome):
+        res = self.guard.verify_itc_eligibility(category, amount, tax_paid)
+        assert res["verified"] is False
+        assert res["eligible_itc"] == "0"
+        trace = res["audit_trace"]
+        assert trace["rule_id"] == "ITC_INVALID_AMOUNT"
+        assert trace["outcome"] == outcome
+        assert trace["inputs"]["field"] == field
+        assert len(trace["inputs"]["value"]) < 32
+        assert InputCreditGuard.to_diagnostic(res).status is BLOCKED
+
+    @pytest.mark.parametrize("amount", ["9" * 1000, "0." + "0" * 999 + "1"])
+    def test_values_at_the_range_bound_are_still_checked(self, amount):
+        # Just inside the exact range: classified normally, not refused.
+        res = self.guard.verify_itc_eligibility("office supplies", amount, "1")
+        assert res["verified"] is True
+
     def test_negative_check_names_the_field(self):
         assert "tax_paid" in self.guard.verify_itc_eligibility("office supplies", "1000", "-1")["reason"]
         assert "amount" in self.guard.verify_itc_eligibility("office supplies", "-1", "1")["reason"]

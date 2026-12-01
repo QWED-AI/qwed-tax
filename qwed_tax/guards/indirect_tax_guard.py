@@ -6,12 +6,13 @@ from qwed_tax.audit import (
     ITC_BLOCKED_17_5,
     ITC_ELIGIBLE,
     ITC_GIFT_THRESHOLD,
+    ITC_INVALID_AMOUNT,
     ITC_PERSONAL_CONSUMPTION,
     ITC_UNKNOWN_CATEGORY,
     build_trace,
 )
 from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import decimal_text, parse_decimal_input
+from qwed_tax.numeric import decimal_evidence, decimal_text, parse_decimal_input, within_exact_range
 
 
 # Closed vocabulary for expense_category (#66). A category is normalised
@@ -124,17 +125,15 @@ class InputCreditGuard:
             return {"verified": False, "eligible_itc": "0", "reason": str(exc)}
 
         # A negative amount would land in the gift "<= 50,000" branch, and a
-        # negative tax_paid would be echoed as eligible credit (#66).
+        # negative tax_paid would be echoed as eligible credit (#66). A value
+        # outside the exact range is refused before anything formats it in
+        # fixed-point, where "1E-999999999" would expand to gigabytes; the
+        # trace uses decimal_evidence, which stays compact for any value.
         for name, value in (("amount", parsed_amount), ("tax_paid", parsed_tax_paid)):
             if value < 0:
-                return {
-                    "verified": False,
-                    "eligible_itc": "0",
-                    "reason": f"{name} must be a non-negative numeric value.",
-                    "audit_trace": build_trace(
-                        ITC_ELIGIBLE, "NEGATIVE_AMOUNT", {"field": name, "value": decimal_text(value)}
-                    ),
-                }
+                return self._invalid_amount(name, value, "NEGATIVE_AMOUNT", "must be a non-negative numeric value.")
+            if not within_exact_range(value):
+                return self._invalid_amount(name, value, "OUT_OF_RANGE", "is outside the supported numeric range.")
 
         # Gift threshold: gifts of 50,000 INR or less remain eligible; only amounts above that block.
         if normalized_cat == _GIFT:
@@ -203,6 +202,18 @@ class InputCreditGuard:
                 ITC_ELIGIBLE,
                 "ALLOWED",
                 {"expense_category": normalized_cat, "category_match": "eligible_category"},
+            ),
+        }
+
+    @staticmethod
+    def _invalid_amount(name: str, value: Decimal, outcome: str, problem: str) -> Dict[str, Any]:
+        """A negative or out-of-range amount or tax_paid: BLOCKED, never verified."""
+        return {
+            "verified": False,
+            "eligible_itc": "0",
+            "reason": f"{name} {problem}",
+            "audit_trace": build_trace(
+                ITC_INVALID_AMOUNT, outcome, {"field": name, "value": decimal_evidence(value)}
             ),
         }
 

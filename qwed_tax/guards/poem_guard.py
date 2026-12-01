@@ -60,6 +60,11 @@ _INDIA_NAMES = frozenset({"INDIA", "BHARAT"})
 # letters, ligatures) folds as a separate piece, so it cannot glue a letter
 # onto a name it sits next to.
 _SAME_LETTER_TAGS = ("<wide>", "<narrow>", "<font>")
+# Only these characters count as spaces in a location. str.split() would
+# also treat the control characters U+001C-U+001F and Unicode spaces as
+# whitespace, which would let them split a name ("IN" + U+001C + "DIA")
+# without counting as a joining gap.
+_SPACES = re.compile(r"[ \t\n\r\f\v]+")
 _LETTER_RUN = re.compile(r"[A-Z]+")
 # India's ISO 3166 codes, only as the whole text (alpha-2, alpha-3, numeric,
 # or an ISO 3166-2 subdivision such as "IN-MH"), so the word "in" inside a
@@ -122,8 +127,9 @@ class PoEMGuard:
 
         Where key management sits is given by ``key_management_in_india``
         (bool). ``key_management_location`` is free text and is read only for
-        exactly "India" in ASCII (any case, surrounding ASCII whitespace; a
-        no-break space or other non-ASCII character does not count). The
+        exactly "India" in ASCII (any case, surrounding spaces, tabs or line
+        breaks; a no-break space, a control character or other non-ASCII
+        character does not count). The
         boolean is needed only where residency depends on where key
         management sits, that is for a foreign company that fails ABOI; there,
         any other text without the boolean fails closed.
@@ -343,19 +349,35 @@ class PoEMGuard:
             return "invalid"
         if not location.strip():
             return "absent"
-        normalized = " ".join(location.split()).upper()
+        normalized = PoEMGuard._collapse_spaces(location)
         if location.isascii() and normalized == "INDIA":
             return "india"
-        # The conflict check reads both the text as given and a folded form
-        # (see _fold_char), and a mention in either counts. The raw reading
-        # catches ASCII India next to anything non-ASCII; the folded one
-        # catches full-width India, also next to a mark ("India" or full-width
-        # INDIA followed by U+00AA). The exact reading above still needs ASCII.
-        folded = " ".join("".join(PoEMGuard._fold_char(ch) for ch in location).split()).upper()
-        for text in (normalized, folded):
-            if PoEMGuard._names_india(text) or _INDIA_CODE_TEXT.fullmatch(text):
-                return "mentions_india"
+        # The conflict check reads the text three ways, and a mention in any
+        # of them counts: as given (ASCII India next to anything non-ASCII);
+        # folded character by character, so a mark stays apart from a name
+        # (full-width INDIA followed by U+00AA, see _fold_char); and NFKC on
+        # the whole string with every dash read as "-", so a code written with
+        # compatibility characters or another dash stays whole ("IN" + small
+        # hyphen U+FE63 or hyphen U+2010 + "MH" is IN-MH). The exact reading
+        # above still needs ASCII.
+        readings = (
+            normalized,
+            PoEMGuard._collapse_spaces("".join(PoEMGuard._fold_char(ch) for ch in location)),
+            PoEMGuard._collapse_spaces(
+                "".join(
+                    "-" if unicodedata.category(ch) == "Pd" else ch
+                    for ch in unicodedata.normalize("NFKC", location)
+                )
+            ),
+        )
+        if any(PoEMGuard._names_india(text) or _INDIA_CODE_TEXT.fullmatch(text) for text in readings):
+            return "mentions_india"
         return "other"
+
+    @staticmethod
+    def _collapse_spaces(text: str) -> str:
+        """Upper-cased text with runs of ASCII whitespace as one space, trimmed."""
+        return _SPACES.sub(" ", text).strip(" ").upper()
 
     @staticmethod
     def _fold_char(ch: str) -> str:
@@ -387,7 +409,7 @@ class PoEMGuard:
         for match in _LETTER_RUN.finditer(normalized):
             run = match.group()
             joins = previous_end >= 0 and (
-                bool(normalized[previous_end:match.start()].strip())
+                bool(normalized[previous_end:match.start()].replace(" ", ""))
                 or previous_single
                 or len(run) == 1
             )

@@ -1775,6 +1775,39 @@ class TestPoEMReviewRound4:
         assert res["verified"] is False
         assert "names India" in res["reason"]
 
+    @pytest.mark.parametrize(
+        "location",
+        ["IN\x1cDIA", "I\x1dN\x1eD\x1fI\x1fA", "BHA\x1cRAT", "Pune,\x1fIN\x1cDIA", "IN\u00a0DIA",
+         "IN\u3000DIA"],
+        ids=["x1c", "x1d-x1f", "bharat x1c", "pune", "nbsp", "ideographic space"],
+    )
+    def test_control_and_unicode_spaces_join_like_punctuation(self, location):
+        # Sentry: str.split() read U+001C-U+001F (and Unicode spaces) as
+        # whitespace, so "IN" + U+001C + "DIA" was two words and slipped past.
+        res, _ = _shell(key_management_location=location, key_management_in_india=False,
+                        claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    @pytest.mark.parametrize(
+        "location",
+        ["IN\ufe63MH", "\uff29\uff2e\uff0d\uff2d\uff28", "\uff29\uff2e\uff24", "\uff29\uff2e", "\uff13\uff15\uff16",
+         "IN\u2010MH"],
+        ids=["small hyphen", "full-width IN-MH", "full-width IND", "full-width IN", "full-width 356", "unicode hyphen"],
+    )
+    def test_codes_written_with_compatibility_characters_conflict(self, location):
+        # Devin: folding put spaces inside "IN" + small hyphen + "MH", so the
+        # whole-location code match failed. NFKC on the whole string is read too.
+        res, _ = _shell(key_management_location=location, key_management_in_india=False,
+                        claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    def test_control_character_padding_is_not_exact_india(self):
+        # Only spaces, tabs and line breaks count as padding for exact India.
+        res, _ = _shell(key_management_location="India\x1c", claimed_residency="RESIDENT")
+        assert res["verified"] is False
+
     def test_a_longer_full_width_word_is_not_india(self):
         # Full-width letters are part of their word: full-width INDIAA is not
         # India, just as ASCII "Indiaa" is not.

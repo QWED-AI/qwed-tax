@@ -98,9 +98,8 @@ def test_unrecognised_purposes_fail_closed(purpose):
 
 @pytest.mark.parametrize(
     "amount, usage, field",
-    [("1E-999999999", "0", "amount_usd"), ("-1E-999999999", "0", "amount_usd"),
-     ("1000", "1E-999999999", "financial_year_usage"), ("1E+1000", "0", "amount_usd"),
-     ("0." + "0" * 1000 + "1", "0", "amount_usd")],
+    [("1E-999999999", "0", "amount_usd"), ("1000", "1E-999999999", "financial_year_usage"),
+     ("1E+1000", "0", "amount_usd"), ("0." + "0" * 1000 + "1", "0", "amount_usd")],
     ids=lambda v: v[:16],
 )
 def test_out_of_range_amounts_fail_closed_with_compact_evidence(amount, usage, field):
@@ -113,10 +112,63 @@ def test_out_of_range_amounts_fail_closed_with_compact_evidence(amount, usage, f
     assert diag.status is TaxDiagnosticStatus.BLOCKED
 
 
-@pytest.mark.parametrize("amount", ["0." + "0" * 999 + "1", "1000"])
-def test_amounts_at_the_range_bound_are_still_checked(amount):
+@pytest.mark.parametrize(
+    "amount, usage, outcome",
+    [("-1E-999999999", "0", "NEGATIVE_AMOUNT"), ("1000", "-1E-999999999", "NEGATIVE_USAGE")],
+    ids=lambda v: v[:16],
+)
+def test_negative_extremes_are_traced_compactly(amount, usage, outcome):
+    res, diag = _check("education", amount=amount, usage=usage)
+    assert res["audit_trace"]["outcome"] == outcome
+    assert len(str(res)) < 1000
+    assert diag.status is TaxDiagnosticStatus.BLOCKED
+
+
+@pytest.mark.parametrize(
+    "amount, outcome",
+    # Just inside each side of the exact range (cubic): adjusted exponent 999,
+    # and exactly 1000 decimal places.
+    [("0." + "0" * 999 + "1", "WITHIN_LIMIT"), ("1E+999", "LIMIT_EXCEEDED")],
+    ids=["1000 decimal places", "1E+999"],
+)
+def test_amounts_at_the_range_bound_are_still_checked(amount, outcome):
     res, _ = _check("education", amount=amount)
-    assert res["verified"] is True
+    assert res["audit_trace"]["outcome"] == outcome
+
+
+@pytest.mark.parametrize("purpose, outcome", [("casino", "PROHIBITED"), ("holiday fun", "UNKNOWN_PURPOSE")])
+def test_purpose_outcome_takes_precedence_over_out_of_range_amount(purpose, outcome):
+    # cubic: a prohibited purpose keeps its FEMA Schedule I trace.
+    res, _ = _check(purpose, amount="1E-999999999")
+    assert res["audit_trace"]["outcome"] == outcome
+
+
+@pytest.mark.parametrize(
+    "amount, usage, outcome",
+    [
+        # In the default 28-digit context these sums rounded back to 250000
+        # and passed (Sentry, cubic).
+        ("1E-30", "250000", "LIMIT_EXCEEDED"),
+        ("0." + "0" * 33 + "2", "249999." + "9" * 35, "LIMIT_EXCEEDED"),
+        # Exactly at the limit still passes.
+        ("0." + "0" * 34 + "1", "249999." + "9" * 35, "WITHIN_LIMIT"),
+        ("0", "250000", "WITHIN_LIMIT"),
+        # The headroom (250000 - usage) would need 1006 digits; the sum does not.
+        ("0", "0." + "0" * 999 + "1", "WITHIN_LIMIT"),
+        ("1E+6", "1E+3", "LIMIT_EXCEEDED"),
+        # Here the sum itself needs 1006 digits, so it fails closed.
+        ("250000", "0." + "0" * 999 + "1", "INEXACT"),
+        # A sum that needs more than 1000 digits cannot be computed exactly.
+        ("9E+999", "1E-1000", "INEXACT"),
+    ],
+    ids=lambda v: v[:16],
+)
+def test_limit_sum_is_exact(amount, usage, outcome):
+    res, diag = _check("education", amount=amount, usage=usage)
+    assert res["audit_trace"]["outcome"] == outcome
+    assert res["verified"] is (outcome == "WITHIN_LIMIT")
+    if outcome == "INEXACT":
+        assert diag.status is TaxDiagnosticStatus.BLOCKED
 
 
 def test_prohibited_word_inside_a_recognised_looking_text_still_blocks():

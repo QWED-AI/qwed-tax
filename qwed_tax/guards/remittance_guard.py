@@ -5,7 +5,14 @@ from typing import Any, Dict, Optional, Tuple
 
 from qwed_tax.audit import FEMA_SCHEDULE_I, LRS_LIMIT, build_trace
 from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import decimal_evidence, decimal_text, parse_decimal_input, within_exact_range
+from qwed_tax.numeric import (
+    INEXACT_ARITHMETIC_MESSAGE,
+    decimal_evidence,
+    decimal_text,
+    exact_arithmetic,
+    parse_decimal_input,
+    within_exact_range,
+)
 
 # Prohibited purposes (FEMA Schedule I and LRS restrictions), matched as
 # whole words or phrases in the purpose text, so a word that merely contains
@@ -106,27 +113,17 @@ class RemittanceGuard:
                 "audit_trace": build_trace(LRS_LIMIT, "INVALID_INPUT", {"amount_usd": str(amount_usd), "financial_year_usage": str(financial_year_usage)}),
             }
 
-        # Values outside the exact range are refused before anything formats
-        # them in fixed-point, where "1E-999999999" would expand to gigabytes.
-        for name, value in (("amount_usd", current_txn), ("financial_year_usage", usage)):
-            if not within_exact_range(value):
-                return {
-                    "verified": False,
-                    "error": f"BLOCKED: {name} is outside the supported numeric range.",
-                    "audit_trace": build_trace(LRS_LIMIT, "OUT_OF_RANGE", {"field": name, "value": decimal_evidence(value)}),
-                }
-
         if current_txn < 0:
             return {
                 "verified": False,
                 "error": "BLOCKED: Remittance amount must be non-negative.",
-                "audit_trace": build_trace(LRS_LIMIT, "NEGATIVE_AMOUNT", {"amount_usd": decimal_text(current_txn)}),
+                "audit_trace": build_trace(LRS_LIMIT, "NEGATIVE_AMOUNT", {"amount_usd": decimal_evidence(current_txn)}),
             }
         if usage < 0:
             return {
                 "verified": False,
                 "error": "BLOCKED: Financial year usage must be non-negative.",
-                "audit_trace": build_trace(LRS_LIMIT, "NEGATIVE_USAGE", {"financial_year_usage": decimal_text(usage)}),
+                "audit_trace": build_trace(LRS_LIMIT, "NEGATIVE_USAGE", {"financial_year_usage": decimal_evidence(usage)}),
             }
 
         # 1. Prohibited Transactions Check (Schedule I), on whole words
@@ -152,13 +149,40 @@ class RemittanceGuard:
                 "audit_trace": build_trace(LRS_LIMIT, "UNKNOWN_PURPOSE", {"purpose": purpose_text}),
             }
 
-        # 3. Limit Check
-        if (usage + current_txn) > limit:
-             return {
+        # Values outside the exact range are refused before the limit path
+        # formats them in fixed-point, where "1E-999999999" would expand to gigabytes.
+        for name, value in (("amount_usd", current_txn), ("financial_year_usage", usage)):
+            if not within_exact_range(value):
+                return {
+                    "verified": False,
+                    "error": f"BLOCKED: {name} is outside the supported numeric range.",
+                    "audit_trace": build_trace(LRS_LIMIT, "OUT_OF_RANGE", {"field": name, "value": decimal_evidence(value)}),
+                }
+
+        # 3. Limit Check, in exact arithmetic: in the default 28-digit context
+        # usage 250000 plus an amount of 1E-30 rounds back to 250000 and passes.
+        try:
+            with exact_arithmetic():
+                total = usage + current_txn
+        except ValueError:
+            return {
+                "verified": False,
+                "error": f"BLOCKED: {INEXACT_ARITHMETIC_MESSAGE}",
+                "audit_trace": build_trace(LRS_LIMIT, "INEXACT", {"amount_usd": decimal_evidence(current_txn), "usage": decimal_evidence(usage)}),
+            }
+        if total > limit:
+            # Only the message needs the remaining headroom; if it cannot be
+            # computed exactly the result is still LIMIT_EXCEEDED.
+            try:
+                with exact_arithmetic():
+                    remaining_text = "$" + decimal_text(limit - usage)
+            except ValueError:
+                remaining_text = "not computable exactly"
+            return {
                 "verified": False,
                  "error": (
                      "BLOCKED: Transaction exceeds LRS limit ($250,000). "
-                     f"Remaining: ${decimal_text(limit - usage)}"
+                     f"Remaining: {remaining_text}"
                  ),
                  "purpose": canonical_purpose,
                  "audit_trace": build_trace(LRS_LIMIT, "LIMIT_EXCEEDED", {"amount_usd": decimal_text(current_txn), "usage": decimal_text(usage), "limit": decimal_text(limit), "purpose": canonical_purpose}),

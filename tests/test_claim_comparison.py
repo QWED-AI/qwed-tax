@@ -1694,7 +1694,9 @@ class TestPoEMReviewRound4:
         "location",
         ["Board meets in DIA, Denver", "board meets in dia", "Key managers in Diamond Bay", "Main IN DIA office",
          # Unicode spaces are spaces (Devin)
-         "Board meets in\u00a0DIA, Denver", "board meets in\u3000dia", "Main IN\u2009DIA office"],
+         "Board meets in\u00a0DIA, Denver", "board meets in\u3000dia", "Main IN\u2009DIA office",
+         # a part that is more than a split name stays prose
+         "Board meets in DIA", "Unit 356, Singapore", "Indianapolis, IN DIANA"],
     )
     def test_spaced_multi_letter_words_do_not_name_india(self, location):
         res, diag = _shell(key_management_location=location, key_management_in_india=False,
@@ -1803,6 +1805,21 @@ class TestPoEMReviewRound4:
     def test_codes_written_with_compatibility_characters_conflict(self, location):
         # Devin: folding put spaces inside "IN" + small hyphen + "MH", so the
         # whole-location code match failed. NFKC on the whole string is read too.
+        res, _ = _shell(key_management_location=location, key_management_in_india=False,
+                        claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    @pytest.mark.parametrize(
+        "location",
+        ["IN DIA", "IN\u00a0DIA", "Pune, IN\u00a0DIA", "Pune, IN DIA", "BHA RAT", "Mumbai (IN DIA)",
+         "Pune; IN DIA; HQ", "Pune, IN", "Pune / IND", "Pune, IN - MH", "Pune, 3 5 6"],
+        ids=lambda v: v.encode("unicode_escape").decode()[:20],
+    )
+    def test_a_part_that_is_only_a_split_name_or_code_conflicts(self, location):
+        # Devin: two multi-letter runs across a space do not join in prose,
+        # but a whole location or part that spells India without its spaces
+        # is ambiguous and must not let a false flag verify.
         res, _ = _shell(key_management_location=location, key_management_in_india=False,
                         claimed_residency="NON_RESIDENT")
         assert res["verified"] is False

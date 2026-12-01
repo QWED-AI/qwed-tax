@@ -76,6 +76,9 @@ _LETTER_RUN = re.compile(r"[A-Z]+")
 # or an ISO 3166-2 subdivision such as "IN-MH"), so the word "in" inside a
 # sentence is not read as India.
 _INDIA_CODE_TEXT = re.compile(r"IN|IND|356|IN-[A-Z]{2}")
+# A location's parts, for the whole-part check: a part that spells an India
+# name or code once its spaces are removed ("Pune, IN DIA") names India.
+_PART_SEPARATORS = re.compile(r"[,;/|()\[\]]")
 
 _LOCATION_NEEDS_FLAG = (
     "Provide key_management_in_india (true or false). key_management_location is free "
@@ -376,14 +379,31 @@ class PoEMGuard:
                 )
             ),
         )
-        if any(PoEMGuard._names_india(text) or _INDIA_CODE_TEXT.fullmatch(text) for text in readings):
+        if any(PoEMGuard._names_india(text) or PoEMGuard._part_is_india(text) for text in readings):
             return "mentions_india"
         return "other"
 
     @staticmethod
     def _collapse_spaces(text: str) -> str:
-        """Upper-cased text with runs of ASCII whitespace as one space, trimmed."""
+        """Upper-cased text with runs of spaces (see _SPACES: ASCII space, tab
+        and line breaks, and Unicode space and line separators) as one space,
+        trimmed. Control characters are kept."""
         return _SPACES.sub(" ", text).strip(" ").upper()
+
+    @staticmethod
+    def _part_is_india(text: str) -> bool:
+        """True when the whole location, or a part of it between commas,
+        semicolons, slashes or brackets, spells an India name or code once
+        its spaces are removed ("IN DIA", "Pune, IN DIA", "Pune, IN").
+
+        Prose keeps spaces as word boundaries ("Board meets in DIA, Denver"
+        has the parts BOARDMEETSINDIA and DENVER), but a part that is only a
+        split country name or code is ambiguous, so it counts as a mention.
+        """
+        return any(
+            part.replace(" ", "") in _INDIA_NAMES or _INDIA_CODE_TEXT.fullmatch(part.replace(" ", ""))
+            for part in _PART_SEPARATORS.split(text)
+        )
 
     @staticmethod
     def _fold_char(ch: str) -> str:
@@ -403,7 +423,9 @@ class PoEMGuard:
         the gap between them holds a non-space character ("I.N.D.I.A",
         "IN-DIA") or at least one of them is a single letter ("I N D I A",
         "I N D IA"). Two multi-letter words separated only by spaces do not
-        join, so "Board meets in DIA, Denver" does not name India. A match starts and ends on run
+        join here, so "Board meets in DIA, Denver" does not name India; a
+        part that is only a split name ("Pune, IN DIA") is caught by
+        _part_is_india instead. A match starts and ends on run
         boundaries, so "Indiana" and "Mumbaiindia" do not match. The scan
         keeps only the last few joined runs, so it is linear in time and
         constant in memory.

@@ -72,14 +72,17 @@ _SPACES = re.compile(
 # Unicode dash punctuation: minus signs, which are maths symbols.
 _CODE_DASHES = frozenset("\u2212\u02d7\u2796\u2043")
 _LETTER_RUN = re.compile(r"[A-Z]+")
-# India's ISO 3166 codes, only as the whole text (alpha-2, alpha-3, numeric,
-# or an ISO 3166-2 subdivision such as "IN-MH"), so the word "in" inside a
-# sentence is not read as India.
+# India's ISO 3166 codes (alpha-2, alpha-3, numeric, or an ISO 3166-2
+# subdivision such as "IN-MH"), matched with spaces removed. IN, IND and 356
+# count only as the whole location, so the word "in" inside a sentence, the
+# state in "Indianapolis, IN, USA" or the street number in "356, Orchard
+# Road" is not read as India. A subdivision code (IN-XX) is distinctive, so
+# it also counts as one part of a location ("Pune, IN-MH").
 _INDIA_CODE_TEXT = re.compile(r"IN|IND|356|IN-[A-Z]{2}")
+_INDIA_SUBDIVISION = re.compile(r"IN-[A-Z]{2}")
 # A location's parts, for the whole-part check: a part that spells India or
-# Bharat once its spaces are removed ("Pune, IN DIA") names India. Codes
-# count only as the whole location, since a part such as "IN" or "356" is
-# often a state or street number ("Indianapolis, IN, USA").
+# Bharat, or an India subdivision code, once its spaces are removed
+# ("Pune, IN DIA", "Pune, IN - MH") names India.
 _PART_SEPARATORS = re.compile(r"[,;/|()\[\]]")
 
 _LOCATION_NEEDS_FLAG = (
@@ -363,16 +366,17 @@ class PoEMGuard:
         normalized = PoEMGuard._collapse_spaces(location)
         if location.isascii() and normalized == "INDIA":
             return "india"
-        # The conflict check reads the text three ways, and a mention in any
-        # of them counts: as given (ASCII India next to anything non-ASCII);
-        # folded character by character, so a mark stays apart from a name
-        # (full-width INDIA followed by U+00AA, see _fold_char); and NFKC on
-        # the whole string with every dash read as "-", so a code written with
-        # compatibility characters or another dash stays whole ("IN" + small
-        # hyphen U+FE63 or hyphen U+2010 + "MH" is IN-MH). The exact reading
-        # above still needs ASCII.
+        # The conflict check reads the text two ways, and a mention in either
+        # counts. Folded character by character (see _fold_char): same-letter
+        # shapes such as full-width join their word, so "India" + full-width
+        # "napolis" is INDIANAPOLIS, while any other compatibility character
+        # stays apart, so "India" or full-width INDIA followed by U+00AA is
+        # still INDIA; other non-ASCII characters (Cyrillic, controls) are kept
+        # and separate letter runs. And NFKC on the whole string with every
+        # dash read as "-", so a code written with compatibility characters or
+        # another dash stays whole ("IN" + small hyphen U+FE63 or hyphen U+2010
+        # + "MH" is IN-MH). The exact reading above still needs ASCII.
         readings = (
-            normalized,
             PoEMGuard._collapse_spaces("".join(PoEMGuard._fold_char(ch) for ch in location)),
             PoEMGuard._collapse_spaces(
                 "".join(
@@ -382,7 +386,9 @@ class PoEMGuard:
             ),
         )
         if any(
-            PoEMGuard._names_india(text) or PoEMGuard._part_is_india(text) or _INDIA_CODE_TEXT.fullmatch(text)
+            PoEMGuard._names_india(text)
+            or PoEMGuard._part_is_india(text)
+            or _INDIA_CODE_TEXT.fullmatch(text.replace(" ", ""))
             for text in readings
         ):
             return "mentions_india"
@@ -398,16 +404,22 @@ class PoEMGuard:
     @staticmethod
     def _part_is_india(text: str) -> bool:
         """True when the whole location, or a part of it between commas,
-        semicolons, slashes or brackets, spells INDIA or BHARAT once its
-        spaces are removed ("IN DIA", "Pune, IN DIA").
+        semicolons, slashes or brackets, spells INDIA or BHARAT, or an India
+        subdivision code, once its spaces are removed ("IN DIA",
+        "Pune, IN DIA", "Pune, IN - MH").
 
         Prose keeps spaces as word boundaries ("Board meets in DIA, Denver"
         has the parts BOARDMEETSINDIA and DENVER), but a part that is only a
-        split country name is ambiguous, so it counts as a mention. Country
-        codes are not matched per part: "IN" in "Indianapolis, IN, USA" is
-        Indiana, and "356" in "356, Orchard Road" is a street number.
+        split country name is ambiguous, so it counts as a mention. The short
+        codes IN, IND and 356 are not matched per part: "IN" in
+        "Indianapolis, IN, USA" is Indiana, and "356" in "356, Orchard Road"
+        is a street number.
         """
-        return any(part.replace(" ", "") in _INDIA_NAMES for part in _PART_SEPARATORS.split(text))
+        for part in _PART_SEPARATORS.split(text):
+            squeezed = part.replace(" ", "")
+            if squeezed in _INDIA_NAMES or _INDIA_SUBDIVISION.fullmatch(squeezed):
+                return True
+        return False
 
     @staticmethod
     def _fold_char(ch: str) -> str:

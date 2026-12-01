@@ -1698,7 +1698,9 @@ class TestPoEMReviewRound4:
          # a part that is more than a split name stays prose
          "Board meets in DIA", "Unit 356, Singapore", "Indianapolis, IN DIANA",
          # a code inside a part is a state or street number, not India (Devin)
-         "Indianapolis, IN, USA", "356, Orchard Road, Singapore", "Fort Wayne (IN), USA", "Gary; IN; 46402"],
+         "Indianapolis, IN, USA", "356, Orchard Road, Singapore", "Fort Wayne (IN), USA", "Gary; IN; 46402",
+         # a full-width letter stays in its word (CodeRabbit)
+         "India\uff4e\uff41\uff50\uff4f\uff4c\uff49\uff53, IN, USA", "\uff29ndianapolis"],
     )
     def test_spaced_multi_letter_words_do_not_name_india(self, location):
         res, diag = _shell(key_management_location=location, key_management_in_india=False,
@@ -1815,7 +1817,10 @@ class TestPoEMReviewRound4:
     @pytest.mark.parametrize(
         "location",
         ["IN DIA", "IN\u00a0DIA", "Pune, IN\u00a0DIA", "Pune, IN DIA", "BHA RAT", "Mumbai (IN DIA)",
-         "Pune; IN DIA; HQ", "Pune / BHA RAT"],
+         "Pune; IN DIA; HQ", "Pune / BHA RAT",
+         # whole-location codes with spaces, and subdivision codes in a part (Devin, cubic)
+         "IN - MH", "IN \u2212 MH", "3 5 6", "I N D", "IN\u00a0-\u00a0MH", "Pune, IN-MH", "Pune, IN - MH",
+         "Mumbai (IN-MH)", "Pune; in-mh"],
         ids=lambda v: v.encode("unicode_escape").decode()[:20],
     )
     def test_a_part_that_is_only_a_split_name_or_code_conflicts(self, location):

@@ -161,6 +161,26 @@ class TDSGuard:
         return result
 
     @staticmethod
+    def _claim_failure(result: Dict[str, Any], audit_trace: Any) -> Optional[str]:
+        """Why a verified=True result does not hold up, or None."""
+        if not trace_constraint_id(audit_trace, ""):
+            return "Audit trace is missing or names no rule."
+        inputs = trace_inputs(audit_trace)
+        if not (
+            is_valid_claimed_amount(result.get("claimed_deduction"))
+            and is_valid_claimed_amount(inputs.get("claimed_deduction"))
+        ):
+            return "Claimed deduction is not a valid claim."
+        if not same_decimal_values((
+            result.get("claimed_deduction"),
+            result.get("deduction"),
+            inputs.get("claimed_deduction"),
+            inputs.get("deduction"),
+        )):
+            return "Claimed deduction does not match the computed deduction."
+        return None
+
+    @staticmethod
     def to_diagnostic(result: Dict[str, Any]) -> TaxDiagnosticResult:
         """Convert a legacy calculate_deduction() dict to TaxDiagnosticResult.
 
@@ -210,28 +230,17 @@ class TDSGuard:
                 },
             )
 
-        inputs = trace_inputs(audit_trace)
-        if not (
-            trace_constraint_id(audit_trace, "")
-            and is_valid_claimed_amount(result.get("claimed_deduction"))
-            and is_valid_claimed_amount(inputs.get("claimed_deduction"))
-            and same_decimal_values((
-                result.get("claimed_deduction"),
-                result.get("deduction"),
-                inputs.get("claimed_deduction"),
-                inputs.get("deduction"),
-            ))
-        ):
-            # A hand-edited dict must not pass: the claim must be a valid
-            # claim (as calculate_deduction() parses it) and equal the computed
-            # deduction in the result and the hashed trace, which must name
-            # its rule.
+        # A hand-edited dict must not pass: the trace must name its rule, and
+        # the claim must be a valid claim (as calculate_deduction() parses it)
+        # equal to the computed deduction in the result and the hashed trace.
+        failure = TDSGuard._claim_failure(result, audit_trace)
+        if failure is not None:
             return TaxDiagnosticResult.blocked(
                 agent_message="Tax deduction verification could not be completed.",
                 developer_fields={
                     "constraint_id": trace_constraint_id(audit_trace, "TDS_UNKNOWN"),
                     "audit_trace": audit_trace,
-                    "error": "Claimed deduction does not match the computed deduction.",
+                    "error": failure,
                 },
             )
 

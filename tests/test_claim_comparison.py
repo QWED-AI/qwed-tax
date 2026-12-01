@@ -471,7 +471,8 @@ class TestTDSClaim:
         assert res["error"] == f"{field} is out of the supported range."
 
     def test_inexact_arithmetic_fails_closed(self):
-        # In range, but 30000.x + ytd needs more than 1000 significant digits.
+        # In range, but the exact sum of 1E+990 and 1E-991 needs more than
+        # 1000 significant digits.
         res = self.guard.calculate_deduction(
             "PROFESSIONAL_FEES", "1" + "0" * 990, "0." + "0" * 990 + "1", claimed_deduction="0"
         )

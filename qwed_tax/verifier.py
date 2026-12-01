@@ -191,7 +191,9 @@ class TaxPreFlight:
 
         dispatch_error = self._dispatch_error(canonical_action)
         if dispatch_error is not None:
-            return self._blocked_report(dispatch_error, action=canonical_action)
+            blocked = self._blocked_report(dispatch_error, action=canonical_action)
+            blocked["checks_not_run"] = self._compute_checks_not_run(canonical_action, [])
+            return blocked
 
         report = {
             "allowed": True,

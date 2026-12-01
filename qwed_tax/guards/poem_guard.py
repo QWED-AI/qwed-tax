@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from decimal import (
     ROUND_HALF_EVEN,
     ROUND_HALF_UP,
@@ -158,7 +159,13 @@ class PoEMGuard:
                 },
                 POEM_SECTION_6_3,
                 "DOMESTIC_COMPANY",
-                {"company_name": self._trace_text(company_name), "residency": "RESIDENT"},
+                {
+                    "company_name": company_name,
+                    "residency": "RESIDENT",
+                    # Checked above, so the proof binds them too.
+                    "key_management_location": self._trace_text(key_management_location),
+                    "key_management_in_india": key_management_in_india,
+                },
                 claimed_residency,
             )
 
@@ -330,7 +337,10 @@ class PoEMGuard:
             return "invalid"
         if not location.strip():
             return "absent"
-        normalized = " ".join(location.split()).upper()
+        # NFKC folds full-width and other compatibility forms, so they cannot
+        # hide India from the conflict check. The exact reading below still
+        # needs the original text to be ASCII.
+        normalized = " ".join(unicodedata.normalize("NFKC", location).split()).upper()
         if location.isascii() and normalized == "INDIA":
             return "india"
         if PoEMGuard._names_india(normalized) or _INDIA_CODE_TEXT.fullmatch(normalized):
@@ -343,9 +353,9 @@ class PoEMGuard:
 
         A run is a maximal stretch of A-Z. Two neighbouring runs join when
         the gap between them holds a non-space character ("I.N.D.I.A",
-        "IN-DIA") or both are single letters ("I N D I A"). Multi-letter
-        words separated only by spaces do not join, so "Board meets in DIA,
-        Denver" does not name India. A match starts and ends on run
+        "IN-DIA") or at least one of them is a single letter ("I N D I A",
+        "I N D IA"). Two multi-letter words separated only by spaces do not
+        join, so "Board meets in DIA, Denver" does not name India. A match starts and ends on run
         boundaries, so "Indiana" and "Mumbaiindia" do not match. The scan
         keeps only the last few joined runs, so it is linear in time and
         constant in memory.
@@ -358,7 +368,8 @@ class PoEMGuard:
             run = match.group()
             joins = previous_end >= 0 and (
                 bool(normalized[previous_end:match.start()].strip())
-                or (previous_single and len(run) == 1)
+                or previous_single
+                or len(run) == 1
             )
             chain = (chain + [run])[-longest:] if joins else [run]
             previous_end, previous_single = match.end(), len(run) == 1

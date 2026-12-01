@@ -1703,7 +1703,12 @@ class TestPoEMReviewRound4:
     @pytest.mark.parametrize(
         "location",
         ["I N D I A", "I.N.D.I.A", "I. N. D. I. A.", "IN-DIA", "IN.DIA", "Mumbai,India", "B H A R A T",
-         "Pune - I N D I A"],
+         "Pune - I N D I A",
+         # a two-letter chunk next to a single letter still joins (Devin)
+         "Pune, I N D IA", "IN D I A", "I ND I A", "INDI A", "B HARAT",
+         # compatibility forms fold first (Sentry)
+         "\uff29\uff2e\uff24\uff29\uff21", "Mumbai, \uff29ndia"],
+        ids=lambda v: v.encode("unicode_escape").decode()[:20],
     )
     def test_split_spellings_of_india_still_conflict(self, location):
         res, _ = _shell(key_management_location=location, key_management_in_india=False,
@@ -1739,6 +1744,22 @@ class TestPoEMReviewRound4:
         res, _ = _poem(is_foreign_incorp=foreign, company_name=name, claimed_residency="RESIDENT")
         assert res["verified"] is False
         assert "company_name must be text" in res["reason"]
+
+    def test_full_width_india_with_flag_true_is_resident(self):
+        res, diag = _shell(key_management_location="\uff29\uff2e\uff24\uff29\uff21", key_management_in_india=True,
+                           claimed_residency="RESIDENT")
+        assert diag.status is VERIFIED
+
+    def test_domestic_proof_binds_the_location_inputs(self):
+        # Devin: the domestic trace checked both location fields but recorded
+        # neither, so different inputs shared one proof.
+        first = _poem(is_foreign_incorp=False, key_management_location="Singapore", key_management_in_india=False,
+                      claimed_residency="RESIDENT")[0]
+        second = _poem(is_foreign_incorp=False, key_management_location="London", key_management_in_india=False,
+                       claimed_residency="RESIDENT")[0]
+        assert first["audit_trace"]["inputs"]["key_management_location"] == "Singapore"
+        assert first["audit_trace"]["inputs"]["key_management_in_india"] is False
+        assert PoEMGuard.to_diagnostic(first).proof_ref != PoEMGuard.to_diagnostic(second).proof_ref
 
     def test_distinct_domestic_names_give_distinct_proofs(self):
         a = PoEMGuard.to_diagnostic(_poem(is_foreign_incorp=False, company_name="A Ltd", claimed_residency="RESIDENT")[0])

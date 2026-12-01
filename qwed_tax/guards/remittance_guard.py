@@ -1,9 +1,76 @@
+import re
 from decimal import Decimal
-from typing import Any, Dict
+from typing import Any, Dict, Optional, Tuple
 
 from qwed_tax.audit import FEMA_SCHEDULE_I, LRS_LIMIT, build_trace
 from qwed_tax.diagnostics import TaxDiagnosticResult
 from qwed_tax.numeric import decimal_text, parse_decimal_input
+
+# Prohibited purposes (FEMA Schedule I and LRS restrictions), matched as
+# whole words or phrases in the purpose text, so a word that merely contains
+# one ("EMBRACING", "TERRACING") is not read as "RACING" (#66).
+_PROHIBITED_WORDS = frozenset({
+    "GAMBLING", "GAMBLE", "GAMBLES", "BET", "BETS", "BETTING", "WAGER", "WAGERS", "WAGERING",
+    "CASINO", "CASINOS", "LOTTERY", "LOTTERIES", "LOTTO", "RACING", "SWEEPSTAKE", "SWEEPSTAKES",
+    "GAMING", "POKER", "ROULETTE", "JACKPOT",
+})
+_PROHIBITED_PHRASES = frozenset({
+    ("MARGIN", "TRADING"), ("MARGIN", "CALL"), ("MARGIN", "CALLS"),
+    ("FOOTBALL", "POOL"), ("FOOTBALL", "POOLS"),
+    ("BANNED", "MAGAZINE"), ("BANNED", "MAGAZINES"), ("PROSCRIBED", "MAGAZINE"), ("PROSCRIBED", "MAGAZINES"),
+    ("FOREX", "TRADING"), ("HORSE", "RACE"), ("HORSE", "RACES"),
+})
+# The same phrases glued into one word ("MARGINTRADING"). Other glued text
+# is not a recognised purpose either, so it fails closed as unknown.
+_PROHIBITED_GLUED = frozenset("".join(phrase) for phrase in _PROHIBITED_PHRASES) | frozenset(
+    {"ONLINEGAMBLING", "ONLINEGAMING", "ONLINEBETTING", "SPORTSBETTING"}
+)
+
+# Recognised LRS purposes (closed vocabulary): the whole normalised purpose
+# must be one of these. Free text is not classified, so anything else is
+# UNKNOWN_PURPOSE and fails closed (#66, #87).
+_PURPOSES: Dict[str, str] = {
+    "EDUCATION": "EDUCATION", "STUDIES": "EDUCATION", "STUDY_ABROAD": "EDUCATION", "TUITION": "EDUCATION",
+    "MEDICAL": "MEDICAL_TREATMENT", "MEDICAL_TREATMENT": "MEDICAL_TREATMENT",
+    "TRAVEL": "TRAVEL", "PRIVATE_VISIT": "TRAVEL", "TOURISM": "TRAVEL",
+    "BUSINESS_TRAVEL": "BUSINESS_TRAVEL", "BUSINESS_TRIP": "BUSINESS_TRAVEL",
+    "TOUR_PACKAGE": "TOUR_PACKAGE", "OVERSEAS_TOUR_PACKAGE": "TOUR_PACKAGE",
+    "GIFT": "GIFT", "DONATION": "DONATION",
+    "MAINTENANCE_OF_RELATIVES": "MAINTENANCE_OF_RELATIVES", "FAMILY_MAINTENANCE": "MAINTENANCE_OF_RELATIVES",
+    "EMIGRATION": "EMIGRATION", "EMPLOYMENT": "EMPLOYMENT",
+    "INVESTMENT": "INVESTMENT", "OVERSEAS_INVESTMENT": "INVESTMENT", "EQUITY_INVESTMENT": "INVESTMENT",
+    "DEBT_INVESTMENT": "INVESTMENT", "MUTUAL_FUNDS": "INVESTMENT",
+    "PROPERTY_PURCHASE": "PROPERTY_PURCHASE", "IMMOVABLE_PROPERTY": "PROPERTY_PURCHASE",
+}
+_SEPARATORS = re.compile(r"[\s_-]+")
+_PURPOSE_CHARS = re.compile(r"[A-Z0-9_]+")
+
+
+def _is_prohibited(purpose: str) -> bool:
+    words = re.findall(r"[A-Z]+", purpose.upper())
+    pairs = set(zip(words, words[1:]))
+    return (
+        any(word in _PROHIBITED_WORDS for word in words)
+        or bool(pairs & _PROHIBITED_PHRASES)
+        or "".join(words) in _PROHIBITED_GLUED
+    )
+
+
+def _canonical_purpose(purpose: str) -> Optional[str]:
+    if not purpose.isascii():
+        return None
+    normalized = _SEPARATORS.sub("_", purpose.strip().upper()).strip("_")
+    if not _PURPOSE_CHARS.fullmatch(normalized):
+        return None
+    return _PURPOSES.get(normalized)
+
+
+def _classify_purpose(purpose: Any) -> Tuple[bool, Optional[str]]:
+    """(prohibited, canonical purpose or None)."""
+    if not isinstance(purpose, str):
+        return False, None
+    return _is_prohibited(purpose), _canonical_purpose(purpose)
+
 
 class RemittanceGuard:
     """
@@ -41,16 +108,30 @@ class RemittanceGuard:
                 "audit_trace": build_trace(LRS_LIMIT, "NEGATIVE_USAGE", {"financial_year_usage": decimal_text(usage)}),
             }
         
-        # 1. Prohibited Transactions Check (Schedule I)
-        prohibited_purposes = ["GAMBLING", "LOTTERY", "RACING", "BANNED_MAGAZINES", "SWEEPSTAKES", "MARGIN_TRADING"]
-        if any(p in purpose.upper() for p in prohibited_purposes):
+        # 1. Prohibited Transactions Check (Schedule I), on whole words
+        prohibited, canonical_purpose = _classify_purpose(purpose)
+        purpose_text = purpose if isinstance(purpose, str) else None
+        if prohibited:
             return {
                 "verified": False,
-                "error": f"BLOCKED: Remittance for '{purpose}' is strictly prohibited under FEMA Schedule I.",
-                "audit_trace": build_trace(FEMA_SCHEDULE_I, "PROHIBITED", {"purpose": purpose}),
+                "error": f"BLOCKED: Remittance for '{purpose_text}' is strictly prohibited under FEMA Schedule I.",
+                "audit_trace": build_trace(FEMA_SCHEDULE_I, "PROHIBITED", {"purpose": purpose_text}),
             }
 
-        # 2. Limit Check
+        # 2. The purpose must be a recognised LRS purpose; free text is not
+        # classified, so an unrecognised purpose fails closed.
+        if canonical_purpose is None:
+            return {
+                "verified": False,
+                "error": (
+                    "BLOCKED: Remittance purpose is not a recognised LRS purpose, so it cannot be "
+                    "verified. Use a purpose code such as education, medical_treatment, travel, "
+                    "business_travel, gift or investment."
+                ),
+                "audit_trace": build_trace(LRS_LIMIT, "UNKNOWN_PURPOSE", {"purpose": purpose_text}),
+            }
+
+        # 3. Limit Check
         if (usage + current_txn) > limit:
              return {
                 "verified": False,
@@ -63,16 +144,32 @@ class RemittanceGuard:
             
         return {
             "verified": True,
-            "audit_trace": build_trace(LRS_LIMIT, "WITHIN_LIMIT", {"amount_usd": decimal_text(current_txn), "usage": decimal_text(usage), "limit": decimal_text(limit)}),
+            "purpose": canonical_purpose,
+            "audit_trace": build_trace(LRS_LIMIT, "WITHIN_LIMIT", {"amount_usd": decimal_text(current_txn), "usage": decimal_text(usage), "limit": decimal_text(limit), "purpose": canonical_purpose}),
         }
+
+    # The purpose is outside the closed vocabulary: neither prohibited nor
+    # permitted can be established (#66).
+    _UNVERIFIABLE_OUTCOMES: frozenset[str] = frozenset({"UNKNOWN_PURPOSE"})
 
     @staticmethod
     def to_diagnostic(result: Dict[str, Any]) -> TaxDiagnosticResult:
         """Convert a legacy verify_lrs_limit() dict to TaxDiagnosticResult."""
         verified = result.get("verified", False)
         audit_trace = result.get("audit_trace")
+        outcome = audit_trace.get("outcome") if isinstance(audit_trace, dict) else None
 
-        if not verified:
+        if outcome in RemittanceGuard._UNVERIFIABLE_OUTCOMES:
+            return TaxDiagnosticResult.unverifiable(
+                agent_message="Remittance purpose is not recognised, so the remittance cannot be verified.",
+                developer_fields={
+                    "constraint_id": audit_trace.get("rule_id") or "LRS_UNKNOWN",
+                    "audit_trace": audit_trace,
+                    "error": result.get("error"),
+                },
+            )
+
+        if verified is not True:
             return TaxDiagnosticResult.blocked(
                 agent_message="Remittance verification could not be completed.",
                 developer_fields={

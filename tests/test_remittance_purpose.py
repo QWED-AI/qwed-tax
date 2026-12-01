@@ -222,12 +222,42 @@ def test_format_characters_do_not_make_partial_words_prohibited():
         assert res["audit_trace"]["outcome"] == "UNKNOWN_PURPOSE", purpose
 
 
-def test_format_character_heavy_text_is_screened_quickly():
+@pytest.mark.parametrize(
+    "text",
+    [("a" + ZERO_WIDTH_SPACE) * 50000 + "casino", ("g" + ZERO_WIDTH_SPACE) * 50000,
+     ("ga" + ZERO_WIDTH_SPACE + "m" + ZERO_WIDTH_SPACE) * 30000],
+    ids=["single letters then casino", "repeated g", "repeated ga-m"],
+)
+def test_format_character_heavy_text_is_screened_cheaply(text):
+    # Devin, cubic: the screen used to keep every candidate word, about
+    # 173 MiB for a 200 KB input. Candidates are now generated on demand.
     import time
+    import tracemalloc
 
+    from qwed_tax.guards.remittance_guard import _is_prohibited
+
+    tracemalloc.start()
     started = time.perf_counter()
-    res, _ = _check(("a" + ZERO_WIDTH_SPACE) * 50000 + "casino")
-    assert time.perf_counter() - started < 5
+    result = _is_prohibited(text)
+    elapsed = time.perf_counter() - started
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert elapsed < 5
+    assert peak < 32 * 1024 * 1024
+    assert result is text.endswith("casino")
+
+
+@pytest.mark.parametrize("purpose", ["GAM\x00BLING", "gamb\x00ling"])
+def test_literal_nul_is_a_hard_separator(purpose):
+    # cubic: a NUL in the input was read as a format-character soft break.
+    res, _ = _check(purpose)
+    assert res["audit_trace"]["outcome"] == "UNKNOWN_PURPOSE"
+
+
+@pytest.mark.parametrize("purpose", ["lottery\x00tickets", "EMB\x00RACING"])
+def test_literal_nul_still_separates_whole_words(purpose):
+    # Like a space: "EMB RACING" contains the whole word RACING.
+    res, _ = _check(purpose)
     assert res["audit_trace"]["outcome"] == "PROHIBITED"
 
 

@@ -1,7 +1,7 @@
 import re
 import unicodedata
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from qwed_tax.audit import FEMA_SCHEDULE_I, LRS_LIMIT, build_trace
 from qwed_tax.diagnostics import TaxDiagnosticResult
@@ -39,12 +39,22 @@ _PROHIBITED_PHRASES = frozenset({
 _PROHIBITED_GLUED = frozenset("".join(phrase) for phrase in _PROHIBITED_PHRASES) | frozenset(
     {"ONLINEGAMBLING", "ONLINEGAMING", "ONLINEBETTING", "SPORTSBETTING"}
 )
-# Second words of each phrase, keyed by first word, and the longest term, so
-# the screen never builds a candidate word longer than any it could match.
+# Second words of each phrase, keyed by first word.
 _PHRASE_SECONDS: Dict[str, frozenset] = {}
 for _first, _second in _PROHIBITED_PHRASES:
     _PHRASE_SECONDS[_first] = _PHRASE_SECONDS.get(_first, frozenset()) | {_second}
-_LONGEST_TERM = max(len(term) for term in _PROHIBITED_WORDS | _PROHIBITED_GLUED | set(_PHRASE_SECONDS))
+del _first, _second
+# Every prefix of every term the screen can match. A candidate word that is
+# not one of these cannot grow into a match, so the screen stops extending it.
+_TERM_PREFIXES = frozenset(
+    term[:length]
+    for term in _PROHIBITED_WORDS | _PROHIBITED_GLUED | set(_PHRASE_SECONDS) | {
+        second for seconds in _PHRASE_SECONDS.values() for second in seconds
+    }
+    for length in range(1, len(term) + 1)
+)
+# Marks a format character between letters. Any NUL already in the input is
+# turned into a space first, so it stays a hard separator.
 _SOFT_BREAK = "\x00"
 
 # Recognised LRS purposes (closed vocabulary): the whole normalised purpose
@@ -73,10 +83,14 @@ def _purpose_tokens(purpose: str) -> List[List[str]]:
     """Letter tokens of the purpose, each split into segments at format characters.
 
     Anything other than A-Z (after NFKC folding and upper-casing) separates
-    tokens. A format character (zero-width space, word joiner) is a soft
-    break inside a token: it may join the letters around it or split them.
+    tokens, a literal NUL included. A format character (zero-width space,
+    word joiner) is a soft break inside a token: it may join the letters
+    around it or split them.
     """
-    marked = "".join(_SOFT_BREAK if unicodedata.category(ch) == "Cf" else ch for ch in purpose)
+    marked = "".join(
+        " " if ch == _SOFT_BREAK else _SOFT_BREAK if unicodedata.category(ch) == "Cf" else ch
+        for ch in purpose
+    )
     folded = unicodedata.normalize("NFKC", marked).upper()
     tokens = []
     for run in re.findall("[A-Z" + _SOFT_BREAK + "]+", folded):
@@ -86,17 +100,32 @@ def _purpose_tokens(purpose: str) -> List[List[str]]:
     return tokens
 
 
-def _candidate_words(segments: List[str]) -> Dict[int, List[Tuple[int, str]]]:
-    """start -> [(end, word)]: each run of consecutive segments read as one word."""
-    by_start: Dict[int, List[Tuple[int, str]]] = {}
-    for start in range(len(segments)):
-        word = ""
-        for end in range(start, len(segments)):
-            word += segments[end]
-            if len(word) > _LONGEST_TERM:
-                break
-            by_start.setdefault(start, []).append((end + 1, word))
-    return by_start
+def _words_from(segments: List[str], start: int) -> Iterator[Tuple[int, str]]:
+    """(end, word) for each run of segments from `start` read as one word,
+    stopping once the word is not a prefix of any prohibited term."""
+    word = ""
+    for end in range(start, len(segments)):
+        word += segments[end]
+        if word not in _TERM_PREFIXES:
+            return
+        yield end + 1, word
+
+
+def _next_words(tokens: List[List[str]], index: int, end: int) -> Iterator[Tuple[int, str]]:
+    """Words that can follow one ending at segment `end` of token `index`:
+    after a split at that format character, or at the start of the next token."""
+    if end < len(tokens[index]):
+        return _words_from(tokens[index], end)
+    if index + 1 < len(tokens):
+        return _words_from(tokens[index + 1], 0)
+    return iter(())
+
+
+def _word_is_prohibited(tokens: List[List[str]], index: int, end: int, word: str) -> bool:
+    if word in _PROHIBITED_WORDS or word in _PROHIBITED_GLUED:
+        return True
+    seconds = _PHRASE_SECONDS.get(word)
+    return bool(seconds) and any(second in seconds for _, second in _next_words(tokens, index, end))
 
 
 def _is_prohibited(purpose: str) -> bool:
@@ -106,30 +135,20 @@ def _is_prohibited(purpose: str) -> bool:
     splitting the letters around it, so neither "gamb<ZWSP>ling" nor
     "lottery<ZWSP>tickets" nor a mix of both can hide a prohibited word or
     phrase. Words are still matched whole, so "EMBRACING" is not "RACING".
-    This only widens the prohibited screen; recognising a purpose still
-    needs plain ASCII.
+    Candidate words are generated on demand and pruned to prefixes of
+    prohibited terms, so long or format-heavy text costs little time or
+    memory. This only widens the prohibited screen; recognising a purpose
+    still needs plain ASCII.
     """
     tokens = _purpose_tokens(purpose)
     if "".join("".join(segments) for segments in tokens) in _PROHIBITED_GLUED:
         return True
-    candidates = [_candidate_words(segments) for segments in tokens]
-    for index, by_start in enumerate(candidates):
-        last = len(tokens[index])
-        for words in by_start.values():
-            for end, word in words:
-                if word in _PROHIBITED_WORDS or word in _PROHIBITED_GLUED:
-                    return True
-                seconds = _PHRASE_SECONDS.get(word)
-                if not seconds:
-                    continue
-                # The next word starts after a split at `end`, or at the
-                # start of the next token.
-                following = by_start.get(end, [])
-                if end == last and index + 1 < len(tokens):
-                    following = following + candidates[index + 1].get(0, [])
-                if any(next_word in seconds for _, next_word in following):
-                    return True
-    return False
+    return any(
+        _word_is_prohibited(tokens, index, end, word)
+        for index, segments in enumerate(tokens)
+        for start in range(len(segments))
+        for end, word in _words_from(segments, start)
+    )
 
 
 def _canonical_purpose(purpose: str) -> Optional[str]:

@@ -73,6 +73,15 @@ def parse_claimed_amount(value: Any, field_name: str) -> Decimal:
     return parsed
 
 
+def is_valid_claimed_amount(value: Any) -> bool:
+    """True when value would be accepted by parse_claimed_amount."""
+    try:
+        parse_claimed_amount(value, "claim")
+    except ValueError:
+        return False
+    return True
+
+
 def canonical_claim_token(value: Any, vocabulary: Mapping[str, str]) -> Optional[str]:
     """Map a claimed enum value through a closed vocabulary, or return None.
 

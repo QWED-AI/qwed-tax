@@ -6,7 +6,7 @@ maps to VERIFIED or carries a proof_ref. Claims are parsed strictly: any input
 another parser could read as a different value is rejected, not interpreted.
 """
 
-from decimal import Decimal, localcontext
+from decimal import Decimal, Inexact, localcontext
 
 import pytest
 
@@ -182,6 +182,15 @@ class TestCanonicalEvidence:
         assert len(refs) == 1
         assert None not in refs
 
+    def test_poem_proof_ignores_caller_decimal_context(self):
+        baseline = _poem(claimed_residency="NON_RESIDENT", assets_total="3", assets_outside_india="2")[1].proof_ref
+        with localcontext() as ctx:
+            ctx.prec = 3
+            ctx.traps[Inexact] = True
+            changed = _poem(claimed_residency="NON_RESIDENT", assets_total="3", assets_outside_india="2")[1].proof_ref
+        assert baseline is not None
+        assert changed == baseline
+
     def test_poem_amount_spelling_does_not_change_proof(self):
         refs = {_poem(assets_total=total, claimed_residency="NON_RESIDENT")[1].proof_ref for total in ("100", "1E+2", "100.0")}
         assert len(refs) == 1
@@ -239,6 +248,62 @@ class TestToDiagnosticRejectsEditedResults:
     def test_poem_edited_residency(self):
         res, _ = _poem(claimed_residency="NON_RESIDENT")
         res = {**res, "residency": "RESIDENT", "claimed_residency": "RESIDENT"}
+        assert PoEMGuard.to_diagnostic(res).status is BLOCKED
+
+
+class TestToDiagnosticRejectsMalformedResults:
+    """Hand-built results fail closed and never raise (CodeAnt, CodeRabbit)."""
+
+    def _tds(self):
+        return dict(TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction="5000"))
+
+    def _val(self):
+        return dict(ValuationGuard().verify_conversion("100000", "10", "0.2", "5", claimed_shares="25000"))
+
+    def test_tds_exponent_form_claim_in_result_is_blocked(self):
+        # The amount equals 5000, but "5E+3" is not a claim the parser accepts.
+        res = self._tds()
+        res["claimed_deduction"] = "5E+3"
+        assert TDSGuard.to_diagnostic(res).status is BLOCKED
+
+    def test_tds_exponent_form_claim_in_trace_is_blocked(self):
+        res = self._tds()
+        res["audit_trace"] = {**res["audit_trace"], "inputs": {**res["audit_trace"]["inputs"], "claimed_deduction": "5E+3"}}
+        assert TDSGuard.to_diagnostic(res).status is BLOCKED
+
+    def test_valuation_exponent_form_claim_is_blocked(self):
+        res = self._val()
+        res["claimed_shares"] = "2.5E+4"
+        assert ValuationGuard.to_diagnostic(res).status is BLOCKED
+
+    @pytest.mark.parametrize("trace", [{}, {"inputs": {}}, {"rule_id": ""}])
+    def test_empty_trace_without_claim_is_unverifiable(self, trace):
+        tds = {"verified": True, "deduction": "5000", "audit_trace": trace}
+        val = {"verified": True, "deterministic_price": "4", "audit_trace": trace}
+        poem = {"verified": True, "residency": "RESIDENT", "audit_trace": trace}
+        assert TDSGuard.to_diagnostic(tds).status is UNVERIFIABLE
+        assert ValuationGuard.to_diagnostic(val).status is UNVERIFIABLE
+        assert PoEMGuard.to_diagnostic(poem).status is UNVERIFIABLE
+
+    @pytest.mark.parametrize("trace", [{}, {"inputs": {}}, "not-a-dict", ["x"]])
+    def test_malformed_trace_with_claim_is_blocked(self, trace):
+        tds = {**self._tds(), "audit_trace": trace}
+        val = {**self._val(), "audit_trace": trace}
+        poem_res, _ = _poem(claimed_residency="NON_RESIDENT")
+        poem = {**poem_res, "audit_trace": trace}
+        assert TDSGuard.to_diagnostic(tds).status is BLOCKED
+        assert ValuationGuard.to_diagnostic(val).status is BLOCKED
+        assert PoEMGuard.to_diagnostic(poem).status is BLOCKED
+
+    def test_trace_without_rule_id_is_blocked(self):
+        res = self._tds()
+        res["audit_trace"] = {k: v for k, v in res["audit_trace"].items() if k != "rule_id"}
+        assert TDSGuard.to_diagnostic(res).status is BLOCKED
+
+    def test_poem_unknown_claim_value_is_blocked(self):
+        res, _ = _poem(claimed_residency="NON_RESIDENT")
+        res = {**res, "residency": "MARS", "claimed_residency": "MARS"}
+        res["audit_trace"] = {**res["audit_trace"], "inputs": {**res["audit_trace"]["inputs"], "residency": "MARS", "claimed_residency": "MARS"}}
         assert PoEMGuard.to_diagnostic(res).status is BLOCKED
 
 
@@ -340,6 +405,24 @@ class TestTDSClaim:
 
     def test_inputs_beyond_exact_precision_fail_closed(self):
         res = self.guard.calculate_deduction("PROFESSIONAL_FEES", "9" * 1001, "0", claimed_deduction="0")
+        assert res["verified"] is False
+        assert res["error"] == "invoice_amount is out of the supported range."
+
+    @pytest.mark.parametrize("field", ["invoice_amount", "ytd_payment"])
+    @pytest.mark.parametrize("value", ["1E+999999", "1E-999999999"])
+    def test_out_of_range_amounts_fail_closed_without_expanding(self, field, value):
+        # Fixed-point output of "1E+999999" would be a million characters.
+        args = {"invoice_amount": "50000", "ytd_payment": "0"}
+        args[field] = value
+        res = self.guard.calculate_deduction("PROFESSIONAL_FEES", claimed_deduction="0", **args)
+        assert res["verified"] is False
+        assert res["error"] == f"{field} is out of the supported range."
+
+    def test_inexact_arithmetic_fails_closed(self):
+        # In range, but 30000.x + ytd needs more than 1000 significant digits.
+        res = self.guard.calculate_deduction(
+            "PROFESSIONAL_FEES", "1" + "0" * 990, "0." + "0" * 990 + "1", claimed_deduction="0"
+        )
         assert res["verified"] is False
         assert res["error"] == INEXACT_ARITHMETIC_MESSAGE
 
@@ -721,6 +804,12 @@ class TestDTAAClaim:
         assert res["message"] == message
         assert res["error"] == message
 
+    @pytest.mark.parametrize("args", [("1000", "1E-999999999", "30"), ("1E+999999", "200", "30"), ("1000", "200", "30", "1E+5000")])
+    def test_out_of_range_inputs_fail_closed_without_expanding(self, args):
+        res = self.guard.verify_foreign_tax_credit(*args, claimed_credit="150")
+        assert res["verified"] is False
+        assert "out of the supported range" in res["error"]
+
     def test_full_credit_path_matching_claim(self):
         res = self.guard.verify_foreign_tax_credit(1000, 100, 30.0, claimed_credit="100")
         assert res["verified"] is True
@@ -1043,6 +1132,12 @@ class TestPreFlightClaims:
         report = self._audit_with_tds_result(monkeypatch, tds)
         assert report["allowed"] is False
         assert "no proof could be bound" in report["blocks"][0]
+
+    @pytest.mark.parametrize("trace", [{}, "not-a-dict"])
+    def test_admission_with_malformed_trace_blocks(self, monkeypatch, trace):
+        tds = {**self._real_tds(claimed_deduction="5000"), "audit_trace": trace}
+        report = self._audit_with_tds_result(monkeypatch, tds)
+        assert report["allowed"] is False
 
     @pytest.mark.parametrize("truthy", ["true", 1, "VERIFIED"])
     def test_admission_requires_verified_to_be_true_exactly(self, monkeypatch, truthy):

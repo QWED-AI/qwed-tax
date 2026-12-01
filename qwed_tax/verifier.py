@@ -380,7 +380,8 @@ class TaxPreFlight:
             return tds_check.get("error") or "TDS deduction was not verified."
         try:
             diagnostic = TDSGuard.to_diagnostic(tds_check)
-        except ValueError:
+        except (ValueError, TypeError, KeyError, AttributeError):
+            # A malformed result cannot carry a proof: refuse, never raise.
             return "TDS deduction was not verified: no proof could be bound to the result."
         if diagnostic.status is not TaxDiagnosticStatus.VERIFIED or not diagnostic.proof_ref:
             return "TDS deduction was not verified against a claim with a proof."

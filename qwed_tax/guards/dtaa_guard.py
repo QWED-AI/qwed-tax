@@ -7,6 +7,7 @@ from qwed_tax.numeric import (
     decimal_text,
     exact_arithmetic,
     parse_decimal_field,
+    within_exact_range,
 )
 
 PERCENT_BASE = Decimal("100")
@@ -78,6 +79,10 @@ class DTAAGuard:
             ("home_tax_rate", home_tax_rate),
         ):
             parsed, reason = parse_decimal_field(raw, name)
+            if reason is None and not within_exact_range(parsed):
+                # Outputs are fixed-point, so a tiny or huge exponent would
+                # expand to gigabytes.
+                reason = f"{name} is out of the supported range."
             if reason is not None:
                 return {}, reason
             values[name] = parsed
@@ -88,6 +93,8 @@ class DTAAGuard:
         values["foreign_tax_limit_rate"] = None
         if foreign_tax_limit_rate is not None:
             parsed, reason = parse_decimal_field(foreign_tax_limit_rate, "foreign_tax_limit_rate")
+            if reason is None and not within_exact_range(parsed):
+                reason = "foreign_tax_limit_rate is out of the supported range."
             if reason is not None:
                 return {}, reason
             if parsed < 0:

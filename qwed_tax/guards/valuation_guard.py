@@ -2,8 +2,12 @@ from decimal import Decimal
 from typing import Any, Dict, Optional, Tuple
 
 from qwed_tax.audit import SAFE_CONVERSION, build_trace
-from qwed_tax.claims import invalid_amount_claim_message, parse_claimed_amount
-from qwed_tax.diagnostics import TaxDiagnosticResult
+from qwed_tax.claims import (
+    invalid_amount_claim_message,
+    is_valid_claimed_amount,
+    parse_claimed_amount,
+)
+from qwed_tax.diagnostics import TaxDiagnosticResult, trace_constraint_id, trace_inputs
 from qwed_tax.numeric import (
     INEXACT_ARITHMETIC_MESSAGE,
     decimal_evidence,
@@ -266,9 +270,11 @@ class ValuationGuard:
         claim from the result does not hide it, and the trace must record a
         verified conversion.
         """
-        if audit_trace.get("outcome") != "CONVERSION_VERIFIED":
+        if not isinstance(audit_trace, dict) or audit_trace.get("outcome") != "CONVERSION_VERIFIED":
             return False
-        inputs = audit_trace.get("inputs") or {}
+        if not trace_constraint_id(audit_trace, ""):
+            return False
+        inputs = trace_inputs(audit_trace)
         pairs = (
             ("claimed_price", "deterministic_price", "final_price"),
             ("claimed_shares", "shares_issued", "shares_issued"),
@@ -277,6 +283,10 @@ class ValuationGuard:
         for claim_key, result_key, trace_key in pairs:
             if result.get(claim_key) is None and inputs.get(claim_key) is None:
                 continue
+            # The claim must be a valid claim, as verify_conversion() parses
+            # it, both in the result and in the hashed trace.
+            if not (is_valid_claimed_amount(result.get(claim_key)) and is_valid_claimed_amount(inputs.get(claim_key))):
+                return False
             values = (result.get(claim_key), result.get(result_key), inputs.get(claim_key), inputs.get(trace_key))
             if not same_decimal_values(values):
                 return False
@@ -292,7 +302,7 @@ class ValuationGuard:
         UNVERIFIABLE.
         """
         audit_trace = result.get("audit_trace")
-        outcome = audit_trace.get("outcome") if audit_trace else None
+        outcome = audit_trace.get("outcome") if isinstance(audit_trace, dict) else None
 
         if result.get("computed_only") or (
             result.get("verified") is not True
@@ -301,7 +311,7 @@ class ValuationGuard:
             return TaxDiagnosticResult.unverifiable(
                 agent_message="Valuation was computed but not verified against a claim.",
                 developer_fields={
-                    "constraint_id": audit_trace["rule_id"] if audit_trace else "SAFE_CONVERSION_COMPUTED_ONLY",
+                    "constraint_id": trace_constraint_id(audit_trace, "SAFE_CONVERSION_COMPUTED_ONLY"),
                     "audit_trace": audit_trace,
                     "error": result.get("error"),
                     "deterministic_price": result.get("deterministic_price"),
@@ -314,7 +324,7 @@ class ValuationGuard:
             return TaxDiagnosticResult.blocked(
                 agent_message="Valuation verification could not be completed.",
                 developer_fields={
-                    "constraint_id": audit_trace["rule_id"] if audit_trace else "SAFE_CONVERSION_UNKNOWN",
+                    "constraint_id": trace_constraint_id(audit_trace, "SAFE_CONVERSION_UNKNOWN"),
                     "audit_trace": audit_trace,
                     "error": result.get("error"),
                 },
@@ -330,7 +340,7 @@ class ValuationGuard:
             return TaxDiagnosticResult.unverifiable(
                 agent_message="Valuation was not verified against a claim.",
                 developer_fields={
-                    "constraint_id": audit_trace["rule_id"],
+                    "constraint_id": trace_constraint_id(audit_trace, "SAFE_CONVERSION_UNKNOWN"),
                     "audit_trace": audit_trace,
                     "deterministic_price": result.get("deterministic_price"),
                     "shares_issued": result.get("shares_issued"),
@@ -342,7 +352,7 @@ class ValuationGuard:
             return TaxDiagnosticResult.blocked(
                 agent_message="Valuation verification could not be completed.",
                 developer_fields={
-                    "constraint_id": audit_trace["rule_id"],
+                    "constraint_id": trace_constraint_id(audit_trace, "SAFE_CONVERSION_UNKNOWN"),
                     "audit_trace": audit_trace,
                     "error": "Claimed values do not match the computed conversion.",
                 },
@@ -351,7 +361,7 @@ class ValuationGuard:
         return TaxDiagnosticResult.verified(
             agent_message="Valuation verified.",
             developer_fields={
-                "constraint_id": audit_trace["rule_id"],
+                "constraint_id": trace_constraint_id(audit_trace, "SAFE_CONVERSION_UNKNOWN"),
                 "statute": audit_trace.get("statute"),
                 "jurisdiction": audit_trace.get("jurisdiction"),
                 "audit_trace": audit_trace,

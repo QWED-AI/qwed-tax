@@ -352,6 +352,23 @@ class TaxDiagnosticResult:
         )
 
 
+def trace_constraint_id(audit_trace: Any, fallback: str) -> str:
+    """The audit trace's rule_id, or fallback when the trace is missing,
+    malformed or has no rule_id. Never raises (hand-built results)."""
+    if isinstance(audit_trace, dict):
+        rule_id = audit_trace.get("rule_id")
+        if isinstance(rule_id, str) and rule_id:
+            return rule_id
+    return fallback
+
+
+def trace_inputs(audit_trace: Any) -> Dict[str, Any]:
+    """The audit trace's inputs dict, or {} when missing or malformed."""
+    if isinstance(audit_trace, dict) and isinstance(audit_trace.get("inputs"), dict):
+        return audit_trace["inputs"]
+    return {}
+
+
 __all__ = [
     "TaxDiagnosticStatus",
     "TaxDiagnosticResult",

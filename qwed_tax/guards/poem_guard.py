@@ -1,10 +1,19 @@
 import re
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import (
+    ROUND_HALF_EVEN,
+    ROUND_HALF_UP,
+    Context,
+    Decimal,
+    DivisionByZero,
+    InvalidOperation,
+    Overflow,
+    localcontext,
+)
 from typing import Any, Dict, Optional
 
 from qwed_tax.audit import POEM_CBDT_6_2017, POEM_SECTION_6_3, build_trace
 from qwed_tax.claims import canonical_claim_token
-from qwed_tax.diagnostics import TaxDiagnosticResult
+from qwed_tax.diagnostics import TaxDiagnosticResult, trace_constraint_id, trace_inputs
 from qwed_tax.numeric import (
     INEXACT_ARITHMETIC_MESSAGE,
     decimal_evidence,
@@ -14,6 +23,14 @@ from qwed_tax.numeric import (
 )
 
 RATIO_SCALE = Decimal("0.0001")
+
+# Fixed context for the display ratios (the Python default precision), so
+# they do not depend on the caller's decimal context.
+_RATIO_CONTEXT = Context(
+    prec=28,
+    rounding=ROUND_HALF_EVEN,
+    traps=[InvalidOperation, DivisionByZero, Overflow],
+)
 
 # Closed vocabulary for claimed_residency (case-insensitive; spaces, hyphens
 # and underscores ignored), e.g. "NON_RESIDENT", "non-resident", "Resident".
@@ -110,13 +127,17 @@ class PoEMGuard:
         # ABOI Test Checks
         # Note: 'Passive Income' check requires P&L data, here we simplify to Asset/Emp ratios as critical proxy.
 
-        raw_assets_ratio, raw_emp_ratio, raw_payroll_ratio = self._compute_raw_ratios(
-            parsed_values, employees_total, employees_outside_india
-        )
-        assets_ratio, emp_ratio, payroll_ratio = self._quantize_ratios(
-            raw_assets_ratio, raw_emp_ratio, raw_payroll_ratio
-        )
-        
+        # The display ratios go into the hashed trace, so compute them in a
+        # fixed context: the caller's precision or traps must not change the
+        # proof_ref, or raise here.
+        with localcontext(_RATIO_CONTEXT):
+            raw_assets_ratio, raw_emp_ratio, raw_payroll_ratio = self._compute_raw_ratios(
+                parsed_values, employees_total, employees_outside_india
+            )
+            assets_ratio, emp_ratio, payroll_ratio = self._quantize_ratios(
+                raw_assets_ratio, raw_emp_ratio, raw_payroll_ratio
+            )
+
         # The 50% tests compare exactly (outside * 2 >= total). The ratios
         # above are rounded to 28 digits, so a ratio just under 50% could
         # round up to 0.5; they are kept for display only.
@@ -257,7 +278,7 @@ class PoEMGuard:
             return TaxDiagnosticResult.unverifiable(
                 agent_message="PoEM residency was determined but not verified against a claim.",
                 developer_fields={
-                    "constraint_id": audit_trace["rule_id"] if audit_trace else "POEM_COMPUTED_ONLY",
+                    "constraint_id": trace_constraint_id(audit_trace, "POEM_COMPUTED_ONLY"),
                     "audit_trace": audit_trace,
                     "residency": result.get("residency"),
                     "is_aboi": result.get("is_aboi"),
@@ -270,7 +291,7 @@ class PoEMGuard:
             return TaxDiagnosticResult.blocked(
                 agent_message="PoEM residency verification could not be completed.",
                 developer_fields={
-                    "constraint_id": audit_trace["rule_id"] if audit_trace else "POEM_UNKNOWN",
+                    "constraint_id": trace_constraint_id(audit_trace, "POEM_UNKNOWN"),
                     "audit_trace": audit_trace,
                     "residency": result.get("residency"),
                     "reason": result.get("reason"),
@@ -289,17 +310,19 @@ class PoEMGuard:
             return TaxDiagnosticResult.unverifiable(
                 agent_message="PoEM residency was not verified against a claim.",
                 developer_fields={
-                    "constraint_id": audit_trace["rule_id"],
+                    "constraint_id": trace_constraint_id(audit_trace, "POEM_UNKNOWN"),
                     "audit_trace": audit_trace,
                     "residency": result.get("residency"),
                     "reason": result.get("reason"),
                 },
             )
 
-        inputs = audit_trace.get("inputs") or {}
+        inputs = trace_inputs(audit_trace)
         claimed = result.get("claimed_residency")
         if not (
-            claimed == result.get("residency")
+            trace_constraint_id(audit_trace, "")
+            and claimed in _RESIDENCY_CLAIMS.values()
+            and claimed == result.get("residency")
             and claimed == inputs.get("residency")
             and claimed == inputs.get("claimed_residency")
         ):
@@ -308,7 +331,7 @@ class PoEMGuard:
             return TaxDiagnosticResult.blocked(
                 agent_message="PoEM residency verification could not be completed.",
                 developer_fields={
-                    "constraint_id": audit_trace["rule_id"],
+                    "constraint_id": trace_constraint_id(audit_trace, "POEM_UNKNOWN"),
                     "audit_trace": audit_trace,
                     "error": "Claimed residency does not match the determined residency.",
                 },
@@ -317,7 +340,7 @@ class PoEMGuard:
         return TaxDiagnosticResult.verified(
             agent_message="PoEM residency verified.",
             developer_fields={
-                "constraint_id": audit_trace["rule_id"],
+                "constraint_id": trace_constraint_id(audit_trace, "POEM_UNKNOWN"),
                 "statute": audit_trace.get("statute"),
                 "jurisdiction": audit_trace.get("jurisdiction"),
                 "audit_trace": audit_trace,

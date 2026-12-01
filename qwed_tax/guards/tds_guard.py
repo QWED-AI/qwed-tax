@@ -2,8 +2,12 @@ from decimal import Decimal
 from typing import Any, Dict, Optional
 
 from qwed_tax.audit import TDS_194C, TDS_194H, TDS_194I, TDS_194J, build_trace
-from qwed_tax.claims import invalid_amount_claim_message, parse_claimed_amount
-from qwed_tax.diagnostics import TaxDiagnosticResult
+from qwed_tax.claims import (
+    invalid_amount_claim_message,
+    is_valid_claimed_amount,
+    parse_claimed_amount,
+)
+from qwed_tax.diagnostics import TaxDiagnosticResult, trace_constraint_id, trace_inputs
 from qwed_tax.numeric import (
     INEXACT_ARITHMETIC_MESSAGE,
     decimal_evidence,
@@ -11,6 +15,7 @@ from qwed_tax.numeric import (
     exact_arithmetic,
     parse_decimal_input,
     same_decimal_values,
+    within_exact_range,
 )
 
 class TDSGuard:
@@ -36,6 +41,19 @@ class TDSGuard:
         if not isinstance(service_type, str) or not service_type.isascii():
             return None
         return service_type.upper().replace(" ", "_")
+
+    @staticmethod
+    def _amount_error(inv_amt: Decimal, ytd_amt: Decimal) -> Optional[str]:
+        """A fixed reason the parsed amounts cannot be used, or None."""
+        for name, value in (("invoice_amount", inv_amt), ("ytd_payment", ytd_amt)):
+            if value < 0:
+                return f"{name} must be a non-negative numeric value."
+        # Outputs are fixed-point, so "1E+999999" would expand to a
+        # million-character result and trace.
+        for name, value in (("invoice_amount", inv_amt), ("ytd_payment", ytd_amt)):
+            if not within_exact_range(value):
+                return f"{name} is out of the supported range."
+        return None
 
     def calculate_deduction(
         self,
@@ -69,10 +87,9 @@ class TDSGuard:
                 "verified": False,
                 "error": str(exc),
             }
-        if inv_amt < 0:
-            return {"verified": False, "error": "invoice_amount must be a non-negative numeric value."}
-        if ytd_amt < 0:
-            return {"verified": False, "error": "ytd_payment must be a non-negative numeric value."}
+        amount_error = self._amount_error(inv_amt, ytd_amt)
+        if amount_error is not None:
+            return {"verified": False, "error": amount_error}
 
         threshold = rule["threshold"]
         # Logic: If total YTD exposure (including current invoice) crosses threshold, deduct TDS.
@@ -156,7 +173,7 @@ class TDSGuard:
             return TaxDiagnosticResult.unverifiable(
                 agent_message="Tax deduction was computed but not verified against a claim.",
                 developer_fields={
-                    "constraint_id": audit_trace["rule_id"] if audit_trace else "TDS_COMPUTED_ONLY",
+                    "constraint_id": trace_constraint_id(audit_trace, "TDS_COMPUTED_ONLY"),
                     "audit_trace": audit_trace,
                     "deduction": result.get("deduction"),
                     "net_payable": result.get("net_payable"),
@@ -167,7 +184,7 @@ class TDSGuard:
             return TaxDiagnosticResult.blocked(
                 agent_message="Tax deduction verification could not be completed.",
                 developer_fields={
-                    "constraint_id": audit_trace["rule_id"] if audit_trace else "TDS_UNKNOWN",
+                    "constraint_id": trace_constraint_id(audit_trace, "TDS_UNKNOWN"),
                     "audit_trace": audit_trace,
                     "error": result.get("error"),
                     "deduction": result.get("deduction"),
@@ -186,26 +203,33 @@ class TDSGuard:
             return TaxDiagnosticResult.unverifiable(
                 agent_message="Tax deduction was not verified against a claim.",
                 developer_fields={
-                    "constraint_id": audit_trace["rule_id"],
+                    "constraint_id": trace_constraint_id(audit_trace, "TDS_UNKNOWN"),
                     "audit_trace": audit_trace,
                     "deduction": result.get("deduction"),
                     "net_payable": result.get("net_payable"),
                 },
             )
 
-        inputs = audit_trace.get("inputs") or {}
-        if not same_decimal_values((
-            result.get("claimed_deduction"),
-            result.get("deduction"),
-            inputs.get("claimed_deduction"),
-            inputs.get("deduction"),
-        )):
-            # A hand-edited dict whose claim differs from the computed
-            # deduction (in the result or the hashed trace) must not pass.
+        inputs = trace_inputs(audit_trace)
+        if not (
+            trace_constraint_id(audit_trace, "")
+            and is_valid_claimed_amount(result.get("claimed_deduction"))
+            and is_valid_claimed_amount(inputs.get("claimed_deduction"))
+            and same_decimal_values((
+                result.get("claimed_deduction"),
+                result.get("deduction"),
+                inputs.get("claimed_deduction"),
+                inputs.get("deduction"),
+            ))
+        ):
+            # A hand-edited dict must not pass: the claim must be a valid
+            # claim (as calculate_deduction() parses it) and equal the computed
+            # deduction in the result and the hashed trace, which must name
+            # its rule.
             return TaxDiagnosticResult.blocked(
                 agent_message="Tax deduction verification could not be completed.",
                 developer_fields={
-                    "constraint_id": audit_trace["rule_id"],
+                    "constraint_id": trace_constraint_id(audit_trace, "TDS_UNKNOWN"),
                     "audit_trace": audit_trace,
                     "error": "Claimed deduction does not match the computed deduction.",
                 },
@@ -214,7 +238,7 @@ class TDSGuard:
         return TaxDiagnosticResult.verified(
             agent_message="Tax deduction verified.",
             developer_fields={
-                "constraint_id": audit_trace["rule_id"],
+                "constraint_id": trace_constraint_id(audit_trace, "TDS_UNKNOWN"),
                 "statute": audit_trace.get("statute"),
                 "jurisdiction": audit_trace.get("jurisdiction"),
                 "audit_trace": audit_trace,

@@ -46,6 +46,9 @@ ITC_GIFT_THRESHOLD = RuleRef("ITC_GIFT_THRESHOLD", "CGST Act, Section 17(5)(h)")
 ITC_UNKNOWN_CATEGORY = RuleRef(
     "ITC_UNKNOWN_CATEGORY", "CGST Act, Sections 16-17 (expense category not classified)"
 )
+ITC_INVALID_AMOUNT = RuleRef(
+    "ITC_INVALID_AMOUNT", "CGST Act, Section 16 (amount or tax paid not a valid value)"
+)
 
 
 # Tax Deducted at Source (Income Tax Act)

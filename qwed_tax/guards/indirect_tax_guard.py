@@ -1,17 +1,18 @@
 from decimal import Decimal
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from qwed_tax.audit import (
     ITC_BLOCKED_17_5,
     ITC_ELIGIBLE,
     ITC_GIFT_THRESHOLD,
+    ITC_INVALID_AMOUNT,
     ITC_PERSONAL_CONSUMPTION,
     ITC_UNKNOWN_CATEGORY,
     build_trace,
 )
 from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import decimal_text, parse_decimal_input
+from qwed_tax.numeric import decimal_evidence, decimal_text, parse_decimal_field, within_exact_range
 
 
 # Closed vocabulary for expense_category (#66). A category is normalised
@@ -117,11 +118,17 @@ class InputCreditGuard:
         # are malformed too.
         if canonical is None and not is_personal:
             return self._unknown_category(expense_category)
-        try:
-            parsed_amount = parse_decimal_input(amount, "amount")
-            parsed_tax_paid = parse_decimal_input(tax_paid, "tax_paid")
-        except ValueError as exc:
-            return {"verified": False, "eligible_itc": "0", "reason": str(exc)}
+        # Section 17(5) and personal-consumption blocks need no amounts, so
+        # they are decided next and their trace cites the statute even when
+        # an amount is also invalid. Only gift and eligible categories depend
+        # on the amounts.
+        category_block = self._category_block(normalized_cat, is_personal, expense_category)
+        if category_block is not None:
+            return category_block
+        amounts, amount_error = self._validated_amounts(amount, tax_paid)
+        if amount_error is not None:
+            return amount_error
+        parsed_amount, parsed_tax_paid = amounts
 
         # Gift threshold: gifts of 50,000 INR or less remain eligible; only amounts above that block.
         if normalized_cat == _GIFT:
@@ -150,6 +157,26 @@ class InputCreditGuard:
                 ),
             }
 
+        if normalized_cat not in _ELIGIBLE_CATEGORIES:
+            # Defensive: every recognised category is handled above.
+            return self._unknown_category(expense_category)
+
+        return {
+            "verified": True,
+            "eligible_itc": decimal_text(parsed_tax_paid),
+            "note": "Expense is in an eligible category for Input Tax Credit.",
+            "audit_trace": build_trace(
+                ITC_ELIGIBLE,
+                "ALLOWED",
+                {"expense_category": normalized_cat, "category_match": "eligible_category"},
+            ),
+        }
+
+    def _category_block(
+        self, normalized_cat: str, is_personal: bool, expense_category: Any
+    ) -> Optional[Dict[str, Any]]:
+        """A BLOCKED result for a Section 17(5) or personal-consumption
+        category, or None for a category whose outcome depends on amounts."""
         # Blocked categories
         if normalized_cat in self.blocked_categories:
             return {
@@ -177,19 +204,53 @@ class InputCreditGuard:
                     {"expense_category": normalized_cat},
                 ),
             }
+        return None
 
-        if normalized_cat not in _ELIGIBLE_CATEGORIES:
-            # Defensive: every recognised category is handled above.
-            return self._unknown_category(expense_category)
+    @staticmethod
+    def _validated_amounts(
+        amount: Any, tax_paid: Any
+    ) -> Tuple[Optional[Tuple[Decimal, Decimal]], Optional[Dict[str, Any]]]:
+        """((amount, tax_paid), None), or (None, a BLOCKED result).
 
+        A negative amount would land in the gift "<= 50,000" branch, and a
+        negative tax_paid would be echoed as eligible credit (#66). A value
+        outside the exact range is refused before anything formats it in
+        fixed-point, where "1E-999999999" would expand to gigabytes.
+        """
+        parsed = []
+        for name, raw in (("amount", amount), ("tax_paid", tax_paid)):
+            value, reason = parse_decimal_field(raw, name)
+            if reason is not None:
+                return None, {"verified": False, "eligible_itc": "0", "reason": reason}
+            if value < 0:
+                return None, InputCreditGuard._invalid_amount(
+                    name, value, "NEGATIVE_AMOUNT", "must be a non-negative numeric value."
+                )
+            if not within_exact_range(value):
+                return None, InputCreditGuard._invalid_amount(
+                    name, value, "OUT_OF_RANGE", "is outside the supported numeric range."
+                )
+            parsed.append(value)
+        return (parsed[0], parsed[1]), None
+
+    @staticmethod
+    def _invalid_amount(name: str, value: Decimal, outcome: str, problem: str) -> Dict[str, Any]:
+        """A negative or out-of-range amount or tax_paid: BLOCKED, never verified.
+
+        A negative value is recorded with decimal_evidence (compact,
+        canonical; the sign survives). An out-of-range value is recorded
+        exactly, as str() gives it: decimal_evidence strips trailing zeros,
+        so "0E-1001" would be recorded as "0", which is in range and would not
+        reproduce the rejection. str() never expands beyond the value's own
+        digits.
+        """
+        evidence = str(value) if outcome == "OUT_OF_RANGE" else decimal_evidence(value)
         return {
-            "verified": True,
-            "eligible_itc": decimal_text(parsed_tax_paid),
-            "note": "Expense is in an eligible category for Input Tax Credit.",
+            "verified": False,
+            "eligible_itc": "0",
+            "reason": f"{name} {problem}",
             "audit_trace": build_trace(
-                ITC_ELIGIBLE,
-                "ALLOWED",
-                {"expense_category": normalized_cat, "category_match": "eligible_category"},
+                ITC_INVALID_AMOUNT, outcome, {"field": name, "value": evidence}
             ),
         }
 

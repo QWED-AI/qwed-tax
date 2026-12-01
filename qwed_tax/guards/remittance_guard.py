@@ -1,7 +1,7 @@
 import re
 import unicodedata
 from decimal import Decimal
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from qwed_tax.audit import FEMA_SCHEDULE_I, LRS_LIMIT, build_trace
 from qwed_tax.diagnostics import TaxDiagnosticResult
@@ -39,6 +39,13 @@ _PROHIBITED_PHRASES = frozenset({
 _PROHIBITED_GLUED = frozenset("".join(phrase) for phrase in _PROHIBITED_PHRASES) | frozenset(
     {"ONLINEGAMBLING", "ONLINEGAMING", "ONLINEBETTING", "SPORTSBETTING"}
 )
+# Second words of each phrase, keyed by first word, and the longest term, so
+# the screen never builds a candidate word longer than any it could match.
+_PHRASE_SECONDS: Dict[str, frozenset] = {}
+for _first, _second in _PROHIBITED_PHRASES:
+    _PHRASE_SECONDS[_first] = _PHRASE_SECONDS.get(_first, frozenset()) | {_second}
+_LONGEST_TERM = max(len(term) for term in _PROHIBITED_WORDS | _PROHIBITED_GLUED | set(_PHRASE_SECONDS))
+_SOFT_BREAK = "\x00"
 
 # Recognised LRS purposes (closed vocabulary): the whole normalised purpose
 # must be one of these. Free text is not classified, so anything else is
@@ -62,27 +69,66 @@ _SEPARATORS = re.compile(r"[\s_-]+")
 _PURPOSE_CHARS = re.compile(r"[A-Z0-9_]+")
 
 
-def _names_prohibited(words: list) -> bool:
-    pairs = set(zip(words, words[1:]))
-    return (
-        any(word in _PROHIBITED_WORDS for word in words)
-        or bool(pairs & _PROHIBITED_PHRASES)
-        or any(word in _PROHIBITED_GLUED for word in words)
-        or "".join(words) in _PROHIBITED_GLUED
-    )
+def _purpose_tokens(purpose: str) -> List[List[str]]:
+    """Letter tokens of the purpose, each split into segments at format characters.
+
+    Anything other than A-Z (after NFKC folding and upper-casing) separates
+    tokens. A format character (zero-width space, word joiner) is a soft
+    break inside a token: it may join the letters around it or split them.
+    """
+    marked = "".join(_SOFT_BREAK if unicodedata.category(ch) == "Cf" else ch for ch in purpose)
+    folded = unicodedata.normalize("NFKC", marked).upper()
+    tokens = []
+    for run in re.findall("[A-Z" + _SOFT_BREAK + "]+", folded):
+        segments = [segment for segment in run.split(_SOFT_BREAK) if segment]
+        if segments:
+            tokens.append(segments)
+    return tokens
+
+
+def _candidate_words(segments: List[str]) -> Dict[int, List[Tuple[int, str]]]:
+    """start -> [(end, word)]: each run of consecutive segments read as one word."""
+    by_start: Dict[int, List[Tuple[int, str]]] = {}
+    for start in range(len(segments)):
+        word = ""
+        for end in range(start, len(segments)):
+            word += segments[end]
+            if len(word) > _LONGEST_TERM:
+                break
+            by_start.setdefault(start, []).append((end + 1, word))
+    return by_start
 
 
 def _is_prohibited(purpose: str) -> bool:
-    # Format characters (zero-width space, joiners) cannot hide a prohibited
-    # word: the text is checked with them dropped ("gamb<ZWSP>ling") and with
-    # them read as spaces ("lottery<ZWSP>tickets"), after compatibility
-    # folding. This only widens the prohibited screen; recognising a purpose
-    # still needs plain ASCII.
-    for joiner in ("", " "):
-        visible = "".join(joiner if unicodedata.category(ch) == "Cf" else ch for ch in purpose)
-        words = re.findall(r"[A-Z]+", unicodedata.normalize("NFKC", visible).upper())
-        if _names_prohibited(words):
-            return True
+    """True when some reading of the purpose names a prohibited purpose.
+
+    Each format character is read independently as either joining or
+    splitting the letters around it, so neither "gamb<ZWSP>ling" nor
+    "lottery<ZWSP>tickets" nor a mix of both can hide a prohibited word or
+    phrase. Words are still matched whole, so "EMBRACING" is not "RACING".
+    This only widens the prohibited screen; recognising a purpose still
+    needs plain ASCII.
+    """
+    tokens = _purpose_tokens(purpose)
+    if "".join("".join(segments) for segments in tokens) in _PROHIBITED_GLUED:
+        return True
+    candidates = [_candidate_words(segments) for segments in tokens]
+    for index, by_start in enumerate(candidates):
+        last = len(tokens[index])
+        for words in by_start.values():
+            for end, word in words:
+                if word in _PROHIBITED_WORDS or word in _PROHIBITED_GLUED:
+                    return True
+                seconds = _PHRASE_SECONDS.get(word)
+                if not seconds:
+                    continue
+                # The next word starts after a split at `end`, or at the
+                # start of the next token.
+                following = by_start.get(end, [])
+                if end == last and index + 1 < len(tokens):
+                    following = following + candidates[index + 1].get(0, [])
+                if any(next_word in seconds for _, next_word in following):
+                    return True
     return False
 
 
@@ -192,8 +238,8 @@ class RemittanceGuard:
             # Only the message needs the remaining headroom; if it cannot be
             # computed exactly the result is still LIMIT_EXCEEDED.
             try:
-                with exact_arithmetic():
-                    remaining_text = "$" + decimal_text(limit - usage)
+                with exact_arithmetic(allow_dropped_zeros=True):
+                    remaining_text = "$" + decimal_text(minimal_decimal(limit) - minimal_decimal(usage))
             except ValueError:
                 remaining_text = "not computable exactly"
             return {

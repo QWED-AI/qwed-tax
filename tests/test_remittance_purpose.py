@@ -35,7 +35,12 @@ def _check(purpose, amount="1000", usage="0"):
      # a format character between words reads as a separator (Devin)
      "lottery" + ZERO_WIDTH_SPACE + "tickets", "margin" + ZERO_WIDTH_SPACE + "trading",
      # betting forms of gaming
-     "online gaming", "real money gaming", "gaming winnings"],
+     "online gaming", "real money gaming", "gaming winnings",
+     # one format character inside a word and one between words (CodeRabbit)
+     "gamb" + ZERO_WIDTH_SPACE + "ling" + ZERO_WIDTH_SPACE + "tickets",
+     "lot" + ZERO_WIDTH_SPACE + "tery" + chr(0x2060) + "tickets",
+     "margin" + ZERO_WIDTH_SPACE + "tra" + ZERO_WIDTH_SPACE + "ding",
+     "for " + ZERO_WIDTH_SPACE + "ca" + ZERO_WIDTH_SPACE + "sino" + ZERO_WIDTH_SPACE + " fees"],
     ids=lambda v: repr(v)[:24],
 )
 def test_prohibited_purposes_are_blocked(purpose):
@@ -206,6 +211,32 @@ def test_limit_sum_is_exact(amount, usage, outcome):
     assert res["verified"] is (outcome == "WITHIN_LIMIT")
     if outcome == "INEXACT":
         assert diag.status is TaxDiagnosticStatus.BLOCKED
+
+
+def test_format_characters_do_not_make_partial_words_prohibited():
+    # Whole-word matching survives the soft breaks: no reading of these
+    # spells a prohibited word on its own.
+    for purpose in ["EMBRAC" + ZERO_WIDTH_SPACE + "ING", "better" + ZERO_WIDTH_SPACE + "ment",
+                    "terra" + ZERO_WIDTH_SPACE + "cing work"]:
+        res, _ = _check(purpose)
+        assert res["audit_trace"]["outcome"] == "UNKNOWN_PURPOSE", purpose
+
+
+def test_format_character_heavy_text_is_screened_quickly():
+    import time
+
+    started = time.perf_counter()
+    res, _ = _check(("a" + ZERO_WIDTH_SPACE) * 50000 + "casino")
+    assert time.perf_counter() - started < 5
+    assert res["audit_trace"]["outcome"] == "PROHIBITED"
+
+
+def test_headroom_ignores_padding_zeros():
+    # CodeRabbit: the strict subtraction raised on dropped zeros only, so the
+    # message said "not computable exactly" instead of $249000.
+    res, _ = _check("education", amount="250000", usage="1000." + "0" * 999)
+    assert res["audit_trace"]["outcome"] == "LIMIT_EXCEEDED"
+    assert res["error"].endswith("Remaining: $249000")
 
 
 def test_prohibited_word_inside_a_recognised_looking_text_still_blocks():

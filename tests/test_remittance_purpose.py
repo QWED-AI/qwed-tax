@@ -36,8 +36,8 @@ def _check(purpose, amount="1000", usage="0"):
      "lottery" + ZERO_WIDTH_SPACE + "tickets", "margin" + ZERO_WIDTH_SPACE + "trading",
      # betting forms of gaming
      "online gaming", "real money gaming", "gaming winnings",
-     # a compatibility marker next to the word: NFKC would fold it into a
-     # letter ("CASINOA"), so the raw text is read too
+     # a superscript or subscript marker next to the word separates it
+     # before NFKC, which would otherwise fold it into a letter ("CASINOA")
      "casino\u00aa", "lottery\u00ba tickets", "gambling\u1d43",
      # one format character inside a word and one between words (CodeRabbit)
      "gamb" + ZERO_WIDTH_SPACE + "ling" + ZERO_WIDTH_SPACE + "tickets",
@@ -219,7 +219,9 @@ def test_limit_sum_is_exact(amount, usage, outcome):
 @pytest.mark.parametrize(
     "purpose",
     ["\uff34\uff25\uff32RACING WORK FOR FAMILY HOME", "EMB\uff32ACING", "\u0416RACING",
-     "\u0436racing tickets", "casino\u00e9", "\uff42etterment"],
+     "\u0436racing tickets", "casino\u00e9", "\uff42etterment",
+     # a combining mark belongs to the letter before it (cubic)
+     "casino\u0338", "lot\u0301tery tickets", "gam\u0336bling"],
     ids=lambda v: v.encode("unicode_escape").decode()[:20],
 )
 def test_letters_outside_a_z_stay_inside_their_word(purpose):

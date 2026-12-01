@@ -1,3 +1,4 @@
+import itertools
 import re
 import unicodedata
 from decimal import Decimal
@@ -60,9 +61,6 @@ _SOFT_BREAK = "\x00"
 # are annotations next to a word, not part of it: NFKC would fold them into
 # letters ("casino" + U+00AA becomes "CASINOA"), so they separate words.
 _MARKER_TAGS = ("<super>", "<sub>")
-# A word is a run of letters of any script, with soft breaks inside it.
-# Digits, punctuation and spaces separate words.
-_WORD_RUN = re.compile("(?:[^\\W\\d_]|" + _SOFT_BREAK + ")+")
 
 # Recognised LRS purposes (closed vocabulary): the whole normalised purpose
 # must be one of these. Free text is not classified, so anything else is
@@ -97,11 +95,18 @@ def _screen_char(ch: str) -> str:
     return ch
 
 
+def _is_word_char(ch: str) -> bool:
+    """Letters of any script, combining marks (which belong to the letter
+    before them), and soft breaks. Everything else separates words."""
+    return ch == _SOFT_BREAK or ch.isalpha() or unicodedata.category(ch).startswith("M")
+
+
 def _purpose_tokens(purpose: str) -> List[List[str]]:
     """Word tokens of the purpose, each split into segments at format characters.
 
     The text is NFKC-folded (full-width letters become ASCII) and
-    upper-cased. A word is a run of letters of any script; digits,
+    upper-cased. A word is a run of letters of any script with their
+    combining marks ("casino" + U+0338 is one word, not CASINO); digits,
     punctuation, spaces, a literal NUL and superscript or subscript markers
     separate words. A letter outside A-Z stays inside its word, so
     full-width "TER" + "RACING" is the word TERRACING, and a word with a
@@ -112,8 +117,10 @@ def _purpose_tokens(purpose: str) -> List[List[str]]:
     marked = "".join(_screen_char(ch) for ch in purpose)
     folded = unicodedata.normalize("NFKC", marked).upper()
     tokens = []
-    for run in _WORD_RUN.findall(folded):
-        segments = [segment for segment in run.split(_SOFT_BREAK) if segment]
+    for is_word, chars in itertools.groupby(folded, key=_is_word_char):
+        if not is_word:
+            continue
+        segments = [segment for segment in "".join(chars).split(_SOFT_BREAK) if segment]
         if segments:
             tokens.append(segments)
     return tokens

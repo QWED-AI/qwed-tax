@@ -1822,7 +1822,9 @@ class TestPoEMReviewRound4:
          "Pune; IN DIA; HQ", "Pune / BHA RAT",
          # whole-location codes with spaces, and subdivision codes in a part (Devin, cubic)
          "IN - MH", "IN \u2212 MH", "3 5 6", "I N D", "IN\u00a0-\u00a0MH", "Pune, IN-MH", "Pune, IN - MH",
-         "Mumbai (IN-MH)", "Pune; in-mh", "Hyderabad, IN-TG", "Hyderabad, IN-TS", "Raipur, IN-CG", "IN-DL"],
+         "Mumbai (IN-MH)", "Pune; in-mh", "Hyderabad, IN-TG", "Hyderabad, IN-TS", "Raipur, IN-CG", "IN-DL",
+         # a former code (Devin)
+         "IN-UL", "Dehradun, IN-UL"],
         ids=lambda v: v.encode("unicode_escape").decode()[:20],
     )
     def test_a_part_that_is_only_a_split_name_or_code_conflicts(self, location):

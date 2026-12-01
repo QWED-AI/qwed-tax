@@ -80,11 +80,12 @@ _LETTER_RUN = re.compile(r"[A-Z]+")
 # it also counts as one part of a location ("Pune, IN-MH").
 # Assigned ISO 3166-2:IN subdivision codes (states and union territories),
 # with both the codes ISO replaced in 2023 (CT, OR, TG, UT) and their new
-# forms (CG, OD, TS, UK), and the pre-2020 DD and DN. A generic IN-XX would
+# forms (CG, OD, TS, UK), the pre-2020 DD and DN, and UL (Uttaranchal, the
+# earlier code for Uttarakhand). A generic IN-XX would
 # also catch US state pairs such as "IN-MI" (Indiana-Michigan).
 _INDIA_SUBDIVISIONS = (
     "AN|AP|AR|AS|BR|CG|CH|CT|DD|DH|DL|DN|GA|GJ|HP|HR|JH|JK|KA|KL|LA|LD|MH|ML|MN|MP|MZ|"
-    "NL|OD|OR|PB|PY|RJ|SK|TG|TN|TR|TS|UK|UP|UT|WB"
+    "NL|OD|OR|PB|PY|RJ|SK|TG|TN|TR|TS|UK|UL|UP|UT|WB"
 )
 _INDIA_CODE_TEXT = re.compile(r"IN|IND|356|IN-(?:" + _INDIA_SUBDIVISIONS + ")")
 _INDIA_SUBDIVISION = re.compile(r"IN-(?:" + _INDIA_SUBDIVISIONS + ")")

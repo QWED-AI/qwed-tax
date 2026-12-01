@@ -12,7 +12,12 @@ import pytest
 
 from qwed_tax import TaxPreFlight
 from qwed_tax.address_guard import AddressGuard
-from qwed_tax.claims import canonical_claim_token, parse_claimed_amount
+from qwed_tax.claims import (
+    canonical_claim_token,
+    invalid_amount_claim_message,
+    parse_claimed_amount,
+)
+from qwed_tax.numeric import INEXACT_ARITHMETIC_MESSAGE
 from qwed_tax.diagnostics import TaxDiagnosticStatus
 from qwed_tax.guards.dtaa_guard import DTAAGuard
 from qwed_tax.guards.poem_guard import PoEMGuard
@@ -174,6 +179,8 @@ class TestTDSClaim:
         res, diag = self._diag(claimed_deduction=claim)
         assert res["verified"] is False
         assert diag.status is BLOCKED
+        # A fixed message, not the parser's exception text.
+        assert res["error"] == invalid_amount_claim_message("claimed_deduction")
 
     def test_below_threshold_requires_a_zero_claim(self):
         assert self.guard.calculate_deduction("PROFESSIONAL_FEES", "30000", "0", claimed_deduction="0")["verified"] is True
@@ -194,7 +201,7 @@ class TestTDSClaim:
     def test_inputs_beyond_exact_precision_fail_closed(self):
         res = self.guard.calculate_deduction("PROFESSIONAL_FEES", "9" * 1001, "0", claimed_deduction="0")
         assert res["verified"] is False
-        assert "exactly" in res["error"]
+        assert res["error"] == INEXACT_ARITHMETIC_MESSAGE
 
     @pytest.mark.parametrize("field", ["invoice_amount", "ytd_payment"])
     def test_negative_amounts_fail_closed(self, field):
@@ -302,6 +309,26 @@ class TestValuationClaim:
         assert diag.status is UNVERIFIABLE
         assert diag.proof_ref is None
 
+    def test_wrong_price_is_a_mismatch_even_when_shares_do_not_terminate(self):
+        # price 3, shares 100000/3. A wrong price claim must stay BLOCKED
+        # rather than be hidden behind the unverifiable share count.
+        res, diag = self._diag("100000", "3", "0", "10", claimed_price="4", claimed_shares="33333")
+        assert res["verified"] is False
+        assert res["audit_trace"]["outcome"] == "CONVERSION_MISMATCH"
+        assert "claimed price is 4" in res["error"]
+        assert diag.status is BLOCKED
+
+    def test_right_price_with_non_terminating_shares_claim_is_unverifiable(self):
+        res, diag = self._diag("100000", "3", "0", "10", claimed_price="3", claimed_shares="33333")
+        assert res["audit_trace"]["outcome"] == "SHARES_NOT_EXACT"
+        assert diag.status is UNVERIFIABLE
+
+    def test_right_price_alone_with_non_terminating_shares_is_verified(self):
+        res, diag = self._diag("100000", "3", "0", "10", claimed_price="3")
+        assert res["verified"] is True
+        assert res["shares_issued"] is None
+        assert diag.status is VERIFIED
+
     @pytest.mark.parametrize("investment", ["Infinity", "NaN", None, True])
     def test_non_finite_or_non_numeric_input_fails_closed(self, investment):
         # On main, an "Infinity" investment returned verified=True with
@@ -401,6 +428,18 @@ class TestPoEMClaim:
         assert res["is_aboi"] is False
         assert res["residency"] == "RESIDENT"
         assert res["verified"] is False
+
+    def test_proof_binds_exact_amounts_not_rounded_ratios(self):
+        # 0.4999...9 and 0.5 both display as ratio "0.5"; the hashed trace
+        # must still tell them apart.
+        total = "1" + "0" * 31
+        under, _ = _poem(assets_total=total, assets_outside_india=str(5 * 10**30 - 1),
+                         key_management_location="India", claimed_residency="RESIDENT")
+        half, _ = _poem(assets_total=total, assets_outside_india=str(5 * 10**30),
+                        key_management_location="India", claimed_residency="NON_RESIDENT")
+        assert under["metrics"]["assets_outside_ratio"] == half["metrics"]["assets_outside_ratio"] == "0.5"
+        assert under["audit_trace"]["inputs"]["assets_outside_india"] != half["audit_trace"]["inputs"]["assets_outside_india"]
+        assert under["verified"] is True and half["verified"] is True
 
     def test_exactly_fifty_percent_passes_aboi(self):
         res, _ = _poem(
@@ -709,8 +748,14 @@ class TestPreFlightClaims:
         report = self.pf.audit_transaction({**self.CORPORATE, "claimed_shares": "25000", "claimed_price": "5"})
         assert report["allowed"] is False
 
-    def test_corporate_action_empty_claimed_price_is_ignored(self):
+    def test_corporate_action_empty_claimed_price_blocks(self):
+        # An explicitly given but empty claim fails closed, not ignored.
         report = self.pf.audit_transaction({**self.CORPORATE, "claimed_shares": "25000", "claimed_price": ""})
+        assert report["allowed"] is False
+        assert "Invalid claimed_price" in report["blocks"][0]
+
+    def test_corporate_action_null_claimed_price_is_absent(self):
+        report = self.pf.audit_transaction({**self.CORPORATE, "claimed_shares": "25000", "claimed_price": None})
         assert report["allowed"] is True
 
     @pytest.mark.parametrize("claim", ["2.5e4", 25000.0, " 25000"])

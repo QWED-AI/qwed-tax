@@ -3,7 +3,8 @@ import re
 from .models import Address, State
 
 # A full ZIP code: five ASCII digits, optionally followed by -NNNN (ZIP+4).
-_ZIP_PATTERN = re.compile(r"[0-9]{5}(?:-[0-9]{4})?")
+# re.ASCII is load-bearing: without it \d matches any Unicode decimal digit.
+_ZIP_PATTERN = re.compile(r"\d{5}(?:-\d{4})?", re.ASCII)
 
 class AddressGuard:
     """
@@ -39,7 +40,7 @@ class AddressGuard:
         if not _ZIP_PATTERN.fullmatch(address.zip_code):
             return {
                 "verified": False,
-                "message": f"Zip {address.zip_code!r} is not a 5-digit ZIP or ZIP+4 code. Address cannot be checked.",
+                "message": "Zip code is not a 5-digit ZIP or ZIP+4 code. Address cannot be checked.",
             }
 
         zip_prefix = address.zip_code[:2]

@@ -15,13 +15,23 @@ from typing import Any, Mapping, Optional
 # part. Python's Decimal also accepts signs, exponents ("1e3"), underscores
 # ("10_000"), surrounding whitespace and non-ASCII digits ("１０００"), which
 # other parsers (JavaScript's parseInt, for one) read differently, so those
-# are rejected.
-_CLAIM_AMOUNT_PATTERN = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+# are rejected. re.ASCII is load-bearing: without it \d matches any Unicode
+# decimal digit.
+_CLAIM_AMOUNT_PATTERN = re.compile(r"\d+(?:\.\d+)?", re.ASCII)
 
 # A claimed enum value: ASCII letters, digits, spaces, hyphens and underscores.
 # Separators are ignored and case is folded, as for ClassificationGuard claims.
 _CLAIM_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9 _-]+")
 _CLAIM_TOKEN_SEPARATORS = re.compile(r"[ _-]+")
+
+
+def invalid_amount_claim_message(field_name: str) -> str:
+    """Fixed, caller-safe reason for a claimed amount that failed to parse."""
+    return (
+        f"Invalid {field_name}. Expected a non-negative plain decimal string such as "
+        "\"1000.50\", an int or a Decimal (no float, boolean, sign, exponent, "
+        "separators or whitespace)."
+    )
 
 
 def parse_claimed_amount(value: Any, field_name: str) -> Decimal:

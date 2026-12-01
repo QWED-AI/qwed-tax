@@ -1,14 +1,15 @@
 from decimal import Decimal
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from qwed_tax.audit import SAFE_CONVERSION, build_trace
-from qwed_tax.claims import parse_claimed_amount
+from qwed_tax.claims import invalid_amount_claim_message, parse_claimed_amount
 from qwed_tax.diagnostics import TaxDiagnosticResult
 from qwed_tax.numeric import (
+    INEXACT_ARITHMETIC_MESSAGE,
     decimal_text,
     exact_arithmetic,
     exact_quotient,
-    parse_decimal_input,
+    parse_decimal_field,
 )
 
 class ValuationGuard:
@@ -42,6 +43,7 @@ class ValuationGuard:
 
         The guard does not model share rounding: when Investment / Price is
         not a terminating decimal, a claimed share count cannot be verified.
+        A wrong claimed price is still reported as a mismatch in that case.
         """
         raw_inputs = {
             "investment": str(investment),
@@ -49,65 +51,13 @@ class ValuationGuard:
             "discount": str(discount),
             "next_round_price": str(next_round_price),
         }
-        try:
-            d_inv = parse_decimal_input(investment, "investment")
-            d_cap = parse_decimal_input(cap, "cap")
-            d_disc = parse_decimal_input(discount, "discount")
-            d_next = parse_decimal_input(next_round_price, "next_round_price")
-        except ValueError:
-            return {
-                "verified": False,
-                "error": "Invalid numerical input for valuation.",
-                "audit_trace": build_trace(SAFE_CONVERSION, "INVALID_INPUT", raw_inputs),
-            }
-
-        if not (Decimal("0") <= d_disc < Decimal("1")):
-            return {
-                "verified": False,
-                "error": "Discount must be between 0 and 1.",
-                "audit_trace": build_trace(SAFE_CONVERSION, "INVALID_DISCOUNT", {"discount": raw_inputs["discount"]}),
-            }
-        if d_cap <= 0 or d_next <= 0 or d_inv <= 0:
-            return {
-                "verified": False,
-                "error": "Cap, next round price, and investment must be positive.",
-                "audit_trace": build_trace(SAFE_CONVERSION, "NON_POSITIVE_INPUT", {"cap": raw_inputs["cap"], "next_round_price": raw_inputs["next_round_price"], "investment": raw_inputs["investment"]}),
-            }
-
-        try:
-            with exact_arithmetic():
-                discounted_price = d_next * (1 - d_disc)
-            final_price = min(d_cap, discounted_price)
-            if final_price <= 0:
-                return {
-                    "verified": False,
-                    "error": "Final price resolved to zero — cannot compute shares.",
-                    "audit_trace": build_trace(SAFE_CONVERSION, "ZERO_PRICE", {"final_price": decimal_text(final_price)}),
-                }
-            shares = exact_quotient(d_inv, final_price)
-        except ValueError as exc:
-            return {
-                "verified": False,
-                "error": str(exc),
-                "audit_trace": build_trace(SAFE_CONVERSION, "INEXACT_INPUT", raw_inputs),
-            }
-        method = "CAP" if final_price == d_cap else "DISCOUNT"
-
-        result: Dict[str, Any] = {
-            "deterministic_price": decimal_text(final_price),
-            "shares_issued": decimal_text(shares) if shares is not None else None,
-            "shares_exact": shares is not None,
-            "method": method,
-        }
-        trace_inputs: Dict[str, Any] = {
-            "investment": decimal_text(d_inv),
-            "cap": decimal_text(d_cap),
-            "discount": decimal_text(d_disc),
-            "next_round_price": decimal_text(d_next),
-            "final_price": result["deterministic_price"],
-            "shares_issued": result["shares_issued"],
-            "method": method,
-        }
+        values, error = self._parse_inputs(investment, cap, discount, next_round_price, raw_inputs)
+        if error is not None:
+            return error
+        computed, error = self._compute(values, raw_inputs)
+        if error is not None:
+            return error
+        result, trace_inputs = self._computed_result(values, computed)
 
         if claimed_price is None and claimed_shares is None:
             result.update(
@@ -118,16 +68,134 @@ class ValuationGuard:
             )
             return result
 
-        claims: Dict[str, Decimal] = {}
+        return self._apply_claims(result, trace_inputs, computed, claimed_price, claimed_shares)
+
+    @staticmethod
+    def _parse_inputs(
+        investment: Any,
+        cap: Any,
+        discount: Any,
+        next_round_price: Any,
+        raw_inputs: Dict[str, str],
+    ) -> Tuple[Optional[Dict[str, Decimal]], Optional[Dict[str, Any]]]:
+        values: Dict[str, Decimal] = {}
+        for name, raw in (
+            ("investment", investment),
+            ("cap", cap),
+            ("discount", discount),
+            ("next_round_price", next_round_price),
+        ):
+            parsed, reason = parse_decimal_field(raw, name)
+            if reason is not None:
+                return None, {
+                    "verified": False,
+                    "error": "Invalid numerical input for valuation.",
+                    "audit_trace": build_trace(SAFE_CONVERSION, "INVALID_INPUT", raw_inputs),
+                }
+            values[name] = parsed
+
+        if not (Decimal("0") <= values["discount"] < Decimal("1")):
+            return None, {
+                "verified": False,
+                "error": "Discount must be between 0 and 1.",
+                "audit_trace": build_trace(SAFE_CONVERSION, "INVALID_DISCOUNT", {"discount": raw_inputs["discount"]}),
+            }
+        if values["cap"] <= 0 or values["next_round_price"] <= 0 or values["investment"] <= 0:
+            return None, {
+                "verified": False,
+                "error": "Cap, next round price, and investment must be positive.",
+                "audit_trace": build_trace(SAFE_CONVERSION, "NON_POSITIVE_INPUT", {"cap": raw_inputs["cap"], "next_round_price": raw_inputs["next_round_price"], "investment": raw_inputs["investment"]}),
+            }
+        return values, None
+
+    @staticmethod
+    def _compute(
+        values: Dict[str, Decimal], raw_inputs: Dict[str, str]
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
         try:
-            if claimed_price is not None:
-                claims["claimed_price"] = parse_claimed_amount(claimed_price, "claimed_price")
-            if claimed_shares is not None:
-                claims["claimed_shares"] = parse_claimed_amount(claimed_shares, "claimed_shares")
-        except ValueError as exc:
+            with exact_arithmetic():
+                discounted_price = values["next_round_price"] * (1 - values["discount"])
+            final_price = min(values["cap"], discounted_price)
+            if final_price <= 0:
+                return None, {
+                    "verified": False,
+                    "error": "Final price resolved to zero — cannot compute shares.",
+                    "audit_trace": build_trace(SAFE_CONVERSION, "ZERO_PRICE", {"final_price": decimal_text(final_price)}),
+                }
+            shares = exact_quotient(values["investment"], final_price)
+        except ValueError:
+            return None, {
+                "verified": False,
+                "error": INEXACT_ARITHMETIC_MESSAGE,
+                "audit_trace": build_trace(SAFE_CONVERSION, "INEXACT_INPUT", raw_inputs),
+            }
+        method = "CAP" if final_price == values["cap"] else "DISCOUNT"
+        return {"final_price": final_price, "shares": shares, "method": method}, None
+
+    @staticmethod
+    def _computed_result(
+        values: Dict[str, Decimal], computed: Dict[str, Any]
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        shares = computed["shares"]
+        result: Dict[str, Any] = {
+            "deterministic_price": decimal_text(computed["final_price"]),
+            "shares_issued": decimal_text(shares) if shares is not None else None,
+            "shares_exact": shares is not None,
+            "method": computed["method"],
+        }
+        trace_inputs: Dict[str, Any] = {
+            "investment": decimal_text(values["investment"]),
+            "cap": decimal_text(values["cap"]),
+            "discount": decimal_text(values["discount"]),
+            "next_round_price": decimal_text(values["next_round_price"]),
+            "final_price": result["deterministic_price"],
+            "shares_issued": result["shares_issued"],
+            "method": computed["method"],
+        }
+        return result, trace_inputs
+
+    @staticmethod
+    def _parse_claims(
+        claimed_price: Optional[Any], claimed_shares: Optional[Any]
+    ) -> Tuple[Dict[str, Decimal], Optional[str]]:
+        """Return (claims, None), or ({}, name of the claim that failed to parse)."""
+        claims: Dict[str, Decimal] = {}
+        for name, value in (("claimed_price", claimed_price), ("claimed_shares", claimed_shares)):
+            if value is None:
+                continue
+            try:
+                claims[name] = parse_claimed_amount(value, name)
+            except ValueError:
+                return {}, name
+        return claims, None
+
+    @staticmethod
+    def _mismatches(result: Dict[str, Any], claims: Dict[str, Decimal], computed: Dict[str, Any]) -> list:
+        mismatches = []
+        if "claimed_price" in claims and claims["claimed_price"] != computed["final_price"]:
+            mismatches.append(
+                f"computed price is {result['deterministic_price']}, claimed price is {result['claimed_price']}"
+            )
+        shares = computed["shares"]
+        if "claimed_shares" in claims and shares is not None and claims["claimed_shares"] != shares:
+            mismatches.append(
+                f"computed shares are {result['shares_issued']}, claimed shares are {result['claimed_shares']}"
+            )
+        return mismatches
+
+    def _apply_claims(
+        self,
+        result: Dict[str, Any],
+        trace_inputs: Dict[str, Any],
+        computed: Dict[str, Any],
+        claimed_price: Optional[Any],
+        claimed_shares: Optional[Any],
+    ) -> Dict[str, Any]:
+        claims, invalid_name = self._parse_claims(claimed_price, claimed_shares)
+        if invalid_name is not None:
             result.update(
                 verified=False,
-                error=str(exc),
+                error=invalid_amount_claim_message(invalid_name),
                 audit_trace=build_trace(SAFE_CONVERSION, "INVALID_CLAIM", trace_inputs),
             )
             return result
@@ -136,36 +204,25 @@ class ValuationGuard:
             result[name] = decimal_text(value)
             trace_inputs[name] = decimal_text(value)
 
-        if "claimed_shares" in claims and shares is None:
+        # A proven mismatch (for example a wrong price) is reported before the
+        # share count is classed as unverifiable.
+        mismatches = self._mismatches(result, claims, computed)
+        if mismatches:
+            outcome = "CONVERSION_MISMATCH"
+            result.update(verified=False, error="Conversion mismatch: " + "; ".join(mismatches) + ".")
+        elif "claimed_shares" in claims and computed["shares"] is None:
+            outcome = "SHARES_NOT_EXACT"
             result.update(
                 verified=False,
                 error=(
                     "Investment / price is not a terminating decimal, and the guard does not "
                     "model share rounding, so claimed_shares cannot be verified."
                 ),
-                audit_trace=build_trace(SAFE_CONVERSION, "SHARES_NOT_EXACT", trace_inputs),
             )
-            return result
-
-        mismatches = []
-        if "claimed_price" in claims and claims["claimed_price"] != final_price:
-            mismatches.append(
-                f"computed price is {result['deterministic_price']}, claimed price is {result['claimed_price']}"
-            )
-        if "claimed_shares" in claims and claims["claimed_shares"] != shares:
-            mismatches.append(
-                f"computed shares are {result['shares_issued']}, claimed shares are {result['claimed_shares']}"
-            )
-        verified = not mismatches
-        result.update(
-            verified=verified,
-            error=None if verified else "Conversion mismatch: " + "; ".join(mismatches) + ".",
-            audit_trace=build_trace(
-                SAFE_CONVERSION,
-                "CONVERSION_VERIFIED" if verified else "CONVERSION_MISMATCH",
-                trace_inputs,
-            ),
-        )
+        else:
+            outcome = "CONVERSION_VERIFIED"
+            result.update(verified=True, error=None)
+        result["audit_trace"] = build_trace(SAFE_CONVERSION, outcome, trace_inputs)
         return result
 
     @staticmethod

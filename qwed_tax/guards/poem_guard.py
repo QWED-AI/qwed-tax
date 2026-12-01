@@ -5,7 +5,12 @@ from typing import Any, Dict, Optional
 from qwed_tax.audit import POEM_CBDT_6_2017, POEM_SECTION_6_3, build_trace
 from qwed_tax.claims import canonical_claim_token
 from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import decimal_text, exact_arithmetic, parse_decimal_input
+from qwed_tax.numeric import (
+    INEXACT_ARITHMETIC_MESSAGE,
+    decimal_text,
+    exact_arithmetic,
+    parse_decimal_input,
+)
 
 RATIO_SCALE = Decimal("0.0001")
 
@@ -119,8 +124,8 @@ class PoEMGuard:
                 and self._at_least_half(Decimal(employees_outside_india), Decimal(employees_total))
                 and self._at_least_half(parsed_values["payroll_outside"], parsed_values["payroll_total"])
             )
-        except ValueError as exc:
-            return self._unverifiable(str(exc))
+        except ValueError:
+            return self._unverifiable(INEXACT_ARITHMETIC_MESSAGE)
 
         if is_aboi:
             # If Active Business is Outside India, PoEM is presumed Outside UNLESS majority board meetings in India.
@@ -161,6 +166,14 @@ class PoEMGuard:
                 "assets_outside_ratio": decimal_text(assets_ratio),
                 "employees_outside_ratio": decimal_text(emp_ratio),
                 "payroll_outside_ratio": decimal_text(payroll_ratio),
+                # Exact amounts behind the 50% tests; the ratios above are
+                # rounded, so 49.999...% and 50% would hash the same.
+                "assets_total": decimal_text(parsed_values["assets_total"]),
+                "assets_outside_india": decimal_text(parsed_values["assets_outside"]),
+                "employees_total": employees_total,
+                "employees_outside_india": employees_outside_india,
+                "payroll_total": decimal_text(parsed_values["payroll_total"]),
+                "payroll_outside_india": decimal_text(parsed_values["payroll_outside"]),
                 "key_management_location": key_management_location,
             },
             claimed_residency,

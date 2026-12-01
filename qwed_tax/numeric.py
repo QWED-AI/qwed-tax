@@ -11,7 +11,7 @@ from decimal import (
     Rounded,
     localcontext,
 )
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Optional, Tuple
 
 # Arithmetic whose result is compared for exact equality with a claim must not
 # round silently. The default Decimal context keeps 28 significant digits, so
@@ -24,25 +24,44 @@ _EXACT_CONTEXT = Context(
 )
 
 
-def parse_decimal_input(value: Any, field_name: str) -> Decimal:
-    """Parse a numeric input into a finite Decimal or raise ValueError."""
+def parse_decimal_field(value: Any, field_name: str) -> Tuple[Optional[Decimal], Optional[str]]:
+    """Parse a numeric input into a finite Decimal without raising.
+
+    Returns (value, None), or (None, reason) where reason is a fixed message
+    built from the field name only, safe to return to callers.
+    """
     if isinstance(value, bool):
-        raise ValueError(f"{field_name} must be a numeric value.")
+        return None, f"{field_name} must be a numeric value."
 
     try:
         parsed = Decimal(str(value))
-    except (InvalidOperation, ValueError) as exc:
-        raise ValueError(f"{field_name} must be a numeric value.") from exc
+    except (InvalidOperation, ValueError):
+        return None, f"{field_name} must be a numeric value."
 
     if not parsed.is_finite():
-        raise ValueError(f"{field_name} must be a finite numeric value.")
+        return None, f"{field_name} must be a finite numeric value."
 
+    return parsed, None
+
+
+def parse_decimal_input(value: Any, field_name: str) -> Decimal:
+    """Parse a numeric input into a finite Decimal or raise ValueError."""
+    parsed, reason = parse_decimal_field(value, field_name)
+    if reason is not None:
+        raise ValueError(reason)
     return parsed
 
 
 def decimal_text(value: Decimal) -> str:
     """Return a stable plain-string representation for Decimal outputs."""
     return format(value, "f")
+
+
+# Fixed, caller-safe reason for a computation that exact_arithmetic() or
+# exact_quotient() refused.
+INEXACT_ARITHMETIC_MESSAGE = (
+    "Inputs cannot be computed exactly: the result would be rounded or is out of range."
+)
 
 
 @contextmanager
@@ -52,9 +71,7 @@ def exact_arithmetic() -> Iterator[None]:
         with localcontext(_EXACT_CONTEXT):
             yield
     except DecimalException as exc:
-        raise ValueError(
-            "Inputs cannot be computed exactly: the result would be rounded or is out of range."
-        ) from exc
+        raise ValueError(INEXACT_ARITHMETIC_MESSAGE) from exc
 
 
 def exact_quotient(dividend: Decimal, divisor: Decimal) -> Optional[Decimal]:

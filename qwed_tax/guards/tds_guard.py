@@ -2,9 +2,14 @@ from decimal import Decimal
 from typing import Any, Dict, Optional
 
 from qwed_tax.audit import TDS_194C, TDS_194H, TDS_194I, TDS_194J, build_trace
-from qwed_tax.claims import parse_claimed_amount
+from qwed_tax.claims import invalid_amount_claim_message, parse_claimed_amount
 from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import decimal_text, exact_arithmetic, parse_decimal_input
+from qwed_tax.numeric import (
+    INEXACT_ARITHMETIC_MESSAGE,
+    decimal_text,
+    exact_arithmetic,
+    parse_decimal_input,
+)
 
 class TDSGuard:
     """
@@ -78,8 +83,8 @@ class TDSGuard:
                 if deduction_required:
                     deduction = inv_amt * rule["rate"]
                     net_payable = inv_amt - deduction
-        except ValueError as exc:
-            return {"verified": False, "error": str(exc)}
+        except ValueError:
+            return {"verified": False, "error": INEXACT_ARITHMETIC_MESSAGE}
 
         trace_inputs: Dict[str, Any] = {
             "service_type": rule_key,
@@ -115,10 +120,10 @@ class TDSGuard:
 
         try:
             claimed = parse_claimed_amount(claimed_deduction, "claimed_deduction")
-        except ValueError as exc:
+        except ValueError:
             result.update(
                 verified=False,
-                error=str(exc),
+                error=invalid_amount_claim_message("claimed_deduction"),
                 audit_trace=build_trace(rule["rule"], "INVALID_CLAIM", trace_inputs),
             )
             return result

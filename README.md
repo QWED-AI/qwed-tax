@@ -227,7 +227,7 @@ if not report["allowed"]:
 
 > ℹ️ A claim is considered verified only when a supported `action` is provided and at least one deterministic check is actually executed.
 
-> ℹ️ A guard returns `verified=True` only when a claimed value matches the value it computes exactly. Without a claim it returns `computed_only=True` with `verified=False`, and `to_diagnostic()` maps that to `UNVERIFIABLE`. In `TaxPreFlight`, `pay_invoice` requires `claimed_deduction` and a `corporate_action` convertible-note check requires `claimed_shares`. Pass claimed amounts as plain decimal strings (`"5000.00"`), ints or `Decimal`; floats and forms such as `"5e3"` or `"5_000"` are rejected.
+> ℹ️ `TDSGuard`, `ValuationGuard`, `PoEMGuard`, `DTAAGuard`, `ReciprocityGuard` and `InvestmentGuard` return `verified=True` only when a claimed value matches the value they compute exactly. Without a claim they return `computed_only=True` with `verified=False`; for TDS, Valuation and PoEM, `to_diagnostic()` maps that to `UNVERIFIABLE`. `AddressGuard` has no claim to compare and never returns `verified=True`: a matching ZIP prefix is reported as `heuristic_only`. In `TaxPreFlight`, `pay_invoice` requires `claimed_deduction` and a `corporate_action` convertible-note check requires `claimed_shares`. Pass claimed amounts as plain decimal strings (`"5000.00"`), ints or `Decimal`; floats and forms such as `"5e3"` or `"5_000"` are rejected.
 
 > ℹ️ Python: `worker_type` must be one of `W2` / `W-2` / `EMPLOYEE` or `1099` / `1099-NEC` / `CONTRACTOR` / `INDEPENDENT CONTRACTOR` (any case). Other text is rejected, not interpreted. All three `worker_facts` must be booleans. The TypeScript SDK compares `worker_type` exactly, so pass `"W2"` or `"1099"` there.
 

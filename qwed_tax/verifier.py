@@ -324,7 +324,9 @@ class TaxPreFlight:
             intent["cap_price"],
             intent["discount"],
             intent["next_round_price"],
-            claimed_price=intent["claimed_price"] if self._has_field(intent, "claimed_price") else None,
+            # An explicitly given claimed_price is checked even when empty, so
+            # "" fails closed as an invalid claim instead of being ignored.
+            claimed_price=intent.get("claimed_price"),
             claimed_shares=intent["claimed_shares"],
         )
         if val_check["verified"] is not True:

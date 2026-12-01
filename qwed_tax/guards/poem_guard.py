@@ -337,14 +337,18 @@ class PoEMGuard:
             return "invalid"
         if not location.strip():
             return "absent"
-        # NFKC folds full-width and other compatibility forms, so they cannot
-        # hide India from the conflict check. The exact reading below still
-        # needs the original text to be ASCII.
-        normalized = " ".join(unicodedata.normalize("NFKC", location).split()).upper()
+        normalized = " ".join(location.split()).upper()
         if location.isascii() and normalized == "INDIA":
             return "india"
-        if PoEMGuard._names_india(normalized) or _INDIA_CODE_TEXT.fullmatch(normalized):
-            return "mentions_india"
+        # The conflict check reads both the text as given and its NFKC form.
+        # NFKC folds full-width and other compatibility forms (full-width INDIA),
+        # but it can also turn a marker next to a word into a letter
+        # ("India" + U+00AA becomes "INDIAA"), so it may not replace the
+        # original reading. The exact reading above still needs ASCII.
+        folded = " ".join(unicodedata.normalize("NFKC", location).split()).upper()
+        for text in (normalized, folded):
+            if PoEMGuard._names_india(text) or _INDIA_CODE_TEXT.fullmatch(text):
+                return "mentions_india"
         return "other"
 
     @staticmethod

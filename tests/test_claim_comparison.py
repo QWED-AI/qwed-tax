@@ -1761,6 +1761,28 @@ class TestPoEMReviewRound4:
         assert first["audit_trace"]["inputs"]["key_management_in_india"] is False
         assert PoEMGuard.to_diagnostic(first).proof_ref != PoEMGuard.to_diagnostic(second).proof_ref
 
+    @pytest.mark.parametrize("location", ["Singapore", None])
+    def test_domestic_proof_binds_the_flag(self, location):
+        # Devin, cubic: only the flag differs, so only it can change the proof.
+        refs = {
+            PoEMGuard.to_diagnostic(_poem(is_foreign_incorp=False, key_management_location=location,
+                                          key_management_in_india=flag, claimed_residency="RESIDENT")[0]).proof_ref
+            for flag in (True, False, None)
+        }
+        assert len(refs) == 3
+
+    @pytest.mark.parametrize(
+        "location",
+        ["Mumbai, India\u00aa", "Mumbai, India\u1d43", "India\u00ba", "\u1d2eharat India"],
+        ids=["ordinal a", "modifier a", "ordinal o", "modifier B"],
+    )
+    def test_compatibility_markers_next_to_india_still_conflict(self, location):
+        # Devin: NFKC turned a marker into a letter ("INDIAA") and hid India.
+        res, _ = _shell(key_management_location=location, key_management_in_india=False,
+                        claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
     def test_distinct_domestic_names_give_distinct_proofs(self):
         a = PoEMGuard.to_diagnostic(_poem(is_foreign_incorp=False, company_name="A Ltd", claimed_residency="RESIDENT")[0])
         b = PoEMGuard.to_diagnostic(_poem(is_foreign_incorp=False, company_name="B Ltd", claimed_residency="RESIDENT")[0])

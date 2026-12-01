@@ -114,6 +114,19 @@ class InputCreditGuard:
         except ValueError as exc:
             return {"verified": False, "eligible_itc": "0", "reason": str(exc)}
 
+        # A negative amount would land in the gift "<= 50,000" branch, and a
+        # negative tax_paid would be echoed as eligible credit (#66).
+        for name, value in (("amount", parsed_amount), ("tax_paid", parsed_tax_paid)):
+            if value < 0:
+                return {
+                    "verified": False,
+                    "eligible_itc": "0",
+                    "reason": f"{name} must be a non-negative numeric value.",
+                    "audit_trace": build_trace(
+                        ITC_ELIGIBLE, "NEGATIVE_AMOUNT", {"field": name, "value": decimal_text(value)}
+                    ),
+                }
+
         # Gift threshold: gifts of 50,000 INR or less remain eligible; only amounts above that block.
         if normalized_cat == _GIFT:
             if parsed_amount <= Decimal("50000"):

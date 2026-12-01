@@ -98,3 +98,65 @@ class TestITCCategoryVocabulary:
             {"action": "expense_claim", "expense_category": category, "amount": "1000", "tax_paid": "180"}
         )
         assert report["allowed"] is allowed
+
+
+# ---------------------------------------------------------------------------
+# Negative amounts: ITC and Form 1099 (#66 item 5)
+# ---------------------------------------------------------------------------
+
+from decimal import Decimal  # noqa: E402
+
+from qwed_tax.jurisdictions.us.form1099_guard import Form1099Guard  # noqa: E402
+from qwed_tax.models import ContractorPayment, PaymentType  # noqa: E402
+
+
+class TestITCNegativeAmounts:
+    def setup_method(self):
+        self.guard = InputCreditGuard()
+
+    @pytest.mark.parametrize("category", ["gift to employee", "office supplies", "catering"])
+    @pytest.mark.parametrize("amount, tax_paid", [("-100000", "18000"), ("-0.01", "180"), ("1000", "-180"), ("-1000", "-180")])
+    def test_negative_amount_or_tax_paid_fails_closed(self, category, amount, tax_paid):
+        # On main, a -100000 gift landed in the "<= 50,000" branch and
+        # certified the full 18000 as eligible ITC.
+        res = self.guard.verify_itc_eligibility(category, amount, tax_paid)
+        assert res["verified"] is False
+        assert res["eligible_itc"] == "0"
+        assert InputCreditGuard.to_diagnostic(res).status is BLOCKED
+
+    def test_negative_check_names_the_field(self):
+        assert "tax_paid" in self.guard.verify_itc_eligibility("office supplies", "1000", "-1")["reason"]
+        assert "amount" in self.guard.verify_itc_eligibility("office supplies", "-1", "1")["reason"]
+
+    @pytest.mark.parametrize("amount, tax_paid", [("0", "0"), ("-0", "0"), ("50000", "9000")])
+    def test_zero_and_boundary_amounts_still_work(self, amount, tax_paid):
+        assert self.guard.verify_itc_eligibility("gift to employee", amount, tax_paid)["verified"] is True
+
+    def test_preflight_blocks_negative_expense(self):
+        report = TaxPreFlight().audit_transaction(
+            {"action": "expense_claim", "expense_category": "gift to employee", "amount": "-100000", "tax_paid": "18000"}
+        )
+        assert report["allowed"] is False
+
+
+class TestForm1099NegativeAmounts:
+    def _payment(self, amount, ptype=PaymentType.NON_EMPLOYEE_COMPENSATION):
+        return ContractorPayment(contractor_id="C1", payment_type=ptype, amount=Decimal(amount), calendar_year=2025)
+
+    @pytest.mark.parametrize("amount", ["-700", "-0.01", "-600"])
+    def test_negative_amount_is_unverifiable(self, amount):
+        # On main, -700 NEC gave a confident filing_required=False.
+        res = Form1099Guard().verify_filing_requirement(self._payment(amount))
+        assert res["filing_required"] == "UNVERIFIABLE"
+
+    @pytest.mark.parametrize("amount", ["NaN", "Infinity", "-Infinity"])
+    def test_non_finite_amount_is_unverifiable(self, amount):
+        payment = ContractorPayment.model_construct(
+            contractor_id="C1", payment_type=PaymentType.NON_EMPLOYEE_COMPENSATION,
+            amount=Decimal(amount), calendar_year=2025,
+        )
+        assert Form1099Guard().verify_filing_requirement(payment)["filing_required"] == "UNVERIFIABLE"
+
+    @pytest.mark.parametrize("amount, required", [("0", False), ("-0", False), ("599.99", False), ("600", True), ("700", True)])
+    def test_non_negative_amounts_unchanged(self, amount, required):
+        assert Form1099Guard().verify_filing_requirement(self._payment(amount))["filing_required"] is required

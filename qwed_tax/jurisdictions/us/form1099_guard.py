@@ -31,6 +31,15 @@ class Form1099Guard:
                 "reason": f"No filing rule configured for payment type '{ptype}'. Cannot verify filing requirement — manual determination required.",
             }
 
+        # A negative or non-finite amount is malformed, not "below the
+        # threshold": answering "no filing required" would be a guess (#66).
+        if not isinstance(amount, Decimal) or not amount.is_finite() or amount < 0:
+            return {
+                "filing_required": "UNVERIFIABLE",
+                "form": None,
+                "reason": "Payment amount must be a finite, non-negative value. Cannot verify filing requirement.",
+            }
+
         form_name, threshold = rule
         if amount >= threshold:
             return {

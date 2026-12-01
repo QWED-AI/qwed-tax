@@ -137,7 +137,7 @@ If a feature requires live data sync, classification-corpus maintenance, or fili
 4.  **RemittanceGuard (FEMA)**:
     *   **LRS Limit**: Enforces $250,000 annual limit per PAN.
     *   **Prohibited**: Blocks gambling, betting, lottery, racing, sweepstakes, margin trading and similar purposes (FEMA Schedule I and LRS), matched as whole words or phrases.
-    *   **Purpose codes**: `verify_lrs_limit` verifies only a recognised purpose. Case and surrounding whitespace are ignored, and runs of spaces, hyphens or underscores are read as one underscore (`Medical-Treatment` = `medical_treatment`), but run-together forms such as `medicaltreatment` are not recognised. These aliases are accepted:
+    *   **Purpose codes**: `verify_lrs_limit` verifies only a recognised purpose, written in plain ASCII. Case is ignored; leading and trailing whitespace, hyphens and underscores are dropped; and runs of them inside are read as one underscore (`Medical-Treatment` = `medical_treatment`). Run-together forms such as `medicaltreatment`, and any non-ASCII character (including a no-break space), make the purpose unrecognised. These aliases are accepted:
         *   `education`: `study`, `studies`, `study_abroad`, `studies_abroad`, `tuition`
         *   `medical_treatment`: `medical`, `medical_expenses`
         *   `travel`: `private_visit`, `tourism`

@@ -1150,7 +1150,7 @@ class TestPreFlightClaims:
         assert report["allowed"] is False
         assert "startup_valuation" in report["blocks"][0]
 
-    LOAN_FIELDS = {"lender_type": "COMPANY", "borrower_role": "SUBSIDIARY", "interest_rate": "9", "market_rate": "8"}
+    LOAN_FIELDS = {"lender_type": "COMPANY", "borrower_role": "WHOLLY_OWNED_SUBSIDIARY", "interest_rate": "9", "market_rate": "8"}
 
     @pytest.mark.parametrize(
         "round_name",

@@ -1,16 +1,83 @@
 from decimal import Decimal
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from qwed_tax.audit import (
     ITC_BLOCKED_17_5,
     ITC_ELIGIBLE,
     ITC_GIFT_THRESHOLD,
+    ITC_INVALID_AMOUNT,
     ITC_PERSONAL_CONSUMPTION,
+    ITC_UNKNOWN_CATEGORY,
     build_trace,
 )
 from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import decimal_text, parse_decimal_input
+from qwed_tax.numeric import decimal_evidence, decimal_text, parse_decimal_field, within_exact_range
+
+
+# Closed vocabulary for expense_category (#66). A category is normalised
+# (ASCII only; surrounding whitespace stripped; "&" read as "AND"; runs of
+# spaces, hyphens and underscores folded to one "_"; upper case) and then
+# looked up here. Anything not listed is UNKNOWN_CATEGORY: the guard cannot
+# classify it, so it is never verified as eligible.
+_GIFT = "GIFT_TO_EMPLOYEE"
+_CATEGORY_ALIASES: Dict[str, str] = {
+    # Blocked under CGST Act, Section 17(5)
+    "FOOD_AND_BEVERAGE": "FOOD_AND_BEVERAGE",
+    "FOOD_AND_BEVERAGES": "FOOD_AND_BEVERAGE",
+    "FOOD_BEVERAGE": "FOOD_AND_BEVERAGE",
+    "FOOD_BEVERAGES": "FOOD_AND_BEVERAGE",
+    "CATERING": "CATERING",
+    "CATERING_SERVICE": "CATERING",
+    "CATERING_SERVICES": "CATERING",
+    "OUTDOOR_CATERING": "CATERING",
+    "RESTAURANT_SERVICE": "RESTAURANT_SERVICE",
+    "RESTAURANT_SERVICES": "RESTAURANT_SERVICE",
+    "RESTAURANT": "RESTAURANT_SERVICE",
+    "RESTAURANTS": "RESTAURANT_SERVICE",
+    "CLUB_MEMBERSHIP": "CLUB_MEMBERSHIP",
+    "CLUB_MEMBERSHIPS": "CLUB_MEMBERSHIP",
+    "HEALTH_INSURANCE": "HEALTH_INSURANCE",
+    "LIFE_INSURANCE": "HEALTH_INSURANCE",
+    "MOTOR_VEHICLE": "MOTOR_VEHICLE",
+    "MOTOR_VEHICLES": "MOTOR_VEHICLE",
+    "PERSONAL_CONSUMPTION": "PERSONAL_CONSUMPTION",
+    # Gifts to employees: eligible up to INR 50,000, blocked above
+    "GIFT_TO_EMPLOYEE": _GIFT,
+    "GIFT_TO_EMPLOYEES": _GIFT,
+    "GIFTS_TO_EMPLOYEE": _GIFT,
+    "GIFTS_TO_EMPLOYEES": _GIFT,
+    "EMPLOYEE_GIFT": _GIFT,
+    "EMPLOYEE_GIFTS": _GIFT,
+    # Eligible business inputs
+    "OFFICE_SUPPLIES": "OFFICE_SUPPLIES",
+    "OFFICE_SUPPLY": "OFFICE_SUPPLIES",
+    "RAW_MATERIAL": "RAW_MATERIALS",
+    "RAW_MATERIALS": "RAW_MATERIALS",
+    "PROFESSIONAL_SERVICE": "PROFESSIONAL_SERVICES",
+    "PROFESSIONAL_SERVICES": "PROFESSIONAL_SERVICES",
+    "SOFTWARE": "SOFTWARE",
+    "SOFTWARE_SUBSCRIPTION": "SOFTWARE",
+    "SOFTWARE_SUBSCRIPTIONS": "SOFTWARE",
+    "ADVERTISING": "ADVERTISING",
+    "ADVERTISEMENT": "ADVERTISING",
+    "ADVERTISEMENTS": "ADVERTISING",
+    "OFFICE_RENT": "OFFICE_RENT",
+}
+_ELIGIBLE_CATEGORIES = frozenset({"OFFICE_SUPPLIES", "RAW_MATERIALS", "PROFESSIONAL_SERVICES", "SOFTWARE", "ADVERTISING", "OFFICE_RENT"})
+_SEPARATORS = re.compile(r"[\s_-]+")
+_CATEGORY_CHARS = re.compile(r"[A-Z0-9_]+")
+
+
+def _canonical_category(expense_category: Any) -> Optional[str]:
+    """The canonical category for expense_category, or None if unknown."""
+    if not isinstance(expense_category, str) or not expense_category.isascii():
+        return None
+    text = expense_category.strip().upper().replace("&", " AND ")
+    normalized = _SEPARATORS.sub("_", text).strip("_")
+    if not _CATEGORY_CHARS.fullmatch(normalized):
+        return None
+    return _CATEGORY_ALIASES.get(normalized)
 
 
 class InputCreditGuard:
@@ -18,6 +85,10 @@ class InputCreditGuard:
     Guard for Indirect Tax (GST/VAT) Input Tax Credit (ITC).
     Enforces Section 17(5) blocked credits and verifies GSTIN formats.
     """
+
+    # The category is outside the closed vocabulary: neither blocked nor
+    # eligible can be established (#66).
+    _UNVERIFIABLE_OUTCOMES: frozenset[str] = frozenset({"UNKNOWN_CATEGORY"})
 
     def __init__(self):
         # Categories where Input Tax Credit (ITC) is strictly blocked
@@ -29,7 +100,6 @@ class InputCreditGuard:
             "CLUB_MEMBERSHIP",
             "HEALTH_INSURANCE",  # Unless mandatory by law
             "MOTOR_VEHICLE",  # With exceptions
-            "GIFT_TO_EMPLOYEE",  # Only blocked when amount exceeds 50,000 INR
         ]
 
     def verify_itc_eligibility(
@@ -38,15 +108,30 @@ class InputCreditGuard:
         """
         Determines if the tax paid on an expense can be claimed as ITC.
         """
-        normalized_cat = expense_category.upper().replace(" ", "_")
-        try:
-            parsed_amount = parse_decimal_input(amount, "amount")
-            parsed_tax_paid = parse_decimal_input(tax_paid, "tax_paid")
-        except ValueError as exc:
-            return {"verified": False, "eligible_itc": "0", "reason": str(exc)}
+        canonical = _canonical_category(expense_category)
+        # The heuristic personal-consumption block still applies to any text
+        # that names it, recognised or not.
+        is_personal = isinstance(expense_category, str) and "PERSONAL" in expense_category.upper()
+        normalized_cat = canonical or "UNKNOWN"
+        # Classify before validating amounts, so an unrecognised category is
+        # reported as UNKNOWN_CATEGORY (UNVERIFIABLE) even when the amounts
+        # are malformed too.
+        if canonical is None and not is_personal:
+            return self._unknown_category(expense_category)
+        # Section 17(5) and personal-consumption blocks need no amounts, so
+        # they are decided next and their trace cites the statute even when
+        # an amount is also invalid. Only gift and eligible categories depend
+        # on the amounts.
+        category_block = self._category_block(normalized_cat, is_personal, expense_category)
+        if category_block is not None:
+            return category_block
+        amounts, amount_error = self._validated_amounts(amount, tax_paid)
+        if amount_error is not None:
+            return amount_error
+        parsed_amount, parsed_tax_paid = amounts
 
         # Gift threshold: gifts of 50,000 INR or less remain eligible; only amounts above that block.
-        if normalized_cat == "GIFT_TO_EMPLOYEE":
+        if normalized_cat == _GIFT:
             if parsed_amount <= Decimal("50000"):
                 return {
                     "verified": True,
@@ -72,6 +157,26 @@ class InputCreditGuard:
                 ),
             }
 
+        if normalized_cat not in _ELIGIBLE_CATEGORIES:
+            # Defensive: every recognised category is handled above.
+            return self._unknown_category(expense_category)
+
+        return {
+            "verified": True,
+            "eligible_itc": decimal_text(parsed_tax_paid),
+            "note": "Expense is in an eligible category for Input Tax Credit.",
+            "audit_trace": build_trace(
+                ITC_ELIGIBLE,
+                "ALLOWED",
+                {"expense_category": normalized_cat, "category_match": "eligible_category"},
+            ),
+        }
+
+    def _category_block(
+        self, normalized_cat: str, is_personal: bool, expense_category: Any
+    ) -> Optional[Dict[str, Any]]:
+        """A BLOCKED result for a Section 17(5) or personal-consumption
+        category, or None for a category whose outcome depends on amounts."""
         # Blocked categories
         if normalized_cat in self.blocked_categories:
             return {
@@ -88,7 +193,7 @@ class InputCreditGuard:
             }
 
         # Personal consumption check (heuristic)
-        if "PERSONAL" in normalized_cat:
+        if is_personal or normalized_cat == "PERSONAL_CONSUMPTION":
             return {
                 "verified": False,
                 "eligible_itc": "0",
@@ -99,16 +204,71 @@ class InputCreditGuard:
                     {"expense_category": normalized_cat},
                 ),
             }
+        return None
 
+    @staticmethod
+    def _validated_amounts(
+        amount: Any, tax_paid: Any
+    ) -> Tuple[Optional[Tuple[Decimal, Decimal]], Optional[Dict[str, Any]]]:
+        """((amount, tax_paid), None), or (None, a BLOCKED result).
+
+        A negative amount would land in the gift "<= 50,000" branch, and a
+        negative tax_paid would be echoed as eligible credit (#66). A value
+        outside the exact range is refused before anything formats it in
+        fixed-point, where "1E-999999999" would expand to gigabytes.
+        """
+        parsed = []
+        for name, raw in (("amount", amount), ("tax_paid", tax_paid)):
+            value, reason = parse_decimal_field(raw, name)
+            if reason is not None:
+                return None, {"verified": False, "eligible_itc": "0", "reason": reason}
+            if value < 0:
+                return None, InputCreditGuard._invalid_amount(
+                    name, value, "NEGATIVE_AMOUNT", "must be a non-negative numeric value."
+                )
+            if not within_exact_range(value):
+                return None, InputCreditGuard._invalid_amount(
+                    name, value, "OUT_OF_RANGE", "is outside the supported numeric range."
+                )
+            parsed.append(value)
+        return (parsed[0], parsed[1]), None
+
+    @staticmethod
+    def _invalid_amount(name: str, value: Decimal, outcome: str, problem: str) -> Dict[str, Any]:
+        """A negative or out-of-range amount or tax_paid: BLOCKED, never verified.
+
+        A negative value is recorded with decimal_evidence (compact,
+        canonical; the sign survives). An out-of-range value is recorded
+        exactly, as str() gives it: decimal_evidence strips trailing zeros,
+        so "0E-1001" would be recorded as "0", which is in range and would not
+        reproduce the rejection. str() never expands beyond the value's own
+        digits.
+        """
+        evidence = str(value) if outcome == "OUT_OF_RANGE" else decimal_evidence(value)
         return {
-            "verified": True,
-            "eligible_itc": decimal_text(parsed_tax_paid),
-            "note": "Expense appears eligible for Input Tax Credit.",
-            "unverified_category": True,
+            "verified": False,
+            "eligible_itc": "0",
+            "reason": f"{name} {problem}",
             "audit_trace": build_trace(
-                ITC_ELIGIBLE,
-                "ALLOWED",
-                {"expense_category": normalized_cat, "category_match": "default_allow"},
+                ITC_INVALID_AMOUNT, outcome, {"field": name, "value": evidence}
+            ),
+        }
+
+    @staticmethod
+    def _unknown_category(expense_category: Any) -> Dict[str, Any]:
+        """Not in the closed vocabulary: the guard cannot tell whether Section
+        17(5) blocks it, so it is never verified as eligible (#66)."""
+        return {
+            "verified": False,
+            "eligible_itc": "0",
+            "reason": (
+                "Expense category is not in the guard's vocabulary, so ITC eligibility "
+                "cannot be verified. Use a recognised category."
+            ),
+            "audit_trace": build_trace(
+                ITC_UNKNOWN_CATEGORY,
+                "UNKNOWN_CATEGORY",
+                {"expense_category": expense_category if isinstance(expense_category, str) else None},
             ),
         }
 
@@ -159,8 +319,19 @@ class InputCreditGuard:
         """Convert a legacy verify_itc_eligibility() dict to TaxDiagnosticResult."""
         verified = result.get("verified", False)
         audit_trace = result.get("audit_trace")
+        outcome = audit_trace.get("outcome") if isinstance(audit_trace, dict) else None
 
-        if not verified:
+        if outcome in InputCreditGuard._UNVERIFIABLE_OUTCOMES:
+            return TaxDiagnosticResult.unverifiable(
+                agent_message="Input tax credit eligibility cannot be verified for this expense category.",
+                developer_fields={
+                    "constraint_id": audit_trace.get("rule_id") or "ITC_UNKNOWN",
+                    "audit_trace": audit_trace,
+                    "reason": result.get("reason"),
+                },
+            )
+
+        if verified is not True:
             return TaxDiagnosticResult.blocked(
                 agent_message="Input tax credit eligibility could not be verified.",
                 developer_fields={

@@ -1651,3 +1651,39 @@ class TestPoEMLocationVariants:
         # decides; the text alone can never verify.
         assert _shell(key_management_location=location, key_management_in_india=True, claimed_residency="RESIDENT")[1].status is VERIFIED
         assert _shell(key_management_location=location, claimed_residency="RESIDENT")[1].status is BLOCKED
+
+
+class TestPoEMLocationConflictReview:
+    """Review cases on PR #96 for the India-mention conflict check."""
+
+    @pytest.mark.parametrize(
+        "location",
+        [
+            "Mumbai, India \u2014 HQ",       # non-ASCII em dash elsewhere in the text
+            "\u0131ndia",                    # dotless i upper-cases to INDIA
+            "I\u200bN\u200bD\u200bI\u200bA",  # zero-width separated
+            "Mumbai,India",
+            "IN-MH",
+            "in",
+            "356",
+        ],
+        ids=lambda v: v.encode("unicode_escape").decode(),
+    )
+    def test_india_text_conflicts_with_flag_false(self, location):
+        res, _ = _shell(key_management_location=location, key_management_in_india=False, claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    @pytest.mark.parametrize(
+        "location",
+        ["Key managers in Singapore", "Board meets in London", "Indiana", "Indianapolis, USA", "Indonesia"],
+    )
+    def test_non_india_text_does_not_conflict_with_flag_false(self, location):
+        res, diag = _shell(key_management_location=location, key_management_in_india=False, claimed_residency="NON_RESIDENT")
+        assert res["residency"] == "NON_RESIDENT"
+        assert diag.status is VERIFIED
+
+    @pytest.mark.parametrize("location", ["Indiana", "Key managers in Singapore"])
+    def test_non_india_text_without_flag_still_fails_closed(self, location):
+        res, _ = _shell(key_management_location=location, claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False

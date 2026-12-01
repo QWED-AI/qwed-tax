@@ -46,8 +46,16 @@ _RESIDENCY_CLAIMS: Dict[str, str] = {
 # in India), so without the boolean such text fails closed. Text that
 # mentions India in another form ("Mumbai, India", "I.N.D.I.A", "IN")
 # contradicts key_management_in_india=False and fails closed.
-_INDIA_MENTION = re.compile(r"INDIA|BHARAT")
-_INDIA_CODES = frozenset({"IN", "IND", "356"})  # ISO 3166-1 alpha-2, alpha-3, numeric
+# India or Bharat as a whole token, letters possibly separated by
+# punctuation, spaces or other non-letters ("I.N.D.I.A", "I N D I A"), but
+# not inside a longer word ("Indiana", "Indianapolis").
+_INDIA_TOKEN = re.compile(
+    r"(?<![A-Z])(?:I[^A-Z]*N[^A-Z]*D[^A-Z]*I[^A-Z]*A|B[^A-Z]*H[^A-Z]*A[^A-Z]*R[^A-Z]*A[^A-Z]*T)(?![A-Z])"
+)
+# India's ISO 3166 codes, only as the whole text (alpha-2, alpha-3, numeric,
+# or an ISO 3166-2 subdivision such as "IN-MH"), so the word "in" inside a
+# sentence is not read as India.
+_INDIA_CODE_TEXT = re.compile(r"IN|IND|356|IN-[A-Z]{2}")
 
 _LOCATION_NEEDS_FLAG = (
     "Provide key_management_in_india (true or false). key_management_location is free "
@@ -281,9 +289,9 @@ class PoEMGuard:
         """Classify key_management_location text.
 
         "absent" (None or blank), "invalid" (not a string), "india" (exactly
-        India), "mentions_india" (India in another form: "Mumbai, India",
-        "I.N.D.I.A", the ISO codes "IN" / "IND" / "356" as a word), or "other" (any
-        other text, including non-ASCII text that cannot be read safely).
+        India, ASCII), "mentions_india" (India or Bharat as a token, spaced or
+        punctuated, in any text including non-ASCII text such as "Mumbai,
+        India — HQ"; or an India ISO code as the whole text), or "other".
         """
         if location is None:
             return "absent"
@@ -291,14 +299,10 @@ class PoEMGuard:
             return "invalid"
         if not location.strip():
             return "absent"
-        if not location.isascii():
-            return "other"
         normalized = " ".join(location.split()).upper()
-        if normalized == "INDIA":
+        if location.isascii() and normalized == "INDIA":
             return "india"
-        letters = re.sub(r"[^A-Z]", "", normalized)
-        words = set(re.split(r"[^A-Z0-9]+", normalized))
-        if _INDIA_MENTION.search(letters) or words & _INDIA_CODES:
+        if _INDIA_TOKEN.search(normalized) or _INDIA_CODE_TEXT.fullmatch(normalized):
             return "mentions_india"
         return "other"
 

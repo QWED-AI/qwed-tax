@@ -46,6 +46,9 @@ _RESIDENCY_CLAIMS: Dict[str, str] = {
 _INDIA_MENTION = re.compile(r"INDIA|BHARAT")
 _INDIA_CODES = frozenset({"IN", "IND"})
 
+# The only audit-trace outcomes a VERIFIED residency can carry.
+_VERIFIABLE_OUTCOMES = frozenset({"RESIDENCY_DETERMINED", "DOMESTIC_COMPANY"})
+
 class PoEMGuard:
     """
     Deterministic Guard for Place of Effective Management (PoEM).
@@ -323,6 +326,7 @@ class PoEMGuard:
         claimed = result.get("claimed_residency")
         if not (
             trace_constraint_id(audit_trace, "")
+            and audit_trace.get("outcome") in _VERIFIABLE_OUTCOMES
             and claimed in _RESIDENCY_CLAIMS.values()
             and claimed == result.get("residency")
             and claimed == inputs.get("residency")

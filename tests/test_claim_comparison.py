@@ -347,6 +347,29 @@ class TestToDiagnosticRejectsMalformedResults:
         assert ValuationGuard.to_diagnostic(val).status is BLOCKED
         assert PoEMGuard.to_diagnostic(poem).status is BLOCKED
 
+    def test_tds_catch_up_result_edited_to_verified_stays_unverifiable(self):
+        # A hand-edited catch-up result with verified=True and matching claim
+        # fields added (in the result and the trace) must not become VERIFIED.
+        res = dict(TDSGuard().calculate_deduction("CONTRACTOR_INDIVIDUAL", "20000", "85000"))
+        assert res["audit_trace"]["outcome"] == "CATCH_UP_REQUIRED"
+        res.update(verified=True, deduction="200", claimed_deduction="200")
+        res["audit_trace"] = {**res["audit_trace"], "inputs": {**res["audit_trace"]["inputs"], "deduction": "200", "claimed_deduction": "200"}}
+        diag = TDSGuard.to_diagnostic(res)
+        assert diag.status is UNVERIFIABLE
+        assert diag.proof_ref is None
+
+    @pytest.mark.parametrize("outcome", ["INVALID_CLAIM", "SOMETHING_ELSE", None])
+    def test_tds_verified_needs_a_verifiable_outcome(self, outcome):
+        res = self._tds()
+        res["audit_trace"] = {**res["audit_trace"], "outcome": outcome}
+        assert TDSGuard.to_diagnostic(res).status is BLOCKED
+
+    @pytest.mark.parametrize("outcome", ["INPUT_VALIDATION_FAILED", "INVALID_CLAIM", None])
+    def test_poem_verified_needs_a_verifiable_outcome(self, outcome):
+        res, _ = _poem(claimed_residency="NON_RESIDENT")
+        res = {**res, "audit_trace": {**res["audit_trace"], "outcome": outcome}}
+        assert PoEMGuard.to_diagnostic(res).status is BLOCKED
+
     def test_trace_without_rule_id_is_blocked(self):
         res = self._tds()
         res["audit_trace"] = {k: v for k, v in res["audit_trace"].items() if k != "rule_id"}
@@ -1131,16 +1154,42 @@ class TestPreFlightClaims:
 
     @pytest.mark.parametrize(
         "round_name",
-        ["Convertible_Note", "convertible note", "CONVERTIBLE_NOTE", " convertible_note", "convertible-note",
-         "convertible_note ", "Convertible Notes", "convertıble_note", "ｃonvertible_note", 1, True],
+        [
+            "Convertible_Note", "convertible note", "CONVERTIBLE_NOTE", " convertible_note", "convertible-note",
+            "convertible_note ", "Convertible Notes", "convertıble_note", "ｃonvertible_note",
+            # misspellings and digit look-alikes (cubic)
+            "C0NVERTIBLE_NOTE", "convertable_note", "conv3rtible_note", "kanvertible_note",
+            # other rounds
+            "series_a", "seed", "safe",
+            1, True, ["convertible_note"],
+        ],
     )
-    def test_other_convertible_note_spellings_block_even_with_valid_loan(self, round_name):
-        # A spelling variant must not skip the valuation check and let the
+    def test_any_other_round_blocks_even_with_valid_loan(self, round_name):
+        # No spelling or other round may skip the valuation check and let the
         # loan check allow a wrong share count.
         intent = {**self.CORPORATE, **self.LOAN_FIELDS, "investment_round": round_name, "claimed_shares": "1"}
         report = self.pf.audit_transaction(intent)
         assert report["allowed"] is False
-        assert "startup_valuation" in report["checks_run"]
+        assert report["checks_run"] == []
+        assert 'exactly "convertible_note"' in report["blocks"][0]
+
+    def test_round_object_with_custom_eq_blocks(self):
+        class LooksLikeNote:
+            def __eq__(self, other):
+                return True
+
+            __hash__ = object.__hash__
+
+        intent = {**self.CORPORATE, **self.LOAN_FIELDS, "investment_round": LooksLikeNote(), "claimed_shares": "1"}
+        report = self.pf.audit_transaction(intent)
+        assert report["allowed"] is False
+
+    def test_str_subclass_round_blocks(self):
+        class Note(str):
+            pass
+
+        intent = {**self.CORPORATE, "investment_round": Note("convertible_note"), "claimed_shares": "25000"}
+        assert self.pf.audit_transaction(intent)["allowed"] is False
 
     def test_exact_convertible_note_with_matching_claim_and_loan_allows(self):
         intent = {**self.CORPORATE, **self.LOAN_FIELDS, "claimed_shares": "25000"}
@@ -1148,8 +1197,13 @@ class TestPreFlightClaims:
         assert report["allowed"] is True
         assert sorted(report["checks_run"]) == ["corporate_loans", "startup_valuation"]
 
-    def test_other_round_names_do_not_select_valuation(self):
-        report = self.pf.audit_transaction({**self.CORPORATE, **self.LOAN_FIELDS, "investment_round": "series_a"})
+    def test_loan_without_a_round_runs_only_the_loan_check(self):
+        loan_only = {"action": "corporate_action", **self.LOAN_FIELDS}
+        report = self.pf.audit_transaction(loan_only)
+        assert report["checks_run"] == ["corporate_loans"]
+
+    def test_empty_round_counts_as_absent(self):
+        report = self.pf.audit_transaction({"action": "corporate_action", **self.LOAN_FIELDS, "investment_round": ""})
         assert report["checks_run"] == ["corporate_loans"]
 
     def test_valuation_admission_needs_a_proof(self, monkeypatch):

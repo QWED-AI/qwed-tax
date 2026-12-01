@@ -587,8 +587,8 @@ class TestTaxPreFlightAudit:
         )
         assert report["allowed"] is False
         assert report["checks_run"] == []
-        assert "did not include a complete verifiable claim" in report["blocks"][0]
-        assert "startup_valuation" in report["blocks"][0]
+        # Only convertible notes are verified; another round blocks (#75).
+        assert 'exactly "convertible_note"' in report["blocks"][0]
 
     def test_remittance_non_numeric_values_block_without_crashing(self):
         """Remittance checks must fail closed on non-numeric values."""

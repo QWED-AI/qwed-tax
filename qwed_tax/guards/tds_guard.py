@@ -33,6 +33,8 @@ class TDSGuard:
     # Outcomes where the inputs cannot establish the deduction (#73): neither
     # verified nor a wrong claim.
     _UNVERIFIABLE_OUTCOMES: frozenset[str] = frozenset({"CATCH_UP_REQUIRED", "MONTHLY_TEST_UNSUPPORTED"})
+    # The only outcomes a VERIFIED deduction can carry.
+    _VERIFIABLE_OUTCOMES: frozenset[str] = frozenset({"DEDUCTION_REQUIRED", "BELOW_THRESHOLD"})
 
     def __init__(self):
         # Rates are strict Decimal to avoid float errors.
@@ -256,6 +258,8 @@ class TDSGuard:
         """Why a verified=True result does not hold up, or None."""
         if not trace_constraint_id(audit_trace, ""):
             return "Audit trace is missing or names no rule."
+        if audit_trace.get("outcome") not in TDSGuard._VERIFIABLE_OUTCOMES:
+            return "Audit trace outcome is not one a verified deduction can have."
         inputs = trace_inputs(audit_trace)
         if not (
             is_valid_claimed_amount(result.get("claimed_deduction"))
@@ -292,7 +296,7 @@ class TDSGuard:
             )
 
         outcome = audit_trace.get("outcome") if isinstance(audit_trace, dict) else None
-        if result.get("verified") is not True and outcome in TDSGuard._UNVERIFIABLE_OUTCOMES:
+        if outcome in TDSGuard._UNVERIFIABLE_OUTCOMES:
             return TaxDiagnosticResult.unverifiable(
                 agent_message="Tax deduction cannot be verified from the inputs given.",
                 developer_fields={

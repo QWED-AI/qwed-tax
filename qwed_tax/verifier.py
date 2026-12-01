@@ -1,4 +1,3 @@
-import re
 from typing import Any, Callable, ClassVar, Dict, Optional
 from decimal import Decimal
 from .diagnostics import TaxDiagnosticStatus
@@ -109,6 +108,10 @@ class TaxPreFlight:
                 ),
                 "select_if": "_names_convertible_note",
                 "supported_if": "_supports_startup_valuation",
+                "unsupported_message": (
+                    'investment_round must be exactly "convertible_note": startup valuation is only '
+                    "verified for convertible notes, so other rounds and spellings are blocked."
+                ),
                 "handler": "_check_startup_valuation",
             },
         ],
@@ -212,6 +215,13 @@ class TaxPreFlight:
             )
             return report
 
+        unsupported = self._unsupported_reason(selected_checks, intent)
+        if unsupported is not None:
+            report["allowed"] = False
+            report["blocks"].append(unsupported)
+            report["checks_not_run"] = self._compute_checks_not_run(canonical_action, [])
+            return report
+
         for check in selected_checks:
             missing_fields = self._missing_fields(intent, check["required"])
             if missing_fields:
@@ -286,6 +296,21 @@ class TaxPreFlight:
             selected.append(check)
         return selected
 
+    def _unsupported_reason(self, checks: list[Dict[str, Any]], intent: Dict[str, Any]) -> str | None:
+        """Why a check the intent selected cannot verify it, or None.
+
+        A check selected by the intent itself (select_if) skips the trigger
+        path, so its supported_if predicate is applied here: an unsupported
+        intent blocks instead of running or being skipped.
+        """
+        for check in checks:
+            predicate_name = check.get("supported_if")
+            if predicate_name and not self._predicates[predicate_name](intent):
+                return check.get("unsupported_message") or (
+                    f"Check '{check.get('name')}' does not support this intent; blocked."
+                )
+        return None
+
     def _selected_by_intent(self, check: Dict[str, Any], intent: Dict[str, Any]) -> bool:
         name = check.get("select_if")
         return bool(name) and self._predicates[name](intent)
@@ -323,29 +348,30 @@ class TaxPreFlight:
     def _round_kind(intent: Dict[str, Any]) -> Optional[str]:
         """Classify investment_round for the convertible-note check.
 
-        "convertible_note" for exactly that value. "ambiguous" for any other
-        value that mentions a convertible note in another spelling
-        ("Convertible Note", "convertible-note", " convertible_note") or is
-        not plain ASCII text: those must not skip the valuation check. None
-        for no round or another round (e.g. "series_a").
+        None when no round is given. "convertible_note" only for that exact
+        plain string. Every other value is "unsupported": another round
+        ("series_a"), another spelling ("Convertible Note", "C0NVERTIBLE_NOTE",
+        "convertable_note"), or a non-string. The valuation check is then
+        selected and blocks, so no spelling can skip it. The type is checked
+        before any comparison, so an object with its own __eq__ cannot pass.
         """
         value = intent.get("investment_round")
-        if value is None or value == "":
+        if value is None:
+            return None
+        if type(value) is not str:
+            return "unsupported"
+        if value == "":
             return None
         if value == "convertible_note":
             return "convertible_note"
-        if not isinstance(value, str) or not value.isascii():
-            return "ambiguous"
-        if "CONVERTIBLE" in re.sub(r"[^A-Z]", "", value.upper()):
-            return "ambiguous"
-        return None
+        return "unsupported"
 
     def _supports_startup_valuation(self, intent: Dict[str, Any]) -> bool:
         return self._round_kind(intent) == "convertible_note"
 
     def _names_convertible_note(self, intent: Dict[str, Any]) -> bool:
-        # Selects the valuation check for the exact value and for ambiguous
-        # spellings alike; the handler then blocks the ambiguous ones.
+        # Any round selects the valuation check; an unsupported one then
+        # blocks (see _unsupported_reason).
         return self._round_kind(intent) is not None
 
     def _check_worker_classification(self, intent: Dict[str, Any], report: Dict[str, Any]) -> None:
@@ -405,8 +431,8 @@ class TaxPreFlight:
         if not self._supports_startup_valuation(intent):
             report["allowed"] = False
             report["blocks"].append(
-                'investment_round must be exactly "convertible_note" for a convertible-note '
-                "conversion; other spellings are blocked."
+                'investment_round must be exactly "convertible_note": startup valuation is only '
+                "verified for convertible notes, so other rounds and spellings are blocked."
             )
             return
         val_check = self.valuation.verify_conversion(

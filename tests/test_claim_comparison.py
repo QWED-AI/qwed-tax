@@ -832,7 +832,7 @@ class TestPoEMClaim:
 
     @pytest.mark.parametrize("location", ["Singapore", "Indonesia", "United Arab Emirates", "Saudi Arabia"])
     def test_management_outside_india_is_non_resident(self, location):
-        res, _ = _shell(key_management_location=location, claimed_residency="NON_RESIDENT")
+        res, _ = _shell(key_management_location=location, key_management_in_india=False, claimed_residency="NON_RESIDENT")
         assert res["verified"] is True
 
     @pytest.mark.parametrize("value", ["False", "True", 0, 1, None])
@@ -1530,3 +1530,82 @@ class TestTDSRulesFY2025_26:
         })
         assert report["allowed"] is False
         assert report["checks_run"] == ["invoice_tds"]
+
+
+# ---------------------------------------------------------------------------
+# PoEM key-management location: a structured fact, not free text (#66)
+# ---------------------------------------------------------------------------
+
+
+class TestPoEMKeyManagementInIndia:
+    """A company that fails ABOI is RESIDENT if key management is in India.
+    The guard reads only exactly "India" from free text; anything else needs
+    key_management_in_india, or fails closed."""
+
+    @pytest.mark.parametrize(
+        "location",
+        ["Mumbai", "New Delhi", "Bombay", "Bengaluru", "Hindustan", "Maharashtra",
+         "Singapore", "USA", "OUTSIDE", "Côte d'Ivoire", "Delhi NCR"],
+    )
+    def test_free_text_other_than_india_fails_closed(self, location):
+        # On main, "Mumbai" gave NON_RESIDENT and a matching claim VERIFIED.
+        res, diag = _shell(key_management_location=location, claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert res["residency"] == "UNVERIFIABLE"
+        assert "key_management_in_india" in res["reason"]
+        assert diag.status is BLOCKED
+
+    @pytest.mark.parametrize("location", ["Mumbai", "New Delhi", None, "", "India", "Côte d'Ivoire"])
+    def test_flag_true_is_resident(self, location):
+        res, diag = _shell(key_management_location=location, key_management_in_india=True, claimed_residency="RESIDENT")
+        assert res["residency"] == "RESIDENT"
+        assert diag.status is VERIFIED
+
+    @pytest.mark.parametrize("location", ["Singapore", None, "", "Côte d'Ivoire", "London, UK"])
+    def test_flag_false_is_non_resident(self, location):
+        res, diag = _shell(key_management_location=location, key_management_in_india=False, claimed_residency="NON_RESIDENT")
+        assert res["residency"] == "NON_RESIDENT"
+        assert diag.status is VERIFIED
+
+    @pytest.mark.parametrize("location", ["India", " india ", "Mumbai, India", "I.N.D.I.A", "IN", "IND", "Bharat"])
+    def test_flag_false_conflicting_with_india_text_fails_closed(self, location):
+        res, _ = _shell(key_management_location=location, key_management_in_india=False, claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    @pytest.mark.parametrize("flag", ["true", "false", 1, 0, "yes", [True]])
+    def test_flag_must_be_bool(self, flag):
+        res, _ = _shell(key_management_location="Mumbai", key_management_in_india=flag, claimed_residency="RESIDENT")
+        assert res["verified"] is False
+        assert "key_management_in_india must be a boolean" in res["reason"]
+
+    def test_non_bool_flag_fails_closed_even_on_the_aboi_path(self):
+        res, _ = _poem(key_management_in_india="no", claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+
+    @pytest.mark.parametrize("location", [123, ["India"], object()])
+    def test_non_text_location_fails_closed(self, location):
+        res, _ = _shell(key_management_location=location, key_management_in_india=True, claimed_residency="RESIDENT")
+        assert res["verified"] is False
+        assert "must be text" in res["reason"]
+
+    def test_exactly_india_text_alone_still_works(self):
+        res, diag = _shell(key_management_location="India", claimed_residency="RESIDENT")
+        assert diag.status is VERIFIED
+
+    def test_flag_is_bound_into_the_proof(self):
+        res, _ = _shell(key_management_location="Mumbai", key_management_in_india=True, claimed_residency="RESIDENT")
+        assert res["audit_trace"]["inputs"]["key_management_in_india"] is True
+        assert res["audit_trace"]["inputs"]["key_management_location"] == "Mumbai"
+
+    def test_aboi_company_needs_no_location(self):
+        res, diag = _poem(key_management_location=None, claimed_residency="NON_RESIDENT")
+        assert res["is_aboi"] is True
+        assert diag.status is VERIFIED
+
+    def test_non_text_company_name_or_location_does_not_break_the_proof(self):
+        # Before, an object here made to_diagnostic raise while hashing.
+        res, diag = _poem(is_foreign_incorp=False, company_name=object(), claimed_residency="RESIDENT")
+        assert diag.status is VERIFIED
+        res, diag = _poem(key_management_location=object(), claimed_residency="NON_RESIDENT")
+        assert diag.status is VERIFIED

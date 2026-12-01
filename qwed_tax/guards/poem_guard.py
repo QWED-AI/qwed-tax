@@ -9,7 +9,7 @@ from decimal import (
     Overflow,
     localcontext,
 )
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from qwed_tax.audit import POEM_CBDT_6_2017, POEM_SECTION_6_3, build_trace
 from qwed_tax.claims import canonical_claim_token
@@ -39,12 +39,21 @@ _RESIDENCY_CLAIMS: Dict[str, str] = {
     "NONRESIDENT": "NON_RESIDENT",
 }
 
-# key_management_location is a free-text country. "INDIA" (any case, any
-# surrounding whitespace) places management in India. Text that mentions
-# India without being exactly "INDIA" ("Mumbai, India", "INDIA.") is
-# ambiguous and fails closed instead of being read as "outside India".
+# Where key management sits is a structured fact: key_management_in_india
+# (bool). key_management_location is free text, and the guard reads only one
+# thing from it: exactly "India" (any case or padding) means India. No other
+# text can establish "outside India" ("Mumbai", "New Delhi" and "Bombay" are
+# in India), so without the boolean such text fails closed. Text that
+# mentions India in another form ("Mumbai, India", "I.N.D.I.A", "IN")
+# contradicts key_management_in_india=False and fails closed.
 _INDIA_MENTION = re.compile(r"INDIA|BHARAT")
 _INDIA_CODES = frozenset({"IN", "IND"})
+
+_LOCATION_NEEDS_FLAG = (
+    "Provide key_management_in_india (true or false). key_management_location is free "
+    'text; only "India" is read from it, and no other text can establish that key '
+    "management is outside India."
+)
 
 # The only audit-trace outcomes a VERIFIED residency can carry.
 _VERIFIABLE_OUTCOMES = frozenset({"RESIDENCY_DETERMINED", "DOMESTIC_COMPANY"})
@@ -67,8 +76,10 @@ class PoEMGuard:
                           employees_outside_india: int,
                           payroll_total: Any,
                           payroll_outside_india: Any,
-                          key_management_location: str,
-                          claimed_residency: Optional[str] = None) -> Dict[str, Any]:
+                          key_management_location: Optional[str] = None,
+                          claimed_residency: Optional[str] = None,
+                          *,
+                          key_management_in_india: Optional[bool] = None) -> Dict[str, Any]:
         """
         Determine if a foreign company is a Resident via PoEM, and verify a
         claimed residency against it.
@@ -91,10 +102,17 @@ class PoEMGuard:
            
         AND
         3. Place of Effective Management is in India.
+
+        Where key management sits is given by ``key_management_in_india``
+        (bool). ``key_management_location`` is free text and is read only for
+        exactly "India"; any other text needs the boolean, or the result fails
+        closed.
         """
         
         if not isinstance(is_foreign_incorp, bool):
             return self._unverifiable("is_foreign_incorp must be a boolean.")
+        if key_management_in_india is not None and not isinstance(key_management_in_india, bool):
+            return self._unverifiable("key_management_in_india must be a boolean.")
 
         if not is_foreign_incorp:
             return self._apply_claim(
@@ -104,7 +122,7 @@ class PoEMGuard:
                 },
                 POEM_SECTION_6_3,
                 "DOMESTIC_COMPANY",
-                {"company_name": company_name, "residency": "RESIDENT"},
+                {"company_name": self._trace_text(company_name), "residency": "RESIDENT"},
                 claimed_residency,
             )
 
@@ -155,25 +173,11 @@ class PoEMGuard:
         except ValueError:
             return self._unverifiable(INEXACT_ARITHMETIC_MESSAGE)
 
-        if is_aboi:
-            # If Active Business is Outside India, PoEM is presumed Outside UNLESS majority board meetings in India.
-            # For this guard, if ABOI is True, we generally treat as NON_RESIDENT unless forced.
-            residency = "NON_RESIDENT"
-            reason = "Company satisfies Active Business Outside India (ABOI) test."
-        else:
-            # Failed ABOI. Residency depends on Key Management Location.
-            management_in_india = self._management_in_india(key_management_location)
-            if management_in_india is None:
-                return self._unverifiable(
-                    'key_management_location must be a country name: "India" or a country '
-                    "outside India. Text that mentions India in any other form is ambiguous."
-                )
-            if management_in_india:
-                residency = "RESIDENT"
-                reason = "Fails ABOI test AND Key Management is in India (PoEM established)."
-            else:
-                residency = "NON_RESIDENT" # Even if fails ABOI, if decisions taken outside, then Non-Resident.
-                reason = "Fails ABOI test BUT Key Management is Outside India."
+        residency, reason, location_error = self._residency(
+            is_aboi, key_management_location, key_management_in_india
+        )
+        if location_error is not None:
+            return self._unverifiable(location_error)
 
         return self._apply_claim(
             {
@@ -202,10 +206,30 @@ class PoEMGuard:
                 "employees_outside_india": decimal_evidence(Decimal(employees_outside_india)),
                 "payroll_total": decimal_evidence(parsed_values["payroll_total"]),
                 "payroll_outside_india": decimal_evidence(parsed_values["payroll_outside"]),
-                "key_management_location": key_management_location,
+                "key_management_location": self._trace_text(key_management_location),
+                "key_management_in_india": key_management_in_india,
             },
             claimed_residency,
         )
+
+    @staticmethod
+    def _residency(
+        is_aboi: bool, location: Any, in_india: Optional[bool]
+    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """(residency, reason, None), or (None, None, error) when where key
+        management sits cannot be established."""
+        if is_aboi:
+            # If Active Business is Outside India, PoEM is presumed Outside UNLESS majority board meetings in India.
+            # For this guard, if ABOI is True, we generally treat as NON_RESIDENT unless forced.
+            return "NON_RESIDENT", "Company satisfies Active Business Outside India (ABOI) test.", None
+        # Failed ABOI. Residency depends on where key management sits.
+        management_in_india, location_error = PoEMGuard._resolve_management(location, in_india)
+        if location_error is not None:
+            return None, None, location_error
+        if management_in_india:
+            return "RESIDENT", "Fails ABOI test AND Key Management is in India (PoEM established).", None
+        # Even if fails ABOI, if decisions are taken outside India, then Non-Resident.
+        return "NON_RESIDENT", "Fails ABOI test BUT Key Management is Outside India.", None
 
     def _apply_claim(
         self,
@@ -253,22 +277,53 @@ class PoEMGuard:
             return part * 2 > total
 
     @staticmethod
-    def _management_in_india(location: Any) -> Optional[bool]:
-        """True for "India", False for another country, None if ambiguous."""
-        if not isinstance(location, str) or not location.isascii():
-            return None
+    def _location_kind(location: Any) -> str:
+        """Classify key_management_location text.
+
+        "absent" (None or blank), "invalid" (not a string), "india" (exactly
+        India), "mentions_india" (India in another form: "Mumbai, India",
+        "I.N.D.I.A", the ISO codes "IN" / "IND" as a word), or "other" (any
+        other text, including non-ASCII text that cannot be read safely).
+        """
+        if location is None:
+            return "absent"
+        if not isinstance(location, str):
+            return "invalid"
+        if not location.strip():
+            return "absent"
+        if not location.isascii():
+            return "other"
         normalized = " ".join(location.split()).upper()
-        if not normalized:
-            return None
         if normalized == "INDIA":
-            return True
-        # Ambiguous, so fail closed: India spelled with punctuation or spaces
-        # ("I.N.D.I.A"), and India's ISO codes ("IN", "IND") as a word.
+            return "india"
         letters = re.sub(r"[^A-Z]", "", normalized)
         words = set(re.split(r"[^A-Z]+", normalized))
         if _INDIA_MENTION.search(letters) or words & _INDIA_CODES:
-            return None
-        return False
+            return "mentions_india"
+        return "other"
+
+    @staticmethod
+    def _resolve_management(location: Any, in_india: Optional[bool]) -> Tuple[Optional[bool], Optional[str]]:
+        """Where key management sits: (in_india, None), or (None, reason)."""
+        kind = PoEMGuard._location_kind(location)
+        if kind == "invalid":
+            return None, "key_management_location must be text, or omitted."
+        if in_india is None:
+            # Free text alone: only exactly "India" can be read from it.
+            if kind == "india":
+                return True, None
+            return None, _LOCATION_NEEDS_FLAG
+        if in_india is False and kind in ("india", "mentions_india"):
+            return None, (
+                "key_management_in_india is false, but key_management_location names India."
+            )
+        return in_india, None
+
+    @staticmethod
+    def _trace_text(value: Any) -> Optional[str]:
+        """A free-text input for the hashed trace: the text, or None when it
+        is not a string (an object would make the proof unhashable)."""
+        return value if isinstance(value, str) else None
 
     @staticmethod
     def to_diagnostic(result: Dict[str, Any]) -> TaxDiagnosticResult:

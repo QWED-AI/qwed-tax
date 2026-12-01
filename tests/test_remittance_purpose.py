@@ -36,6 +36,9 @@ def _check(purpose, amount="1000", usage="0"):
      "lottery" + ZERO_WIDTH_SPACE + "tickets", "margin" + ZERO_WIDTH_SPACE + "trading",
      # betting forms of gaming
      "online gaming", "real money gaming", "gaming winnings",
+     # a compatibility marker next to the word: NFKC would fold it into a
+     # letter ("CASINOA"), so the raw text is read too
+     "casino\u00aa", "lottery\u00ba tickets", "gambling\u1d43",
      # one format character inside a word and one between words (CodeRabbit)
      "gamb" + ZERO_WIDTH_SPACE + "ling" + ZERO_WIDTH_SPACE + "tickets",
      "lot" + ZERO_WIDTH_SPACE + "tery" + chr(0x2060) + "tickets",

@@ -79,19 +79,19 @@ _SEPARATORS = re.compile(r"[\s_-]+")
 _PURPOSE_CHARS = re.compile(r"[A-Z0-9_]+")
 
 
-def _purpose_tokens(purpose: str) -> List[List[str]]:
+def _purpose_tokens(purpose: str, fold: bool) -> List[List[str]]:
     """Letter tokens of the purpose, each split into segments at format characters.
 
-    Anything other than A-Z (after NFKC folding and upper-casing) separates
-    tokens, a literal NUL included. A format character (zero-width space,
-    word joiner) is a soft break inside a token: it may join the letters
-    around it or split them.
+    Anything other than A-Z (after upper-casing, and NFKC folding when
+    `fold` is set) separates tokens, a literal NUL included. A format
+    character (zero-width space, word joiner) is a soft break inside a
+    token: it may join the letters around it or split them.
     """
     marked = "".join(
         " " if ch == _SOFT_BREAK else _SOFT_BREAK if unicodedata.category(ch) == "Cf" else ch
         for ch in purpose
     )
-    folded = unicodedata.normalize("NFKC", marked).upper()
+    folded = (unicodedata.normalize("NFKC", marked) if fold else marked).upper()
     tokens = []
     for run in re.findall("[A-Z" + _SOFT_BREAK + "]+", folded):
         segments = [segment for segment in run.split(_SOFT_BREAK) if segment]
@@ -137,10 +137,16 @@ def _is_prohibited(purpose: str) -> bool:
     phrase. Words are still matched whole, so "EMBRACING" is not "RACING".
     Candidate words are generated on demand and pruned to prefixes of
     prohibited terms, so long or format-heavy text costs little time or
-    memory. This only widens the prohibited screen; recognising a purpose
-    still needs plain ASCII.
+    memory. The text is read both as given and in its NFKC form: NFKC folds
+    full-width letters, but it can also turn a marker next to a word into
+    a letter ("casino" + U+00AA becomes "CASINOA"), so it may not replace the
+    original reading. This only widens the prohibited screen; recognising a
+    purpose still needs plain ASCII.
     """
-    tokens = _purpose_tokens(purpose)
+    return any(_tokens_name_prohibited(_purpose_tokens(purpose, fold)) for fold in (False, True))
+
+
+def _tokens_name_prohibited(tokens: List[List[str]]) -> bool:
     if "".join("".join(segments) for segments in tokens) in _PROHIBITED_GLUED:
         return True
     return any(

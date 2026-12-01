@@ -43,6 +43,8 @@ class TestITCCategoryVocabulary:
     def test_gift_ceiling_applies_to_every_gift_spelling(self, category):
         # On main, "GIFTS_TO_EMPLOYEES" skipped the INR 50,000 ceiling.
         assert self._check(category, "60000", "10800")[0]["verified"] is False
+        assert self._check(category, "50000.01", "9000")[0]["verified"] is False
+        assert self._check(category, "50000", "9000")[0]["verified"] is True
         assert self._check(category, "30000", "5400")[0]["verified"] is True
 
     @pytest.mark.parametrize(
@@ -62,10 +64,10 @@ class TestITCCategoryVocabulary:
         [
             "CATERING_SVC", "consulting fees", "travel", "miscellaneous", "office supplies and lunch",
             "OFFICE SUPPLIES!", "office/supplies", "office.supplies", "",
-            "οffice supplies",           # Greek omicron
-            "Ｏffice supplies",           # full-width O
-            "office​supplies",           # zero-width space
-            "office supplies",           # no-break space
+            "\u03bfffice supplies",           # Greek omicron
+            "\uff2fffice supplies",           # full-width O
+            "office\u200bsupplies",           # zero-width space
+            "office\u00a0supplies",           # no-break space
             "x" * 10000,
             None, 123, ["office supplies"],
         ],
@@ -78,6 +80,21 @@ class TestITCCategoryVocabulary:
         assert res["audit_trace"]["outcome"] == "UNKNOWN_CATEGORY"
         assert diag.status is UNVERIFIABLE
         assert diag.proof_ref is None
+
+    def test_unknown_category_trace_names_its_own_rule(self):
+        res, diag = self._check("consulting fees")
+        assert res["audit_trace"]["rule_id"] == "ITC_UNKNOWN_CATEGORY"
+        assert diag.constraint_id == "ITC_UNKNOWN_CATEGORY"
+
+    @pytest.mark.parametrize("amount, tax_paid", [("pending", "180"), ("1000", "NaN"), (None, None)])
+    def test_unknown_category_with_malformed_amounts_is_still_unverifiable(self, amount, tax_paid):
+        res, diag = self._check("consulting fees", amount, tax_paid)
+        assert res["audit_trace"]["outcome"] == "UNKNOWN_CATEGORY"
+        assert diag.status is UNVERIFIABLE
+
+    @pytest.mark.parametrize("category", ["restaurants", "advertisement", "advertisements"])
+    def test_added_aliases(self, category):
+        assert self._check(category)[0]["audit_trace"]["outcome"] in ("BLOCKED", "ALLOWED")
 
     def test_personal_heuristic_still_blocks_unrecognised_text(self):
         res, diag = self._check("personal expense")

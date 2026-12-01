@@ -7,6 +7,7 @@ from qwed_tax.audit import (
     ITC_ELIGIBLE,
     ITC_GIFT_THRESHOLD,
     ITC_PERSONAL_CONSUMPTION,
+    ITC_UNKNOWN_CATEGORY,
     build_trace,
 )
 from qwed_tax.diagnostics import TaxDiagnosticResult
@@ -32,6 +33,7 @@ _CATEGORY_ALIASES: Dict[str, str] = {
     "RESTAURANT_SERVICE": "RESTAURANT_SERVICE",
     "RESTAURANT_SERVICES": "RESTAURANT_SERVICE",
     "RESTAURANT": "RESTAURANT_SERVICE",
+    "RESTAURANTS": "RESTAURANT_SERVICE",
     "CLUB_MEMBERSHIP": "CLUB_MEMBERSHIP",
     "CLUB_MEMBERSHIPS": "CLUB_MEMBERSHIP",
     "HEALTH_INSURANCE": "HEALTH_INSURANCE",
@@ -57,6 +59,8 @@ _CATEGORY_ALIASES: Dict[str, str] = {
     "SOFTWARE_SUBSCRIPTION": "SOFTWARE",
     "SOFTWARE_SUBSCRIPTIONS": "SOFTWARE",
     "ADVERTISING": "ADVERTISING",
+    "ADVERTISEMENT": "ADVERTISING",
+    "ADVERTISEMENTS": "ADVERTISING",
     "OFFICE_RENT": "OFFICE_RENT",
 }
 _ELIGIBLE_CATEGORIES = frozenset({"OFFICE_SUPPLIES", "RAW_MATERIALS", "PROFESSIONAL_SERVICES", "SOFTWARE", "ADVERTISING", "OFFICE_RENT"})
@@ -108,6 +112,11 @@ class InputCreditGuard:
         # that names it, recognised or not.
         is_personal = isinstance(expense_category, str) and "PERSONAL" in expense_category.upper()
         normalized_cat = canonical or "UNKNOWN"
+        # Classify before validating amounts, so an unrecognised category is
+        # reported as UNKNOWN_CATEGORY (UNVERIFIABLE) even when the amounts
+        # are malformed too.
+        if canonical is None and not is_personal:
+            return self._unknown_category(expense_category)
         try:
             parsed_amount = parse_decimal_input(amount, "amount")
             parsed_tax_paid = parse_decimal_input(tax_paid, "tax_paid")
@@ -183,21 +192,8 @@ class InputCreditGuard:
             }
 
         if normalized_cat not in _ELIGIBLE_CATEGORIES:
-            # Not in the closed vocabulary: the guard cannot tell whether
-            # Section 17(5) blocks it, so it is never verified as eligible.
-            return {
-                "verified": False,
-                "eligible_itc": "0",
-                "reason": (
-                    "Expense category is not in the guard's vocabulary, so ITC eligibility "
-                    "cannot be verified. Use a recognised category."
-                ),
-                "audit_trace": build_trace(
-                    ITC_ELIGIBLE,
-                    "UNKNOWN_CATEGORY",
-                    {"expense_category": expense_category if isinstance(expense_category, str) else None},
-                ),
-            }
+            # Defensive: every recognised category is handled above.
+            return self._unknown_category(expense_category)
 
         return {
             "verified": True,
@@ -207,6 +203,24 @@ class InputCreditGuard:
                 ITC_ELIGIBLE,
                 "ALLOWED",
                 {"expense_category": normalized_cat, "category_match": "eligible_category"},
+            ),
+        }
+
+    @staticmethod
+    def _unknown_category(expense_category: Any) -> Dict[str, Any]:
+        """Not in the closed vocabulary: the guard cannot tell whether Section
+        17(5) blocks it, so it is never verified as eligible (#66)."""
+        return {
+            "verified": False,
+            "eligible_itc": "0",
+            "reason": (
+                "Expense category is not in the guard's vocabulary, so ITC eligibility "
+                "cannot be verified. Use a recognised category."
+            ),
+            "audit_trace": build_trace(
+                ITC_UNKNOWN_CATEGORY,
+                "UNKNOWN_CATEGORY",
+                {"expense_category": expense_category if isinstance(expense_category, str) else None},
             ),
         }
 

@@ -1687,3 +1687,18 @@ class TestPoEMLocationConflictReview:
     def test_non_india_text_without_flag_still_fails_closed(self, location):
         res, _ = _shell(key_management_location=location, claimed_residency="NON_RESIDENT")
         assert res["verified"] is False
+
+
+class TestPoEMRejectedTraceKeepsLocation:
+    def test_location_failure_trace_records_location_and_flag(self):
+        res, _ = _shell(key_management_location="Mumbai, India", key_management_in_india=False, claimed_residency="NON_RESIDENT")
+        inputs = res["audit_trace"]["inputs"]
+        assert res["audit_trace"]["outcome"] == "INPUT_VALIDATION_FAILED"
+        assert inputs["key_management_location"] == "Mumbai, India"
+        assert inputs["key_management_in_india"] is False
+
+    def test_bad_flag_trace_records_sanitised_values(self):
+        res, _ = _shell(key_management_location=object(), key_management_in_india="yes", claimed_residency="RESIDENT")
+        inputs = res["audit_trace"]["inputs"]
+        assert inputs["key_management_location"] is None
+        assert inputs["key_management_in_india"] is None

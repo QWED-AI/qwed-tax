@@ -120,7 +120,10 @@ class PoEMGuard:
         if not isinstance(is_foreign_incorp, bool):
             return self._unverifiable("is_foreign_incorp must be a boolean.")
         if key_management_in_india is not None and not isinstance(key_management_in_india, bool):
-            return self._unverifiable("key_management_in_india must be a boolean.")
+            return self._unverifiable(
+                "key_management_in_india must be a boolean.",
+                self._location_evidence(key_management_location, key_management_in_india),
+            )
 
         if not is_foreign_incorp:
             return self._apply_claim(
@@ -185,7 +188,9 @@ class PoEMGuard:
             is_aboi, key_management_location, key_management_in_india
         )
         if location_error is not None:
-            return self._unverifiable(location_error)
+            return self._unverifiable(
+                location_error, self._location_evidence(key_management_location, key_management_in_india)
+            )
 
         return self._apply_claim(
             {
@@ -508,10 +513,19 @@ class PoEMGuard:
             payroll_ratio.quantize(RATIO_SCALE, rounding=ROUND_HALF_UP).normalize(),
         )
 
-    def _unverifiable(self, reason: str) -> Dict[str, Any]:
+    def _unverifiable(self, reason: str, evidence: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return {
             "verified": False,
             "residency": "UNVERIFIABLE",
             "reason": reason,
-            "audit_trace": build_trace(POEM_CBDT_6_2017, "INPUT_VALIDATION_FAILED", {"reason": reason}),
+            "audit_trace": build_trace(
+                POEM_CBDT_6_2017, "INPUT_VALIDATION_FAILED", {"reason": reason, **(evidence or {})}
+            ),
+        }
+
+    def _location_evidence(self, location: Any, in_india: Any) -> Dict[str, Any]:
+        """Sanitised location inputs for a rejected decision's trace."""
+        return {
+            "key_management_location": self._trace_text(location),
+            "key_management_in_india": in_india if isinstance(in_india, bool) else None,
         }

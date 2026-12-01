@@ -328,7 +328,9 @@ class PoEMGuard:
         longest = max(len(name) for name in _INDIA_NAMES)
         for start in range(len(runs)):
             joined = ""
-            for run in runs[start:]:
+            # Every run has at least one letter, so no match spans more than
+            # `longest` runs; the bounded window keeps this linear.
+            for run in runs[start:start + longest]:
                 if len(joined) + len(run) > longest:
                     break
                 joined += run

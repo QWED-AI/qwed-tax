@@ -1683,6 +1683,29 @@ class TestPoEMLocationVariants:
         assert _shell(key_management_location=location, claimed_residency="RESIDENT")[1].status is BLOCKED
 
 
+class TestPoEMIndiaCheckCost:
+    """cubic on #96: the India check copied the rest of the run list for
+    every start position, so 100k single-letter runs took about 30 s."""
+
+    @pytest.mark.parametrize(
+        "text", ["A " * 100000, "I." * 100000, "X-" * 100000 + "INDIA"],
+        ids=["single-letter runs", "I-dot runs", "runs then INDIA"],
+    )
+    def test_separator_heavy_text_is_classified_quickly(self, text):
+        import time
+
+        started = time.perf_counter()
+        PoEMGuard._names_india(text)
+        assert time.perf_counter() - started < 5
+
+    def test_separator_heavy_location_still_fails_closed_or_conflicts(self):
+        res, _ = _shell(key_management_location="A " * 100000, claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        res, _ = _shell(key_management_location="X-" * 100000 + "INDIA", key_management_in_india=False,
+                        claimed_residency="NON_RESIDENT")
+        assert "names India" in res["reason"]
+
+
 class TestPoEMLocationConflictReview:
     """Review cases on PR #96 for the India-mention conflict check."""
 

@@ -43,6 +43,9 @@ ITC_PERSONAL_CONSUMPTION = RuleRef(
 )
 ITC_ELIGIBLE = RuleRef("ITC_ELIGIBLE", "CGST Act, Section 16")
 ITC_GIFT_THRESHOLD = RuleRef("ITC_GIFT_THRESHOLD", "CGST Act, Section 17(5)(h)")
+ITC_UNKNOWN_CATEGORY = RuleRef(
+    "ITC_UNKNOWN_CATEGORY", "CGST Act, Sections 16-17 (expense category not classified)"
+)
 
 
 # Tax Deducted at Source (Income Tax Act)

@@ -1761,6 +1761,27 @@ class TestPoEMReviewRound4:
         assert first["audit_trace"]["inputs"]["key_management_in_india"] is False
         assert PoEMGuard.to_diagnostic(first).proof_ref != PoEMGuard.to_diagnostic(second).proof_ref
 
+    @pytest.mark.parametrize(
+        "mark", ["\u00aa", "\u1d43", "\u24d0", "\ufb01", "\u2082"],
+        ids=["ordinal a", "modifier a", "circled a", "fi ligature", "subscript 2"],
+    )
+    @pytest.mark.parametrize("prefix", ["", "Mumbai, "])
+    def test_full_width_india_next_to_a_mark_still_conflicts(self, prefix, mark):
+        # CodeRabbit: the raw reading missed the full-width letters and the
+        # folded one glued the mark on ("INDIAA"), so neither saw India.
+        full_width_india = "\uff29\uff2e\uff24\uff29\uff21"
+        res, _ = _shell(key_management_location=prefix + full_width_india + mark, key_management_in_india=False,
+                        claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    def test_a_longer_full_width_word_is_not_india(self):
+        # Full-width letters are part of their word: full-width INDIAA is not
+        # India, just as ASCII "Indiaa" is not.
+        res, diag = _shell(key_management_location="\uff29\uff2e\uff24\uff29\uff21\uff21",
+                           key_management_in_india=False, claimed_residency="NON_RESIDENT")
+        assert diag.status is VERIFIED
+
     @pytest.mark.parametrize("location", ["Singapore", None])
     def test_domestic_proof_binds_the_flag(self, location):
         # Devin, cubic: only the flag differs, so only it can change the proof.
@@ -1777,6 +1798,7 @@ class TestPoEMReviewRound4:
         ids=["ordinal a", "modifier a", "ordinal o", "modifier B"],
     )
     def test_compatibility_markers_next_to_india_still_conflict(self, location):
+        # (The full-width-plus-mark combinations are in the next test.)
         # Devin: NFKC turned a marker into a letter ("INDIAA") and hid India.
         res, _ = _shell(key_management_location=location, key_management_in_india=False,
                         claimed_residency="NON_RESIDENT")

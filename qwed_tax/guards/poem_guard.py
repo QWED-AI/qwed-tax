@@ -54,6 +54,12 @@ _RESIDENCY_CLAIMS: Dict[str, str] = {
 # but multi-letter words separated only by spaces stay separate ("in DIA" is
 # not India), and a longer word does not match ("Indiana"). See _names_india.
 _INDIA_NAMES = frozenset({"INDIA", "BHARAT"})
+# Compatibility forms that are the same letter in another shape (full-width,
+# half-width, mathematical fonts) fold into the word they are part of. Any
+# other compatibility character (superscript or subscript marks, circled
+# letters, ligatures) folds as a separate piece, so it cannot glue a letter
+# onto a name it sits next to.
+_SAME_LETTER_TAGS = ("<wide>", "<narrow>", "<font>")
 _LETTER_RUN = re.compile(r"[A-Z]+")
 # India's ISO 3166 codes, only as the whole text (alpha-2, alpha-3, numeric,
 # or an ISO 3166-2 subdivision such as "IN-MH"), so the word "in" inside a
@@ -340,16 +346,26 @@ class PoEMGuard:
         normalized = " ".join(location.split()).upper()
         if location.isascii() and normalized == "INDIA":
             return "india"
-        # The conflict check reads both the text as given and its NFKC form.
-        # NFKC folds full-width and other compatibility forms (full-width INDIA),
-        # but it can also turn a marker next to a word into a letter
-        # ("India" + U+00AA becomes "INDIAA"), so it may not replace the
-        # original reading. The exact reading above still needs ASCII.
-        folded = " ".join(unicodedata.normalize("NFKC", location).split()).upper()
+        # The conflict check reads both the text as given and a folded form
+        # (see _fold_char), and a mention in either counts. The raw reading
+        # catches ASCII India next to anything non-ASCII; the folded one
+        # catches full-width India, also next to a mark ("India" or full-width
+        # INDIA followed by U+00AA). The exact reading above still needs ASCII.
+        folded = " ".join("".join(PoEMGuard._fold_char(ch) for ch in location).split()).upper()
         for text in (normalized, folded):
             if PoEMGuard._names_india(text) or _INDIA_CODE_TEXT.fullmatch(text):
                 return "mentions_india"
         return "other"
+
+    @staticmethod
+    def _fold_char(ch: str) -> str:
+        """One character for the folded reading of a location."""
+        if ch.isascii():
+            return ch
+        folded = unicodedata.normalize("NFKC", ch)
+        if folded == ch or unicodedata.decomposition(ch).startswith(_SAME_LETTER_TAGS):
+            return folded
+        return " " + folded + " "
 
     @staticmethod
     def _names_india(normalized: str) -> bool:

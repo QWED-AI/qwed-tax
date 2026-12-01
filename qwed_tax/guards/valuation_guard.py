@@ -260,19 +260,28 @@ class ValuationGuard:
     @staticmethod
     def _claims_match(result: Dict[str, Any], audit_trace: Dict[str, Any]) -> bool:
         """True when every claim equals the computed value, in the result and
-        in the hashed audit trace (a hand-edited dict must not pass)."""
+        in the hashed audit trace (a hand-edited dict must not pass).
+
+        A claim present in either place is checked, so deleting a failed
+        claim from the result does not hide it, and the trace must record a
+        verified conversion.
+        """
+        if audit_trace.get("outcome") != "CONVERSION_VERIFIED":
+            return False
         inputs = audit_trace.get("inputs") or {}
         pairs = (
             ("claimed_price", "deterministic_price", "final_price"),
             ("claimed_shares", "shares_issued", "shares_issued"),
         )
+        checked = False
         for claim_key, result_key, trace_key in pairs:
-            if result.get(claim_key) is None:
+            if result.get(claim_key) is None and inputs.get(claim_key) is None:
                 continue
             values = (result.get(claim_key), result.get(result_key), inputs.get(claim_key), inputs.get(trace_key))
             if not same_decimal_values(values):
                 return False
-        return True
+            checked = True
+        return checked
 
     @staticmethod
     def to_diagnostic(result: Dict[str, Any]) -> TaxDiagnosticResult:

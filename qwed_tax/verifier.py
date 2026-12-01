@@ -106,6 +106,7 @@ class TaxPreFlight:
                     "next_round_price",
                     "claimed_shares",
                 ),
+                "select_if_equals": {"investment_round": "convertible_note"},
                 "supported_if": "_supports_startup_valuation",
                 "handler": "_check_startup_valuation",
             },
@@ -223,6 +224,13 @@ class TaxPreFlight:
 
         selected = []
         for check in checks:
+            # A check named by the intent itself (e.g. a convertible note)
+            # runs even when its trigger fields are incomplete, so missing
+            # fields block instead of letting another check pass the action.
+            if self._selected_by_intent(check, intent):
+                selected.append(check)
+                continue
+
             trigger_fields = check.get("trigger", check["required"])
             if not all(self._has_field(intent, field) for field in trigger_fields):
                 continue
@@ -233,6 +241,11 @@ class TaxPreFlight:
 
             selected.append(check)
         return selected
+
+    @staticmethod
+    def _selected_by_intent(check: Dict[str, Any], intent: Dict[str, Any]) -> bool:
+        conditions = check.get("select_if_equals")
+        return bool(conditions) and all(intent.get(key) == value for key, value in conditions.items())
 
     def _format_missing_claim_message(self, action: str) -> str:
         options = []

@@ -93,12 +93,13 @@ def same_decimal_values(values: Iterable[Any]) -> bool:
     """True when every value parses as the same finite Decimal.
 
     Used by to_diagnostic() to check that a claim, the computed value and
-    their copies in the audit trace agree. Any missing or malformed value
-    gives False (fail closed).
+    their copies in the audit trace agree. Only str, int and Decimal are
+    accepted, as for claims; a missing, float, bool or malformed value gives
+    False (fail closed).
     """
     parsed = []
     for value in values:
-        if value is None or isinstance(value, bool):
+        if isinstance(value, bool) or not isinstance(value, (str, int, Decimal)):
             return False
         candidate, reason = parse_decimal_field(value, "value")
         if reason is not None:

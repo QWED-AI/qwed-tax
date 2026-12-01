@@ -170,6 +170,7 @@ class TestCanonicalEvidence:
             for claim in ("5000", "5000.00", Decimal("5E+3"))
         }
         assert len(refs) == 1
+        assert None not in refs
 
     def test_valuation_input_spelling_does_not_change_proof(self):
         refs = {
@@ -179,10 +180,12 @@ class TestCanonicalEvidence:
             for inv in ("100000", "1E+5", "100000.00")
         }
         assert len(refs) == 1
+        assert None not in refs
 
     def test_poem_amount_spelling_does_not_change_proof(self):
         refs = {_poem(assets_total=total, claimed_residency="NON_RESIDENT")[1].proof_ref for total in ("100", "1E+2", "100.0")}
         assert len(refs) == 1
+        assert None not in refs
 
 
 class TestToDiagnosticRejectsEditedResults:
@@ -203,6 +206,29 @@ class TestToDiagnosticRejectsEditedResults:
         res = dict(ValuationGuard().verify_conversion("100000", "10", "0.2", "5", claimed_shares="25000"))
         res["claimed_shares"] = "999999999"
         assert ValuationGuard.to_diagnostic(res).status is BLOCKED
+
+    def test_valuation_deleted_failed_claim_does_not_pass(self):
+        # Price matches, shares do not; deleting claimed_shares from the
+        # result must not turn the mismatch into VERIFIED.
+        res = dict(ValuationGuard().verify_conversion(
+            "100000", "10", "0.2", "5", claimed_price="4", claimed_shares="1"
+        ))
+        assert res["verified"] is False
+        del res["claimed_shares"]
+        res["verified"] = True
+        res["error"] = None
+        assert ValuationGuard.to_diagnostic(res).status is BLOCKED
+
+    @pytest.mark.parametrize("edited", [25000.0, True])
+    def test_valuation_non_strict_claim_type_does_not_pass(self, edited):
+        res = dict(ValuationGuard().verify_conversion("100000", "10", "0.2", "5", claimed_shares="25000"))
+        res["claimed_shares"] = edited
+        assert ValuationGuard.to_diagnostic(res).status is BLOCKED
+
+    def test_tds_float_claim_in_result_does_not_pass(self):
+        res = dict(TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction="5000"))
+        res["claimed_deduction"] = 5000.0
+        assert TDSGuard.to_diagnostic(res).status is BLOCKED
 
     def test_poem_edited_claim(self):
         res, _ = _poem(claimed_residency="NON_RESIDENT")
@@ -901,6 +927,22 @@ class TestPreFlightClaims:
         report = self.pf.audit_transaction(dict(self.CORPORATE))
         assert report["allowed"] is False
         assert "claimed_shares" in report["blocks"][0]
+
+    def test_convertible_note_with_incomplete_valuation_fields_blocks(self):
+        # Valid loan fields must not carry a convertible note whose valuation
+        # fields (and claimed_shares) are missing.
+        intent = {
+            "action": "corporate_action",
+            "investment_round": "convertible_note",
+            "investment_amount": "100000",
+            "lender_type": "director",
+            "borrower_role": "company",
+            "interest_rate": "10",
+            "market_rate": "10",
+        }
+        report = self.pf.audit_transaction(intent)
+        assert report["allowed"] is False
+        assert "startup_valuation" in report["blocks"][0]
 
     def test_corporate_action_wrong_claimed_shares_blocks(self):
         # The #75 reproduction: on main this was allowed.

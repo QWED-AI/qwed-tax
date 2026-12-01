@@ -48,10 +48,9 @@ _RESIDENCY_CLAIMS: Dict[str, str] = {
 # contradicts key_management_in_india=False and fails closed.
 # India or Bharat as a whole token, letters possibly separated by
 # punctuation, spaces or other non-letters ("I.N.D.I.A", "I N D I A"), but
-# not inside a longer word ("Indiana", "Indianapolis").
-_INDIA_TOKEN = re.compile(
-    r"(?<![A-Z])(?:I[^A-Z]*N[^A-Z]*D[^A-Z]*I[^A-Z]*A|B[^A-Z]*H[^A-Z]*A[^A-Z]*R[^A-Z]*A[^A-Z]*T)(?![A-Z])"
-)
+# not inside a longer word ("Indiana", "Indianapolis"). See _names_india.
+_INDIA_NAMES = frozenset({"INDIA", "BHARAT"})
+_LETTER_RUN = re.compile(r"[A-Z]+")
 # India's ISO 3166 codes, only as the whole text (alpha-2, alpha-3, numeric,
 # or an ISO 3166-2 subdivision such as "IN-MH"), so the word "in" inside a
 # sentence is not read as India.
@@ -72,8 +71,8 @@ class PoEMGuard:
     Used to determine tax residency of foreign companies.
     Ref: CBDT Circular 6 of 2017 (India), OECD Models.
     """
-    
-    def determine_residency(self, 
+
+    def determine_residency(self,
                           company_name: str,
                           is_foreign_incorp: bool,
                           turnover_total: Any,
@@ -96,7 +95,7 @@ class PoEMGuard:
         "NON_RESIDENT") equals the residency the guard determines. Without a
         claim the result carries the determined residency with
         computed_only=True and verified=False (#18, #75).
-        
+
         Rule (India):
         Foreign Company is Resident IF:
         1. Numeric turnover, asset, and payroll fields are well-formed.
@@ -107,7 +106,7 @@ class PoEMGuard:
            - Payroll Outside India > 50%
            (CBDT Circular 6 of 2017 requires less than 50% in India, so
            exactly 50% outside does not satisfy ABOI.)
-           
+
         AND
         3. Place of Effective Management is in India.
 
@@ -116,7 +115,7 @@ class PoEMGuard:
         exactly "India"; any other text needs the boolean, or the result fails
         closed.
         """
-        
+
         if not isinstance(is_foreign_incorp, bool):
             return self._unverifiable("is_foreign_incorp must be a boolean.")
         if key_management_in_india is not None and not isinstance(key_management_in_india, bool):
@@ -234,6 +233,12 @@ class PoEMGuard:
         if is_aboi:
             # If Active Business is Outside India, PoEM is presumed Outside UNLESS majority board meetings in India.
             # For this guard, if ABOI is True, we generally treat as NON_RESIDENT unless forced.
+            # Where key management sits is not needed here, but a non-text
+            # location or one that contradicts the flag still fails closed
+            # instead of being bound into a verified trace.
+            input_error = PoEMGuard._location_input_error(PoEMGuard._location_kind(location), in_india)
+            if input_error is not None:
+                return None, None, input_error
             return "NON_RESIDENT", "Company satisfies Active Business Outside India (ABOI) test.", None
         # Failed ABOI. Residency depends on where key management sits.
         management_in_india, location_error = PoEMGuard._resolve_management(location, in_india)
@@ -307,25 +312,51 @@ class PoEMGuard:
         normalized = " ".join(location.split()).upper()
         if location.isascii() and normalized == "INDIA":
             return "india"
-        if _INDIA_TOKEN.search(normalized) or _INDIA_CODE_TEXT.fullmatch(normalized):
+        if PoEMGuard._names_india(normalized) or _INDIA_CODE_TEXT.fullmatch(normalized):
             return "mentions_india"
         return "other"
+
+    @staticmethod
+    def _names_india(normalized: str) -> bool:
+        """True when consecutive letter runs spell INDIA or BHARAT exactly.
+
+        A run is a maximal stretch of A-Z; anything else separates runs. The
+        word must start and end on run boundaries, so "I.N.D.I.A" and
+        "Mumbai, India" match but "Indiana" and "Mumbaiindia" do not.
+        """
+        runs = _LETTER_RUN.findall(normalized)
+        longest = max(len(name) for name in _INDIA_NAMES)
+        for start in range(len(runs)):
+            joined = ""
+            for run in runs[start:]:
+                if len(joined) + len(run) > longest:
+                    break
+                joined += run
+                if joined in _INDIA_NAMES:
+                    return True
+        return False
+
+    @staticmethod
+    def _location_input_error(kind: str, in_india: Optional[bool]) -> Optional[str]:
+        """Malformed or self-contradictory location inputs, on any path."""
+        if kind == "invalid":
+            return "key_management_location must be text, or omitted."
+        if in_india is False and kind in ("india", "mentions_india"):
+            return "key_management_in_india is false, but key_management_location names India."
+        return None
 
     @staticmethod
     def _resolve_management(location: Any, in_india: Optional[bool]) -> Tuple[Optional[bool], Optional[str]]:
         """Where key management sits: (in_india, None), or (None, reason)."""
         kind = PoEMGuard._location_kind(location)
-        if kind == "invalid":
-            return None, "key_management_location must be text, or omitted."
+        input_error = PoEMGuard._location_input_error(kind, in_india)
+        if input_error is not None:
+            return None, input_error
         if in_india is None:
             # Free text alone: only exactly "India" can be read from it.
             if kind == "india":
                 return True, None
             return None, _LOCATION_NEEDS_FLAG
-        if in_india is False and kind in ("india", "mentions_india"):
-            return None, (
-                "key_management_in_india is false, but key_management_location names India."
-            )
         return in_india, None
 
     @staticmethod

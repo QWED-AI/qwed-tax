@@ -1607,7 +1607,37 @@ class TestPoEMKeyManagementInIndia:
         # Before, an object here made to_diagnostic raise while hashing.
         res, diag = _poem(is_foreign_incorp=False, company_name=object(), claimed_residency="RESIDENT")
         assert diag.status is VERIFIED
+        # A non-text location fails closed on the ABOI path too (CodeAnt),
+        # and still does not break the diagnostic.
         res, diag = _poem(key_management_location=object(), claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "must be text" in res["reason"]
+        assert diag.status is BLOCKED
+
+    @pytest.mark.parametrize("location", [123, ["India"], object()])
+    def test_aboi_path_rejects_non_text_location(self, location):
+        res, _ = _poem(key_management_location=location, claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "must be text" in res["reason"]
+
+    @pytest.mark.parametrize("location", ["India", "Mumbai, India", "IN", "Bharat"])
+    def test_aboi_path_rejects_india_text_with_flag_false(self, location):
+        res, _ = _poem(key_management_location=location, key_management_in_india=False,
+                       claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    @pytest.mark.parametrize(
+        "location, flag",
+        [(None, None), ("Singapore", None), ("Mumbai", None), ("Singapore", False), ("India", True),
+         ("Mumbai", True)],
+    )
+    def test_aboi_path_needs_no_location_when_inputs_are_consistent(self, location, flag):
+        # Free text without the flag is fine on the ABOI path: where key
+        # management sits does not change the ABOI outcome.
+        res, diag = _poem(key_management_location=location, key_management_in_india=flag,
+                          claimed_residency="NON_RESIDENT")
+        assert res["is_aboi"] is True
         assert diag.status is VERIFIED
 
 

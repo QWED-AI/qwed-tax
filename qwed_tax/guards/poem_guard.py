@@ -76,8 +76,10 @@ _LETTER_RUN = re.compile(r"[A-Z]+")
 # or an ISO 3166-2 subdivision such as "IN-MH"), so the word "in" inside a
 # sentence is not read as India.
 _INDIA_CODE_TEXT = re.compile(r"IN|IND|356|IN-[A-Z]{2}")
-# A location's parts, for the whole-part check: a part that spells an India
-# name or code once its spaces are removed ("Pune, IN DIA") names India.
+# A location's parts, for the whole-part check: a part that spells India or
+# Bharat once its spaces are removed ("Pune, IN DIA") names India. Codes
+# count only as the whole location, since a part such as "IN" or "356" is
+# often a state or street number ("Indianapolis, IN, USA").
 _PART_SEPARATORS = re.compile(r"[,;/|()\[\]]")
 
 _LOCATION_NEEDS_FLAG = (
@@ -379,7 +381,10 @@ class PoEMGuard:
                 )
             ),
         )
-        if any(PoEMGuard._names_india(text) or PoEMGuard._part_is_india(text) for text in readings):
+        if any(
+            PoEMGuard._names_india(text) or PoEMGuard._part_is_india(text) or _INDIA_CODE_TEXT.fullmatch(text)
+            for text in readings
+        ):
             return "mentions_india"
         return "other"
 
@@ -393,17 +398,16 @@ class PoEMGuard:
     @staticmethod
     def _part_is_india(text: str) -> bool:
         """True when the whole location, or a part of it between commas,
-        semicolons, slashes or brackets, spells an India name or code once
-        its spaces are removed ("IN DIA", "Pune, IN DIA", "Pune, IN").
+        semicolons, slashes or brackets, spells INDIA or BHARAT once its
+        spaces are removed ("IN DIA", "Pune, IN DIA").
 
         Prose keeps spaces as word boundaries ("Board meets in DIA, Denver"
         has the parts BOARDMEETSINDIA and DENVER), but a part that is only a
-        split country name or code is ambiguous, so it counts as a mention.
+        split country name is ambiguous, so it counts as a mention. Country
+        codes are not matched per part: "IN" in "Indianapolis, IN, USA" is
+        Indiana, and "356" in "356, Orchard Road" is a street number.
         """
-        return any(
-            part.replace(" ", "") in _INDIA_NAMES or _INDIA_CODE_TEXT.fullmatch(part.replace(" ", ""))
-            for part in _PART_SEPARATORS.split(text)
-        )
+        return any(part.replace(" ", "") in _INDIA_NAMES for part in _PART_SEPARATORS.split(text))
 
     @staticmethod
     def _fold_char(ch: str) -> str:

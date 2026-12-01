@@ -639,7 +639,11 @@ class TestPoEMClaim:
 
     @pytest.mark.parametrize(
         "location",
-        ["Mumbai, India", "INDIA.", "Bharat", "Republic of India", "Ｉｎｄｉａ", "", "   ", None, 1],
+        [
+            "Mumbai, India", "INDIA.", "Bharat", "Republic of India", "Ｉｎｄｉａ", "", "   ", None, 1,
+            # ISO codes and spaced or punctuated spellings of India
+            "IN", "in", "IND", "Ind", "I.N.D.I.A", "I N D I A", "IN-MH",
+        ],
     )
     def test_ambiguous_management_location_fails_closed(self, location):
         # On main these were all read as "outside India" (NON_RESIDENT, VERIFIED).
@@ -648,8 +652,9 @@ class TestPoEMClaim:
         assert res["residency"] == "UNVERIFIABLE"
         assert diag.status is BLOCKED
 
-    def test_management_outside_india_is_non_resident(self):
-        res, _ = _shell(key_management_location="Singapore", claimed_residency="NON_RESIDENT")
+    @pytest.mark.parametrize("location", ["Singapore", "Indonesia", "United Arab Emirates", "Saudi Arabia"])
+    def test_management_outside_india_is_non_resident(self, location):
+        res, _ = _shell(key_management_location=location, claimed_residency="NON_RESIDENT")
         assert res["verified"] is True
 
     @pytest.mark.parametrize("value", ["False", "True", 0, 1, None])

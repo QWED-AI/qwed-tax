@@ -27,6 +27,7 @@ _RESIDENCY_CLAIMS: Dict[str, str] = {
 # India without being exactly "INDIA" ("Mumbai, India", "INDIA.") is
 # ambiguous and fails closed instead of being read as "outside India".
 _INDIA_MENTION = re.compile(r"INDIA|BHARAT")
+_INDIA_CODES = frozenset({"IN", "IND"})
 
 class PoEMGuard:
     """
@@ -235,7 +236,11 @@ class PoEMGuard:
             return None
         if normalized == "INDIA":
             return True
-        if _INDIA_MENTION.search(normalized):
+        # Ambiguous, so fail closed: India spelled with punctuation or spaces
+        # ("I.N.D.I.A"), and India's ISO codes ("IN", "IND") as a word.
+        letters = re.sub(r"[^A-Z]", "", normalized)
+        words = set(re.split(r"[^A-Z]+", normalized))
+        if _INDIA_MENTION.search(letters) or words & _INDIA_CODES:
             return None
         return False
 

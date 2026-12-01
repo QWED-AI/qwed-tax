@@ -25,6 +25,14 @@ _EXACT_CONTEXT = Context(
     rounding=ROUND_HALF_EVEN,
     traps=[InvalidOperation, DivisionByZero, Overflow, Inexact, Rounded],
 )
+# The same, except that dropping only zeros (Rounded without Inexact) is
+# allowed: the value stays exact. Used where only the value matters, such as
+# a sum whose carry adds trailing zeros past the precision.
+_EXACT_VALUE_CONTEXT = Context(
+    prec=EXACT_DIGITS,
+    rounding=ROUND_HALF_EVEN,
+    traps=[InvalidOperation, DivisionByZero, Overflow, Inexact],
+)
 
 
 def parse_decimal_field(value: Any, field_name: str) -> Tuple[Optional[Decimal], Optional[str]]:
@@ -131,10 +139,16 @@ INEXACT_ARITHMETIC_MESSAGE = (
 
 
 @contextmanager
-def exact_arithmetic() -> Iterator[None]:
-    """Run Decimal arithmetic that is either exact or raises ValueError."""
+def exact_arithmetic(allow_dropped_zeros: bool = False) -> Iterator[None]:
+    """Run Decimal arithmetic that is either exact or raises ValueError.
+
+    With allow_dropped_zeros, a result whose coefficient loses only trailing
+    zeros is accepted, since its value is still exact; losing a nonzero digit
+    still raises.
+    """
+    context = _EXACT_VALUE_CONTEXT if allow_dropped_zeros else _EXACT_CONTEXT
     try:
-        with localcontext(_EXACT_CONTEXT):
+        with localcontext(context):
             yield
     except DecimalException as exc:
         raise ValueError(INEXACT_ARITHMETIC_MESSAGE) from exc

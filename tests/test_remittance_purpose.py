@@ -31,7 +31,11 @@ def _check(purpose, amount="1000", usage="0"):
      # inflections (cubic)
      "gambled", "gambler", "Gamblers", "wagered", "bettor", "BETTORS", "jackpots",
      # format and compatibility characters cannot hide a prohibited word
-     "gamb" + ZERO_WIDTH_SPACE + "ling", FULL_WIDTH_G + "ambling", "online" + chr(0x2060) + "betting"],
+     "gamb" + ZERO_WIDTH_SPACE + "ling", FULL_WIDTH_G + "ambling", "online" + chr(0x2060) + "betting",
+     # a format character between words reads as a separator (Devin)
+     "lottery" + ZERO_WIDTH_SPACE + "tickets", "margin" + ZERO_WIDTH_SPACE + "trading",
+     # betting forms of gaming
+     "online gaming", "real money gaming", "gaming winnings"],
     ids=lambda v: repr(v)[:24],
 )
 def test_prohibited_purposes_are_blocked(purpose):
@@ -46,7 +50,9 @@ def test_prohibited_purposes_are_blocked(purpose):
 @pytest.mark.parametrize(
     "purpose",
     ["EMBRACING NEW MARKETS - BUSINESS TRAVEL", "TERRACING WORK FOR FAMILY HOME", "embracing", "terracing",
-     "BRACING", "racingcar", "betterment course", "better education", "alphabet"],
+     "BRACING", "racingcar", "betterment course", "better education", "alphabet",
+     # "gaming" alone is not a betting purpose (Devin)
+     "business travel for a video gaming conference", "gaming", "real money transfer"],
 )
 def test_words_that_merely_contain_a_prohibited_word_are_not_prohibited(purpose):
     # On main, "EMBRACING" and "TERRACING" contained "RACING" and were
@@ -186,6 +192,9 @@ def test_purpose_outcome_takes_precedence_over_out_of_range_amount(purpose, outc
         ("0E-1000", "250000", "WITHIN_LIMIT"),
         ("1000." + "0" * 999, "0E-1000", "WITHIN_LIMIT"),
         ("1000." + "0" * 999, "250000", "LIMIT_EXCEEDED"),
+        # A carry that only adds zeros past the precision is exact (Devin).
+        ("1E-1000", "0." + "9" * 1000, "WITHIN_LIMIT"),
+        ("2E-1000", "0." + "9" * 1000, "INEXACT"),
         # A sum that needs more than 1000 digits cannot be computed exactly.
         ("9E+999", "1E-1000", "INEXACT"),
     ],

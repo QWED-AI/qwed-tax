@@ -24,13 +24,15 @@ _PROHIBITED_WORDS = frozenset({
     "BET", "BETS", "BETTING", "BETTED", "BETTOR", "BETTORS",
     "WAGER", "WAGERS", "WAGERING", "WAGERED",
     "CASINO", "CASINOS", "LOTTERY", "LOTTERIES", "LOTTO", "LOTTOS", "RACING", "SWEEPSTAKE", "SWEEPSTAKES",
-    "GAMING", "POKER", "ROULETTE", "JACKPOT", "JACKPOTS",
+    "POKER", "ROULETTE", "JACKPOT", "JACKPOTS",
 })
 _PROHIBITED_PHRASES = frozenset({
     ("MARGIN", "TRADING"), ("MARGIN", "CALL"), ("MARGIN", "CALLS"),
     ("FOOTBALL", "POOL"), ("FOOTBALL", "POOLS"),
     ("BANNED", "MAGAZINE"), ("BANNED", "MAGAZINES"), ("PROSCRIBED", "MAGAZINE"), ("PROSCRIBED", "MAGAZINES"),
     ("FOREX", "TRADING"), ("HORSE", "RACE"), ("HORSE", "RACES"),
+    # "Gaming" alone also covers video games, so only betting forms of it.
+    ("ONLINE", "GAMING"), ("MONEY", "GAMING"), ("GAMING", "WINNINGS"),
 })
 # The same phrases glued into one word ("MARGINTRADING"). Other glued text
 # is not a recognised purpose either, so it fails closed as unknown.
@@ -60,13 +62,7 @@ _SEPARATORS = re.compile(r"[\s_-]+")
 _PURPOSE_CHARS = re.compile(r"[A-Z0-9_]+")
 
 
-def _is_prohibited(purpose: str) -> bool:
-    # Format characters (zero-width space, joiners) are dropped and
-    # compatibility forms folded first, so they cannot hide a prohibited word.
-    # This only widens the prohibited screen; recognising a purpose still
-    # needs plain ASCII.
-    visible = "".join(ch for ch in purpose if unicodedata.category(ch) != "Cf")
-    words = re.findall(r"[A-Z]+", unicodedata.normalize("NFKC", visible).upper())
+def _names_prohibited(words: list) -> bool:
     pairs = set(zip(words, words[1:]))
     return (
         any(word in _PROHIBITED_WORDS for word in words)
@@ -74,6 +70,20 @@ def _is_prohibited(purpose: str) -> bool:
         or any(word in _PROHIBITED_GLUED for word in words)
         or "".join(words) in _PROHIBITED_GLUED
     )
+
+
+def _is_prohibited(purpose: str) -> bool:
+    # Format characters (zero-width space, joiners) cannot hide a prohibited
+    # word: the text is checked with them dropped ("gamb<ZWSP>ling") and with
+    # them read as spaces ("lottery<ZWSP>tickets"), after compatibility
+    # folding. This only widens the prohibited screen; recognising a purpose
+    # still needs plain ASCII.
+    for joiner in ("", " "):
+        visible = "".join(joiner if unicodedata.category(ch) == "Cf" else ch for ch in purpose)
+        words = re.findall(r"[A-Z]+", unicodedata.normalize("NFKC", visible).upper())
+        if _names_prohibited(words):
+            return True
+    return False
 
 
 def _canonical_purpose(purpose: str) -> Optional[str]:
@@ -167,9 +177,10 @@ class RemittanceGuard:
         # 3. Limit Check, in exact arithmetic: in the default 28-digit context
         # usage 250000 plus an amount of 1E-30 rounds back to 250000 and passes.
         try:
-            with exact_arithmetic():
-                # Minimal forms, so padding zeros ("0E-1000") cannot make
-                # an exact sum look inexact; a lost nonzero digit still does.
+            # Only a lost nonzero digit makes the sum inexact. Padding zeros
+            # ("0E-1000") are stripped first, and zeros a carry adds past the
+            # precision (1E-1000 + 0.999...9 = 1) may be dropped.
+            with exact_arithmetic(allow_dropped_zeros=True):
                 total = minimal_decimal(usage) + minimal_decimal(current_txn)
         except ValueError:
             return {

@@ -857,6 +857,66 @@ class TestPreFlightClaims:
         assert report["allowed"] is allowed
         assert "advisories" not in report
 
+    # --- pay_invoice admission follows core's rule (qwed-verification
+    # core/attestation.py _admission_refusal): admit only VERIFIED +
+    # verified=True + a bound proof.
+
+    def _audit_with_tds_result(self, monkeypatch, tds_result):
+        monkeypatch.setattr(self.pf.withholding, "calculate_deduction", lambda *a, **k: tds_result)
+        return self.pf.audit_transaction({**self.INVOICE, "amount": "50000", "claimed_deduction": "5000"})
+
+    def _real_tds(self, **kwargs):
+        return TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", **kwargs)
+
+    def test_admission_matching_claim_is_verified_with_proof_and_allowed(self):
+        tds = self._real_tds(claimed_deduction="5000")
+        diag = TDSGuard.to_diagnostic(tds)
+        assert diag.status is VERIFIED
+        assert diag.proof_ref is not None
+        assert self.pf._tds_admission_refusal(tds) is None
+
+    def test_admission_computed_only_blocks(self, monkeypatch):
+        tds = self._real_tds()
+        assert TDSGuard.to_diagnostic(tds).status is UNVERIFIABLE
+        report = self._audit_with_tds_result(monkeypatch, tds)
+        assert report["allowed"] is False
+        assert "Computed TDS deduction only" in report["blocks"][0]
+
+    def test_admission_mismatch_blocks(self, monkeypatch):
+        report = self._audit_with_tds_result(monkeypatch, self._real_tds(claimed_deduction="1"))
+        assert report["allowed"] is False
+        assert "TDS mismatch" in report["blocks"][0]
+
+    def test_admission_unverifiable_verified_dict_without_claim_blocks(self, monkeypatch):
+        # verified=True but no claim: to_diagnostic gives UNVERIFIABLE.
+        tds = {k: v for k, v in self._real_tds().items() if k not in ("computed_only", "error")}
+        tds["verified"] = True
+        assert TDSGuard.to_diagnostic(tds).status is UNVERIFIABLE
+        report = self._audit_with_tds_result(monkeypatch, tds)
+        assert report["allowed"] is False
+        assert "with a proof" in report["blocks"][0]
+
+    def test_admission_without_audit_trace_blocks(self, monkeypatch):
+        tds = dict(self._real_tds(claimed_deduction="5000"))
+        del tds["audit_trace"]
+        report = self._audit_with_tds_result(monkeypatch, tds)
+        assert report["allowed"] is False
+        assert "no proof could be bound" in report["blocks"][0]
+
+    def test_admission_with_unhashable_evidence_blocks(self, monkeypatch):
+        tds = dict(self._real_tds(claimed_deduction="5000"))
+        tds["audit_trace"] = {**tds["audit_trace"], "inputs": {"x": object()}}
+        report = self._audit_with_tds_result(monkeypatch, tds)
+        assert report["allowed"] is False
+        assert "no proof could be bound" in report["blocks"][0]
+
+    @pytest.mark.parametrize("truthy", ["true", 1, "VERIFIED"])
+    def test_admission_requires_verified_to_be_true_exactly(self, monkeypatch, truthy):
+        tds = dict(self._real_tds(claimed_deduction="5000"))
+        tds["verified"] = truthy
+        report = self._audit_with_tds_result(monkeypatch, tds)
+        assert report["allowed"] is False
+
     def test_pay_invoice_preflight_and_diagnostic_agree(self):
         intent = {**self.INVOICE, "amount": "50000", "claimed_deduction": "5000"}
         report = self.pf.audit_transaction(intent)

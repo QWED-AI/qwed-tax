@@ -1,5 +1,6 @@
-from typing import Any, ClassVar, Dict
+from typing import Any, ClassVar, Dict, Optional
 from decimal import Decimal
+from .diagnostics import TaxDiagnosticStatus
 from .guards.speculation_guard import SpeculationGuard
 from .guards.capital_gains_guard import CapitalGainsGuard
 from .guards.related_party_guard import RelatedPartyGuard
@@ -353,6 +354,25 @@ class TaxPreFlight:
             report["allowed"] = False
             report["blocks"].append(itc_check["reason"])
 
+    @staticmethod
+    def _tds_admission_refusal(tds_check: Dict[str, Any]) -> Optional[str]:
+        """Why a TDS result cannot admit the payment, or None if it can.
+
+        Follows qwed-verification's admission rule (core/attestation.py,
+        _admission_refusal): only a result that is VERIFIED, verified=True and
+        has a proof bound to it is admitted. Computed-only, UNVERIFIABLE,
+        mismatched and proof-less results all block.
+        """
+        if tds_check.get("verified") is not True:
+            return tds_check.get("error") or "TDS deduction was not verified."
+        try:
+            diagnostic = TDSGuard.to_diagnostic(tds_check)
+        except ValueError:
+            return "TDS deduction was not verified: no proof could be bound to the result."
+        if diagnostic.status is not TaxDiagnosticStatus.VERIFIED or not diagnostic.proof_ref:
+            return "TDS deduction was not verified against a claim with a proof."
+        return None
+
     def _check_invoice_tds(self, intent: Dict[str, Any], report: Dict[str, Any]) -> None:
         tds_check = self.withholding.calculate_deduction(
             intent["service_type"],
@@ -360,13 +380,15 @@ class TaxPreFlight:
             intent["ytd_payment"],
             claimed_deduction=intent["claimed_deduction"],
         )
-        if tds_check["verified"] is not True:
+        refusal = self._tds_admission_refusal(tds_check)
+        if refusal is not None:
             report["allowed"] = False
-            report["blocks"].append(tds_check["error"])
+            report["blocks"].append(refusal)
             return
 
-        # The claimed deduction matched the computed one exactly, so the
-        # payment is allowed; the required deduction is surfaced as advisory.
+        # The claimed deduction matched the computed one exactly and carries
+        # a proof, so the payment is allowed; the required deduction is
+        # surfaced as advisory.
         deduction = tds_check["deduction"]
         if Decimal(deduction) > 0:
             report["advisories"] = report.get("advisories", [])

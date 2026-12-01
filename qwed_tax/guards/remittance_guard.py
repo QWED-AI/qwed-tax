@@ -56,6 +56,13 @@ _TERM_PREFIXES = frozenset(
 # Marks a format character between letters. Any NUL already in the input is
 # turned into a space first, so it stays a hard separator.
 _SOFT_BREAK = "\x00"
+# Superscript and subscript forms ("ordinal a" U+00AA, "modifier a" U+1D43)
+# are annotations next to a word, not part of it: NFKC would fold them into
+# letters ("casino" + U+00AA becomes "CASINOA"), so they separate words.
+_MARKER_TAGS = ("<super>", "<sub>")
+# A word is a run of letters of any script, with soft breaks inside it.
+# Digits, punctuation and spaces separate words.
+_WORD_RUN = re.compile("(?:[^\\W\\d_]|" + _SOFT_BREAK + ")+")
 
 # Recognised LRS purposes (closed vocabulary): the whole normalised purpose
 # must be one of these. Free text is not classified, so anything else is
@@ -79,21 +86,33 @@ _SEPARATORS = re.compile(r"[\s_-]+")
 _PURPOSE_CHARS = re.compile(r"[A-Z0-9_]+")
 
 
-def _purpose_tokens(purpose: str, fold: bool) -> List[List[str]]:
-    """Letter tokens of the purpose, each split into segments at format characters.
+def _screen_char(ch: str) -> str:
+    """How one character reads for the prohibited screen, before NFKC."""
+    if ch == _SOFT_BREAK:
+        return " "
+    if unicodedata.category(ch) == "Cf":
+        return _SOFT_BREAK
+    if unicodedata.decomposition(ch).startswith(_MARKER_TAGS):
+        return " "
+    return ch
 
-    Anything other than A-Z (after upper-casing, and NFKC folding when
-    `fold` is set) separates tokens, a literal NUL included. A format
-    character (zero-width space, word joiner) is a soft break inside a
-    token: it may join the letters around it or split them.
+
+def _purpose_tokens(purpose: str) -> List[List[str]]:
+    """Word tokens of the purpose, each split into segments at format characters.
+
+    The text is NFKC-folded (full-width letters become ASCII) and
+    upper-cased. A word is a run of letters of any script; digits,
+    punctuation, spaces, a literal NUL and superscript or subscript markers
+    separate words. A letter outside A-Z stays inside its word, so
+    full-width "TER" + "RACING" is the word TERRACING, and a word with a
+    letter from another script matches nothing. A format character
+    (zero-width space, word joiner) is a soft break inside a word: it may
+    join the letters around it or split them.
     """
-    marked = "".join(
-        " " if ch == _SOFT_BREAK else _SOFT_BREAK if unicodedata.category(ch) == "Cf" else ch
-        for ch in purpose
-    )
-    folded = (unicodedata.normalize("NFKC", marked) if fold else marked).upper()
+    marked = "".join(_screen_char(ch) for ch in purpose)
+    folded = unicodedata.normalize("NFKC", marked).upper()
     tokens = []
-    for run in re.findall("[A-Z" + _SOFT_BREAK + "]+", folded):
+    for run in _WORD_RUN.findall(folded):
         segments = [segment for segment in run.split(_SOFT_BREAK) if segment]
         if segments:
             tokens.append(segments)
@@ -137,13 +156,12 @@ def _is_prohibited(purpose: str) -> bool:
     phrase. Words are still matched whole, so "EMBRACING" is not "RACING".
     Candidate words are generated on demand and pruned to prefixes of
     prohibited terms, so long or format-heavy text costs little time or
-    memory. The text is read both as given and in its NFKC form: NFKC folds
-    full-width letters, but it can also turn a marker next to a word into
-    a letter ("casino" + U+00AA becomes "CASINOA"), so it may not replace the
-    original reading. This only widens the prohibited screen; recognising a
+    memory. Full-width letters are folded into their words, and a
+    superscript or subscript marker next to a word separates it (see
+    _purpose_tokens). This only widens the prohibited screen; recognising a
     purpose still needs plain ASCII.
     """
-    return any(_tokens_name_prohibited(_purpose_tokens(purpose, fold)) for fold in (False, True))
+    return _tokens_name_prohibited(_purpose_tokens(purpose))
 
 
 def _tokens_name_prohibited(tokens: List[List[str]]) -> bool:

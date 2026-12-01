@@ -216,6 +216,20 @@ def test_limit_sum_is_exact(amount, usage, outcome):
         assert diag.status is TaxDiagnosticStatus.BLOCKED
 
 
+@pytest.mark.parametrize(
+    "purpose",
+    ["\uff34\uff25\uff32RACING WORK FOR FAMILY HOME", "EMB\uff32ACING", "\u0416RACING",
+     "\u0436racing tickets", "casino\u00e9", "\uff42etterment"],
+    ids=lambda v: v.encode("unicode_escape").decode()[:20],
+)
+def test_letters_outside_a_z_stay_inside_their_word(purpose):
+    # Devin: the raw pass split full-width "TER" from "RACING" and reported a
+    # Schedule I ban for TERRACING. Letters of any script now stay in their
+    # word, so these are free text, not prohibited purposes.
+    res, _ = _check(purpose)
+    assert res["audit_trace"]["outcome"] == "UNKNOWN_PURPOSE"
+
+
 def test_format_characters_do_not_make_partial_words_prohibited():
     # Whole-word matching survives the soft breaks: no reading of these
     # spells a prohibited word on its own.

@@ -9,17 +9,17 @@ class TestReciprocityGuard:
         self.guard = ReciprocityGuard()
 
     def test_same_state_verified(self):
-        res = self.guard.verify_reciprocity("NY", "NY", same_state=True)
+        res = self.guard.verify_reciprocity("NY", "NY", same_state=True, claimed_withholding_state="NY")
         assert res["verified"] is True
         assert res["withholding_state"] == State.NY
 
     def test_known_reciprocity_pair_verified(self):
-        res = self.guard.verify_reciprocity("NJ", "PA", same_state=False)
+        res = self.guard.verify_reciprocity("NJ", "PA", same_state=False, claimed_withholding_state="NJ")
         assert res["verified"] is True
         assert res["withholding_state"] == State.NJ
 
     def test_known_reciprocity_pair_reverse_verified(self):
-        res = self.guard.verify_reciprocity("PA", "NJ", same_state=False)
+        res = self.guard.verify_reciprocity("PA", "NJ", same_state=False, claimed_withholding_state="PA")
         assert res["verified"] is True
         assert res["withholding_state"] == State.PA
 
@@ -48,7 +48,7 @@ class TestReciprocityGuard:
             residence_address=addr,
             work_address=addr,
         )
-        res = self.guard.determine_withholding_state(arrangement)
+        res = self.guard.determine_withholding_state(arrangement, claimed_withholding_state="NY")
         assert res["verified"] is True
         assert res["withholding_state"] == State.NY
 
@@ -60,7 +60,7 @@ class TestReciprocityGuard:
             residence_address=home,
             work_address=work,
         )
-        res = self.guard.determine_withholding_state(arrangement)
+        res = self.guard.determine_withholding_state(arrangement, claimed_withholding_state="NJ")
         assert res["verified"] is True
         assert res["withholding_state"] == State.NJ
 
@@ -81,5 +81,5 @@ class TestReciprocityGuard:
         assert "conflicts" in res["message"]
 
     def test_same_state_claim_consistent_passes(self):
-        res = self.guard.verify_reciprocity("NY", "NY", same_state=True)
+        res = self.guard.verify_reciprocity("NY", "NY", same_state=True, claimed_withholding_state="NY")
         assert res["verified"] is True

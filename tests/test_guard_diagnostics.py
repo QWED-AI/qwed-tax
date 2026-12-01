@@ -245,7 +245,7 @@ class TestValuationGuardDiagnostic:
     def test_verified_cap_method(self):
         from qwed_tax.guards.valuation_guard import ValuationGuard
         guard = ValuationGuard()
-        raw = guard.verify_conversion("100000", "5.00", "0.20", "10.00")
+        raw = guard.verify_conversion("100000", "5.00", "0.20", "10.00", claimed_shares="20000")
         diag = ValuationGuard.to_diagnostic(raw)
         assert diag.status is TaxDiagnosticStatus.VERIFIED
         assert diag.proof_ref is not None
@@ -333,6 +333,7 @@ class TestPoEMGuardDiagnostic:
             payroll_total="1000000",
             payroll_outside_india="800000",
             key_management_location="USA",
+            claimed_residency="NON_RESIDENT",
         )
         diag = PoEMGuard.to_diagnostic(raw)
         assert diag.status is TaxDiagnosticStatus.VERIFIED
@@ -355,6 +356,7 @@ class TestPoEMGuardDiagnostic:
             payroll_total="1000000",
             payroll_outside_india="0",
             key_management_location="India",
+            claimed_residency="RESIDENT",
         )
         diag = PoEMGuard.to_diagnostic(raw)
         assert diag.status is TaxDiagnosticStatus.VERIFIED
@@ -497,7 +499,7 @@ class TestAllGuardsSerialization:
     def test_valuation_roundtrip(self):
         from qwed_tax.guards.valuation_guard import ValuationGuard
         guard = ValuationGuard()
-        raw = guard.verify_conversion("100000", "5.00", "0.20", "10.00")
+        raw = guard.verify_conversion("100000", "5.00", "0.20", "10.00", claimed_shares="20000")
         diag = ValuationGuard.to_diagnostic(raw)
         restored = TaxDiagnosticResult.from_dict(diag.to_dict())
         assert restored.status == diag.status
@@ -527,6 +529,7 @@ class TestAllGuardsSerialization:
             payroll_total="1000000",
             payroll_outside_india="800000",
             key_management_location="USA",
+            claimed_residency="NON_RESIDENT",
         )
         diag = PoEMGuard.to_diagnostic(raw)
         restored = TaxDiagnosticResult.from_dict(diag.to_dict())

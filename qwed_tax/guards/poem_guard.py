@@ -1,11 +1,53 @@
-from decimal import Decimal, ROUND_HALF_UP
-from typing import Any, Dict
+import re
+from decimal import (
+    ROUND_HALF_EVEN,
+    ROUND_HALF_UP,
+    Context,
+    Decimal,
+    DivisionByZero,
+    InvalidOperation,
+    Overflow,
+    localcontext,
+)
+from typing import Any, Dict, Optional
 
 from qwed_tax.audit import POEM_CBDT_6_2017, POEM_SECTION_6_3, build_trace
-from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import decimal_text, parse_decimal_input
+from qwed_tax.claims import canonical_claim_token
+from qwed_tax.diagnostics import TaxDiagnosticResult, trace_constraint_id, trace_inputs
+from qwed_tax.numeric import (
+    INEXACT_ARITHMETIC_MESSAGE,
+    decimal_evidence,
+    decimal_text,
+    exact_arithmetic,
+    parse_decimal_input,
+)
 
 RATIO_SCALE = Decimal("0.0001")
+
+# Fixed context for the display ratios (the Python default precision), so
+# they do not depend on the caller's decimal context.
+_RATIO_CONTEXT = Context(
+    prec=28,
+    rounding=ROUND_HALF_EVEN,
+    traps=[InvalidOperation, DivisionByZero, Overflow],
+)
+
+# Closed vocabulary for claimed_residency (case-insensitive; spaces, hyphens
+# and underscores ignored), e.g. "NON_RESIDENT", "non-resident", "Resident".
+_RESIDENCY_CLAIMS: Dict[str, str] = {
+    "RESIDENT": "RESIDENT",
+    "NONRESIDENT": "NON_RESIDENT",
+}
+
+# key_management_location is a free-text country. "INDIA" (any case, any
+# surrounding whitespace) places management in India. Text that mentions
+# India without being exactly "INDIA" ("Mumbai, India", "INDIA.") is
+# ambiguous and fails closed instead of being read as "outside India".
+_INDIA_MENTION = re.compile(r"INDIA|BHARAT")
+_INDIA_CODES = frozenset({"IN", "IND"})
+
+# The only audit-trace outcomes a VERIFIED residency can carry.
+_VERIFIABLE_OUTCOMES = frozenset({"RESIDENCY_DETERMINED", "DOMESTIC_COMPANY"})
 
 class PoEMGuard:
     """
@@ -25,30 +67,46 @@ class PoEMGuard:
                           employees_outside_india: int,
                           payroll_total: Any,
                           payroll_outside_india: Any,
-                          key_management_location: str) -> Dict[str, Any]:
+                          key_management_location: str,
+                          claimed_residency: Optional[str] = None) -> Dict[str, Any]:
         """
-        Determine if a foreign company is a Resident via PoEM.
+        Determine if a foreign company is a Resident via PoEM, and verify a
+        claimed residency against it.
+
+        Returns verified=True only when ``claimed_residency`` ("RESIDENT" or
+        "NON_RESIDENT") equals the residency the guard determines. Without a
+        claim the result carries the determined residency with
+        computed_only=True and verified=False (#18, #75).
         
         Rule (India):
         Foreign Company is Resident IF:
         1. Numeric turnover, asset, and payroll fields are well-formed.
         2. Fails "Active Business Outside India" (ABOI) test.
            ABOI Criteria (ALL must be true):
-           - Assets Outside India >= 50%
-           - Employees Outside India >= 50%
-           - Payroll Outside India >= 50%
+           - Assets Outside India > 50% (less than 50% in India)
+           - Employees Outside India > 50%
+           - Payroll Outside India > 50%
+           (CBDT Circular 6 of 2017 requires less than 50% in India, so
+           exactly 50% outside does not satisfy ABOI.)
            
         AND
         3. Place of Effective Management is in India.
         """
         
+        if not isinstance(is_foreign_incorp, bool):
+            return self._unverifiable("is_foreign_incorp must be a boolean.")
+
         if not is_foreign_incorp:
-            return {
-                "verified": True,
-                "residency": "RESIDENT",
-                "reason": "Incorporated in India",
-                "audit_trace": build_trace(POEM_SECTION_6_3, "DOMESTIC_COMPANY", {"company_name": company_name}),
-            }
+            return self._apply_claim(
+                {
+                    "residency": "RESIDENT",
+                    "reason": "Incorporated in India",
+                },
+                POEM_SECTION_6_3,
+                "DOMESTIC_COMPANY",
+                {"company_name": company_name, "residency": "RESIDENT"},
+                claimed_residency,
+            )
 
         parsed_values, error = self._parse_numeric_values(
             turnover_total,
@@ -74,19 +132,29 @@ class PoEMGuard:
         # ABOI Test Checks
         # Note: 'Passive Income' check requires P&L data, here we simplify to Asset/Emp ratios as critical proxy.
 
-        raw_assets_ratio, raw_emp_ratio, raw_payroll_ratio = self._compute_raw_ratios(
-            parsed_values, employees_total, employees_outside_india
-        )
-        assets_ratio, emp_ratio, payroll_ratio = self._quantize_ratios(
-            raw_assets_ratio, raw_emp_ratio, raw_payroll_ratio
-        )
-        
-        is_aboi = (
-            raw_assets_ratio >= Decimal("0.50")
-            and raw_emp_ratio >= Decimal("0.50")
-            and raw_payroll_ratio >= Decimal("0.50")
-        )
-        
+        # The display ratios go into the hashed trace, so compute them in a
+        # fixed context: the caller's precision or traps must not change the
+        # proof_ref, or raise here.
+        with localcontext(_RATIO_CONTEXT):
+            raw_assets_ratio, raw_emp_ratio, raw_payroll_ratio = self._compute_raw_ratios(
+                parsed_values, employees_total, employees_outside_india
+            )
+            assets_ratio, emp_ratio, payroll_ratio = self._quantize_ratios(
+                raw_assets_ratio, raw_emp_ratio, raw_payroll_ratio
+            )
+
+        # The 50% tests compare exactly (outside * 2 > total). The ratios
+        # above are rounded to 28 digits, so a ratio just under 50% could
+        # round up to 0.5; they are kept for display only.
+        try:
+            is_aboi = (
+                self._more_than_half(parsed_values["assets_outside"], parsed_values["assets_total"])
+                and self._more_than_half(Decimal(employees_outside_india), Decimal(employees_total))
+                and self._more_than_half(parsed_values["payroll_outside"], parsed_values["payroll_total"])
+            )
+        except ValueError:
+            return self._unverifiable(INEXACT_ARITHMETIC_MESSAGE)
+
         if is_aboi:
             # If Active Business is Outside India, PoEM is presumed Outside UNLESS majority board meetings in India.
             # For this guard, if ABOI is True, we generally treat as NON_RESIDENT unless forced.
@@ -94,51 +162,146 @@ class PoEMGuard:
             reason = "Company satisfies Active Business Outside India (ABOI) test."
         else:
             # Failed ABOI. Residency depends on Key Management Location.
-            if key_management_location.upper() == "INDIA":
+            management_in_india = self._management_in_india(key_management_location)
+            if management_in_india is None:
+                return self._unverifiable(
+                    'key_management_location must be a country name: "India" or a country '
+                    "outside India. Text that mentions India in any other form is ambiguous."
+                )
+            if management_in_india:
                 residency = "RESIDENT"
                 reason = "Fails ABOI test AND Key Management is in India (PoEM established)."
             else:
                 residency = "NON_RESIDENT" # Even if fails ABOI, if decisions taken outside, then Non-Resident.
                 reason = "Fails ABOI test BUT Key Management is Outside India."
 
-        return {
-            "verified": True,
-            "residency": residency,
-            "is_aboi": is_aboi,
-            "metrics": {
-                "assets_outside_ratio": decimal_text(assets_ratio),
-                "employees_outside_ratio": decimal_text(emp_ratio),
-                "payroll_outside_ratio": decimal_text(payroll_ratio),
-            },
-            "reason": reason,
-            "audit_trace": build_trace(
-                POEM_CBDT_6_2017,
-                "RESIDENCY_DETERMINED",
-                {
-                    "residency": residency,
-                    "is_aboi": is_aboi,
+        return self._apply_claim(
+            {
+                "residency": residency,
+                "is_aboi": is_aboi,
+                "metrics": {
                     "assets_outside_ratio": decimal_text(assets_ratio),
                     "employees_outside_ratio": decimal_text(emp_ratio),
                     "payroll_outside_ratio": decimal_text(payroll_ratio),
-                    "key_management_location": key_management_location,
                 },
+                "reason": reason,
+            },
+            POEM_CBDT_6_2017,
+            "RESIDENCY_DETERMINED",
+            {
+                "residency": residency,
+                "is_aboi": is_aboi,
+                "assets_outside_ratio": decimal_text(assets_ratio),
+                "employees_outside_ratio": decimal_text(emp_ratio),
+                "payroll_outside_ratio": decimal_text(payroll_ratio),
+                # Exact amounts behind the 50% tests; the ratios above are
+                # rounded, so 49.999...% and 50% would hash the same.
+                "assets_total": decimal_evidence(parsed_values["assets_total"]),
+                "assets_outside_india": decimal_evidence(parsed_values["assets_outside"]),
+                "employees_total": decimal_evidence(Decimal(employees_total)),
+                "employees_outside_india": decimal_evidence(Decimal(employees_outside_india)),
+                "payroll_total": decimal_evidence(parsed_values["payroll_total"]),
+                "payroll_outside_india": decimal_evidence(parsed_values["payroll_outside"]),
+                "key_management_location": key_management_location,
+            },
+            claimed_residency,
+        )
+
+    def _apply_claim(
+        self,
+        result: Dict[str, Any],
+        rule: Any,
+        outcome: str,
+        trace_inputs: Dict[str, Any],
+        claimed_residency: Optional[str],
+    ) -> Dict[str, Any]:
+        """Compare claimed_residency with the determined residency."""
+        if claimed_residency is None:
+            result.update(
+                verified=False,
+                computed_only=True,
+                error="Computed residency only. Provide claimed_residency (RESIDENT or NON_RESIDENT) for deterministic verification.",
+                audit_trace=build_trace(rule, outcome, trace_inputs),
+            )
+            return result
+
+        claimed = canonical_claim_token(claimed_residency, _RESIDENCY_CLAIMS)
+        if claimed is None:
+            result.update(
+                verified=False,
+                error="Invalid claimed_residency. Expected RESIDENT or NON_RESIDENT.",
+                audit_trace=build_trace(rule, "INVALID_CLAIM", trace_inputs),
+            )
+            return result
+
+        verified = claimed == result["residency"]
+        result.update(
+            verified=verified,
+            claimed_residency=claimed,
+            error=None if verified else (
+                f"Residency mismatch: determined {result['residency']}, claimed {claimed}."
             ),
-        }
+            audit_trace=build_trace(rule, outcome, {**trace_inputs, "claimed_residency": claimed}),
+        )
+        return result
+
+    @staticmethod
+    def _more_than_half(part: Decimal, total: Decimal) -> bool:
+        if total <= 0:
+            return False
+        with exact_arithmetic():
+            return part * 2 > total
+
+    @staticmethod
+    def _management_in_india(location: Any) -> Optional[bool]:
+        """True for "India", False for another country, None if ambiguous."""
+        if not isinstance(location, str) or not location.isascii():
+            return None
+        normalized = " ".join(location.split()).upper()
+        if not normalized:
+            return None
+        if normalized == "INDIA":
+            return True
+        # Ambiguous, so fail closed: India spelled with punctuation or spaces
+        # ("I.N.D.I.A"), and India's ISO codes ("IN", "IND") as a word.
+        letters = re.sub(r"[^A-Z]", "", normalized)
+        words = set(re.split(r"[^A-Z]+", normalized))
+        if _INDIA_MENTION.search(letters) or words & _INDIA_CODES:
+            return None
+        return False
 
     @staticmethod
     def to_diagnostic(result: Dict[str, Any]) -> TaxDiagnosticResult:
-        """Convert a legacy determine_residency() dict to TaxDiagnosticResult."""
-        verified = result.get("verified", False)
+        """Convert a legacy determine_residency() dict to TaxDiagnosticResult.
+
+        VERIFIED (with proof_ref) only for a matched claimed_residency. A
+        computed-only result, or one that carries no claim, is UNVERIFIABLE.
+        """
         audit_trace = result.get("audit_trace")
 
-        if not verified:
+        if result.get("computed_only"):
+            return TaxDiagnosticResult.unverifiable(
+                agent_message="PoEM residency was determined but not verified against a claim.",
+                developer_fields={
+                    "constraint_id": trace_constraint_id(audit_trace, "POEM_COMPUTED_ONLY"),
+                    "audit_trace": audit_trace,
+                    "residency": result.get("residency"),
+                    "is_aboi": result.get("is_aboi"),
+                    "metrics": result.get("metrics"),
+                    "reason": result.get("reason"),
+                },
+            )
+
+        if result.get("verified") is not True:
             return TaxDiagnosticResult.blocked(
                 agent_message="PoEM residency verification could not be completed.",
                 developer_fields={
-                    "constraint_id": audit_trace["rule_id"] if audit_trace else "POEM_UNKNOWN",
+                    "constraint_id": trace_constraint_id(audit_trace, "POEM_UNKNOWN"),
                     "audit_trace": audit_trace,
                     "residency": result.get("residency"),
                     "reason": result.get("reason"),
+                    "error": result.get("error"),
+                    "claimed_residency": result.get("claimed_residency"),
                 },
             )
 
@@ -148,10 +311,42 @@ class PoEMGuard:
                 "use UNVERIFIABLE if no evidence was established."
             )
 
+        if result.get("claimed_residency") is None:
+            return TaxDiagnosticResult.unverifiable(
+                agent_message="PoEM residency was not verified against a claim.",
+                developer_fields={
+                    "constraint_id": trace_constraint_id(audit_trace, "POEM_UNKNOWN"),
+                    "audit_trace": audit_trace,
+                    "residency": result.get("residency"),
+                    "reason": result.get("reason"),
+                },
+            )
+
+        inputs = trace_inputs(audit_trace)
+        claimed = result.get("claimed_residency")
+        if not (
+            trace_constraint_id(audit_trace, "")
+            and audit_trace.get("outcome") in _VERIFIABLE_OUTCOMES
+            and claimed in _RESIDENCY_CLAIMS.values()
+            and claimed == result.get("residency")
+            and claimed == inputs.get("residency")
+            and claimed == inputs.get("claimed_residency")
+        ):
+            # A hand-edited dict whose claim differs from the determined
+            # residency (in the result or the hashed trace) must not pass.
+            return TaxDiagnosticResult.blocked(
+                agent_message="PoEM residency verification could not be completed.",
+                developer_fields={
+                    "constraint_id": trace_constraint_id(audit_trace, "POEM_UNKNOWN"),
+                    "audit_trace": audit_trace,
+                    "error": "Claimed residency does not match the determined residency.",
+                },
+            )
+
         return TaxDiagnosticResult.verified(
             agent_message="PoEM residency verified.",
             developer_fields={
-                "constraint_id": audit_trace["rule_id"],
+                "constraint_id": trace_constraint_id(audit_trace, "POEM_UNKNOWN"),
                 "statute": audit_trace.get("statute"),
                 "jurisdiction": audit_trace.get("jurisdiction"),
                 "audit_trace": audit_trace,
@@ -159,6 +354,7 @@ class PoEMGuard:
                 "is_aboi": result.get("is_aboi"),
                 "metrics": result.get("metrics"),
                 "reason": result.get("reason"),
+                "claimed_residency": result.get("claimed_residency"),
             },
             evidence=audit_trace,
         )
@@ -191,6 +387,9 @@ class PoEMGuard:
     def _validate_employee_counts(
         self, employees_total: int, employees_outside_india: int
     ) -> Dict[str, Any] | None:
+        for count in (employees_total, employees_outside_india):
+            if isinstance(count, bool) or not isinstance(count, int):
+                return self._unverifiable("employee counts must be non-negative integers.")
         if employees_total < 0 or employees_outside_india < 0:
             return self._unverifiable("employee counts must be non-negative integers.")
         if employees_outside_india > employees_total:

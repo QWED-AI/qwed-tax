@@ -125,12 +125,12 @@ If a feature requires live data sync, classification-corpus maintenance, or fili
 ### 🇺🇸 United States (IRS)
 1.  **PayrollGuard**: Verifies Gross-to-Net logic and enforces **2025 FICA Limit** ($176,100).
 2.  **ClassificationGuard (IRS Common Law)**: Uses deterministic rules to verify W-2 vs 1099 status.
-3.  **ReciprocityGuard**: Deterministically determines which state should withhold income tax from an employee's residence and work states. It models eight states (CA, FL, MD, NJ, NY, PA, TX, VA) and verifies same-state work among them plus the reciprocal pairs NJ–PA, MD–PA and VA–MD. Any other pair returns `verified=False`. A state outside those eight also returns `verified=False` from `verify_reciprocity`, and fails `Address` validation before a `WorkArrangement` reaches the guard. It doesn't check the amount an employer actually withholds.
+3.  **ReciprocityGuard**: Deterministically determines which state should withhold income tax from an employee's residence and work states, and verifies a `claimed_withholding_state` against it. It models eight states (CA, FL, MD, NJ, NY, PA, TX, VA) and covers same-state work among them plus the reciprocal pairs NJ–PA, MD–PA and VA–MD. It returns `verified=True` only when the claimed state matches; without a claim the result is `computed_only` (`verified=False`). Any other pair returns `verified=False`. A state outside those eight also returns `verified=False` from `verify_reciprocity`, and fails `Address` validation before a `WorkArrangement` reaches the guard. It doesn't check the amount an employer actually withholds.
 4.  **NexusGuard**: Verifies **Economic Nexus** thresholds ($100k/$500k sales) to catch missing tax liabilities.
 
 ### 🇮🇳 India (CBDT / CBIC / FEMA)
 1.  **CryptoTaxGuard**: Enforces **Section 115BBH** (No set-off of VDA losses).
-2.  **InvestmentGuard**: Distinguishes **Intraday (Speculative)** from **Delivery (Capital Gains)** using strict rules.
+2.  **InvestmentGuard**: Distinguishes **Intraday (Speculative)** from **Delivery (Capital Gains)** using strict rules, and verifies a `claimed_head` (`SPECULATIVE_BUSINESS`, `STCG` or `LTCG`) against it.
 3.  **GSTGuard**:
     *   **Reverse Charge Mechanism (RCM)**: Verifies liability for notified services — GTA, Legal, Security, Director, Sponsorship, Renting of motor vehicle, and Import of service.
     *   **CGST/SGST/IGST split**: Verifies the tax breakup against the place of supply (intra-state vs inter-state).
@@ -140,7 +140,7 @@ If a feature requires live data sync, classification-corpus maintenance, or fili
     *   **TCS**: Applies 20% Tax Collected at Source on generic investments/tours.
 5.  **Accounts Payable Guards**:
     *   **InputCreditGuard**: Blocks ITC on 'Blocked List' (Sec 17(5)) like Food/Motor Vehicles.
-    *   **TDSGuard**: Enforces withholding tax (1% vs 10%) on Contractor/Professional payments.
+    *   **TDSGuard**: Verifies a `claimed_deduction` against the TDS due on contractor (194C), professional-fee (194J) and commission (194H) payments, using the FY 2025-26 rates and thresholds. 194C applies both its tests: a single payment above ₹30,000, or a yearly aggregate above ₹1,00,000. When an aggregate threshold is first crossed with earlier payments (a catch-up deduction is due), and for rent under 194I (a monthly test), the result is unverifiable rather than a partial deduction.
 
 ## 🔒 Zero-Data Leakage
 Unlike cloud APIs (Avalara/Vertex), `qwed-tax` runs **100% Locally**.
@@ -226,6 +226,8 @@ if not report["allowed"]:
 ```
 
 > ℹ️ A claim is considered verified only when a supported `action` is provided and at least one deterministic check is actually executed.
+
+> ℹ️ `TDSGuard`, `ValuationGuard`, `PoEMGuard`, `DTAAGuard`, `ReciprocityGuard` and `InvestmentGuard` return `verified=True` only when a claimed value matches the value they compute exactly. Without a claim they return `computed_only=True` with `verified=False`; for TDS, Valuation and PoEM, `to_diagnostic()` maps that to `UNVERIFIABLE`. `AddressGuard` has no claim to compare and never returns `verified=True`: a matching ZIP prefix is reported as `heuristic_only`. In `TaxPreFlight`, `pay_invoice` requires `claimed_deduction` and a `corporate_action` convertible-note check requires `claimed_shares`. Pass claimed amounts as plain decimal strings (`"5000.00"`), ints or `Decimal`; floats and forms such as `"5e3"` or `"5_000"` are rejected.
 
 > ℹ️ Python: `worker_type` must be one of `W2` / `W-2` / `EMPLOYEE` or `1099` / `1099-NEC` / `CONTRACTOR` / `INDEPENDENT CONTRACTOR` (any case). Other text is rejected, not interpreted. All three `worker_facts` must be booleans. The TypeScript SDK compares `worker_type` exactly, so pass `"W2"` or `"1099"` there.
 

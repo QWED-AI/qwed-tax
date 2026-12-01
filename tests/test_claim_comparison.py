@@ -1604,9 +1604,13 @@ class TestPoEMKeyManagementInIndia:
         assert diag.status is VERIFIED
 
     def test_non_text_company_name_or_location_does_not_break_the_proof(self):
-        # Before, an object here made to_diagnostic raise while hashing.
+        # Before, an object here made to_diagnostic raise while hashing. A
+        # non-text name now fails closed (Devin): it would be recorded as
+        # null, so every such domestic company would share one proof.
         res, diag = _poem(is_foreign_incorp=False, company_name=object(), claimed_residency="RESIDENT")
-        assert diag.status is VERIFIED
+        assert res["verified"] is False
+        assert "company_name must be text" in res["reason"]
+        assert diag.status is BLOCKED
         # A non-text location fails closed on the ABOI path too (CodeAnt),
         # and still does not break the diagnostic.
         res, diag = _poem(key_management_location=object(), claimed_residency="NON_RESIDENT")
@@ -1681,6 +1685,65 @@ class TestPoEMLocationVariants:
         # decides; the text alone can never verify.
         assert _shell(key_management_location=location, key_management_in_india=True, claimed_residency="RESIDENT")[1].status is VERIFIED
         assert _shell(key_management_location=location, claimed_residency="RESIDENT")[1].status is BLOCKED
+
+
+class TestPoEMReviewRound4:
+    """Devin on #96: word joins, domestic-path validation, company names."""
+
+    @pytest.mark.parametrize(
+        "location",
+        ["Board meets in DIA, Denver", "board meets in dia", "Key managers in Diamond Bay", "Main IN DIA office"],
+    )
+    def test_spaced_multi_letter_words_do_not_name_india(self, location):
+        res, diag = _shell(key_management_location=location, key_management_in_india=False,
+                           claimed_residency="NON_RESIDENT")
+        assert res["residency"] == "NON_RESIDENT"
+        assert diag.status is VERIFIED
+
+    @pytest.mark.parametrize(
+        "location",
+        ["I N D I A", "I.N.D.I.A", "I. N. D. I. A.", "IN-DIA", "IN.DIA", "Mumbai,India", "B H A R A T",
+         "Pune - I N D I A"],
+    )
+    def test_split_spellings_of_india_still_conflict(self, location):
+        res, _ = _shell(key_management_location=location, key_management_in_india=False,
+                        claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [{"key_management_location": 123}, {"key_management_location": ["India"]},
+         {"key_management_location": "India", "key_management_in_india": False},
+         {"key_management_location": "Mumbai, India", "key_management_in_india": False}],
+        ids=["int location", "list location", "India and false", "Mumbai India and false"],
+    )
+    def test_domestic_company_rejects_malformed_location_inputs(self, overrides):
+        res, diag = _poem(is_foreign_incorp=False, claimed_residency="RESIDENT", **overrides)
+        assert res["verified"] is False
+        assert diag.status is BLOCKED
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [{}, {"key_management_location": "Singapore", "key_management_in_india": False},
+         {"key_management_location": "India", "key_management_in_india": True},
+         {"key_management_location": None}],
+    )
+    def test_domestic_company_with_consistent_inputs_still_verifies(self, overrides):
+        res, diag = _poem(is_foreign_incorp=False, claimed_residency="RESIDENT", **overrides)
+        assert diag.status is VERIFIED
+
+    @pytest.mark.parametrize("name", [123, None, 1.5, ["X"], object()], ids=lambda v: type(v).__name__)
+    @pytest.mark.parametrize("foreign", [False, True])
+    def test_non_text_company_name_fails_closed(self, name, foreign):
+        res, _ = _poem(is_foreign_incorp=foreign, company_name=name, claimed_residency="RESIDENT")
+        assert res["verified"] is False
+        assert "company_name must be text" in res["reason"]
+
+    def test_distinct_domestic_names_give_distinct_proofs(self):
+        a = PoEMGuard.to_diagnostic(_poem(is_foreign_incorp=False, company_name="A Ltd", claimed_residency="RESIDENT")[0])
+        b = PoEMGuard.to_diagnostic(_poem(is_foreign_incorp=False, company_name="B Ltd", claimed_residency="RESIDENT")[0])
+        assert a.proof_ref != b.proof_ref
 
 
 class TestPoEMIndiaCheckCost:

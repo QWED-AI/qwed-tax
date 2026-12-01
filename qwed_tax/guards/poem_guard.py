@@ -9,7 +9,7 @@ from decimal import (
     Overflow,
     localcontext,
 )
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from qwed_tax.audit import POEM_CBDT_6_2017, POEM_SECTION_6_3, build_trace
 from qwed_tax.claims import canonical_claim_token
@@ -41,14 +41,17 @@ _RESIDENCY_CLAIMS: Dict[str, str] = {
 
 # Where key management sits is a structured fact: key_management_in_india
 # (bool). key_management_location is free text, and the guard reads only one
-# thing from it: exactly "India" (any case or padding) means India. No other
-# text can establish "outside India" ("Mumbai", "New Delhi" and "Bombay" are
-# in India), so without the boolean such text fails closed. Text that
-# mentions India in another form ("Mumbai, India", "I.N.D.I.A", "IN")
-# contradicts key_management_in_india=False and fails closed.
-# India or Bharat as a whole token, letters possibly separated by
-# punctuation, spaces or other non-letters ("I.N.D.I.A", "I N D I A"), but
-# not inside a longer word ("Indiana", "Indianapolis"). See _names_india.
+# thing from it: exactly "India" in ASCII (any case, surrounding ASCII
+# whitespace) means India. No other text can establish "outside India"
+# ("Mumbai", "New Delhi" and "Bombay" are in India), so where residency
+# depends on it (a foreign company that fails ABOI) such text needs the
+# boolean or fails closed. Text that mentions India in another form
+# ("Mumbai, India", "I.N.D.I.A", "IN") contradicts key_management_in_india=False
+# and fails closed on every path.
+# India or Bharat as a whole token. Letters may be split by punctuation or
+# other non-letters ("I.N.D.I.A"), or spaced out one by one ("I N D I A"),
+# but multi-letter words separated only by spaces stay separate ("in DIA" is
+# not India), and a longer word does not match ("Indiana"). See _names_india.
 _INDIA_NAMES = frozenset({"INDIA", "BHARAT"})
 _LETTER_RUN = re.compile(r"[A-Z]+")
 # India's ISO 3166 codes, only as the whole text (alpha-2, alpha-3, numeric,
@@ -112,16 +115,39 @@ class PoEMGuard:
 
         Where key management sits is given by ``key_management_in_india``
         (bool). ``key_management_location`` is free text and is read only for
-        exactly "India"; any other text needs the boolean, or the result fails
-        closed.
+        exactly "India" in ASCII (any case, surrounding ASCII whitespace; a
+        no-break space or other non-ASCII character does not count). The
+        boolean is needed only where residency depends on where key
+        management sits, that is for a foreign company that fails ABOI; there,
+        any other text without the boolean fails closed.
+
+        Malformed inputs fail closed on every path, including a domestic
+        company: ``company_name`` must be text (the domestic proof binds it),
+        ``key_management_in_india`` must be a boolean or omitted,
+        ``key_management_location`` must be text or omitted, and text naming
+        India contradicts ``key_management_in_india=False``.
         """
 
         if not isinstance(is_foreign_incorp, bool):
             return self._unverifiable("is_foreign_incorp must be a boolean.")
+        if not isinstance(company_name, str):
+            # The domestic proof binds the company name; a non-text name
+            # would be recorded as null and shared by every such company.
+            return self._unverifiable("company_name must be text.")
         if key_management_in_india is not None and not isinstance(key_management_in_india, bool):
             return self._unverifiable(
                 "key_management_in_india must be a boolean.",
                 self._location_evidence(key_management_location, key_management_in_india),
+            )
+        # A non-text location, or text naming India with the flag false, is
+        # refused on every path, even where the location does not decide
+        # residency (a domestic company, or one that satisfies ABOI).
+        input_error = self._location_input_error(
+            self._location_kind(key_management_location), key_management_in_india
+        )
+        if input_error is not None:
+            return self._unverifiable(
+                input_error, self._location_evidence(key_management_location, key_management_in_india)
             )
 
         if not is_foreign_incorp:
@@ -233,12 +259,7 @@ class PoEMGuard:
         if is_aboi:
             # If Active Business is Outside India, PoEM is presumed Outside UNLESS majority board meetings in India.
             # For this guard, if ABOI is True, we generally treat as NON_RESIDENT unless forced.
-            # Where key management sits is not needed here, but a non-text
-            # location or one that contradicts the flag still fails closed
-            # instead of being bound into a verified trace.
-            input_error = PoEMGuard._location_input_error(PoEMGuard._location_kind(location), in_india)
-            if input_error is not None:
-                return None, None, input_error
+            # Malformed or contradictory location inputs were refused earlier.
             return "NON_RESIDENT", "Company satisfies Active Business Outside India (ABOI) test.", None
         # Failed ABOI. Residency depends on where key management sits.
         management_in_india, location_error = PoEMGuard._resolve_management(location, in_india)
@@ -318,24 +339,43 @@ class PoEMGuard:
 
     @staticmethod
     def _names_india(normalized: str) -> bool:
-        """True when consecutive letter runs spell INDIA or BHARAT exactly.
+        """True when joined letter runs spell INDIA or BHARAT exactly.
 
-        A run is a maximal stretch of A-Z; anything else separates runs. The
-        word must start and end on run boundaries, so "I.N.D.I.A" and
-        "Mumbai, India" match but "Indiana" and "Mumbaiindia" do not.
+        A run is a maximal stretch of A-Z. Two neighbouring runs join when
+        the gap between them holds a non-space character ("I.N.D.I.A",
+        "IN-DIA") or both are single letters ("I N D I A"). Multi-letter
+        words separated only by spaces do not join, so "Board meets in DIA,
+        Denver" does not name India. A match starts and ends on run
+        boundaries, so "Indiana" and "Mumbaiindia" do not match. The scan
+        keeps only the last few joined runs, so it is linear in time and
+        constant in memory.
         """
-        runs = _LETTER_RUN.findall(normalized)
         longest = max(len(name) for name in _INDIA_NAMES)
-        for start in range(len(runs)):
-            joined = ""
-            # Every run has at least one letter, so no match spans more than
-            # `longest` runs; the bounded window keeps this linear.
-            for run in runs[start:start + longest]:
-                if len(joined) + len(run) > longest:
-                    break
-                joined += run
-                if joined in _INDIA_NAMES:
-                    return True
+        chain: List[str] = []
+        previous_end = -1
+        previous_single = False
+        for match in _LETTER_RUN.finditer(normalized):
+            run = match.group()
+            joins = previous_end >= 0 and (
+                bool(normalized[previous_end:match.start()].strip())
+                or (previous_single and len(run) == 1)
+            )
+            chain = (chain + [run])[-longest:] if joins else [run]
+            previous_end, previous_single = match.end(), len(run) == 1
+            if PoEMGuard._chain_ends_in_india(chain, longest):
+                return True
+        return False
+
+    @staticmethod
+    def _chain_ends_in_india(chain: List[str], longest: int) -> bool:
+        """True when the last runs of `chain`, joined, spell an India name."""
+        suffix = ""
+        for run in reversed(chain):
+            suffix = run + suffix
+            if len(suffix) > longest:
+                return False
+            if suffix in _INDIA_NAMES:
+                return True
         return False
 
     @staticmethod

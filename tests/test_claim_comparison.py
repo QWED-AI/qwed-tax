@@ -17,7 +17,7 @@ from qwed_tax.claims import (
     invalid_amount_claim_message,
     parse_claimed_amount,
 )
-from qwed_tax.numeric import INEXACT_ARITHMETIC_MESSAGE
+from qwed_tax.numeric import INEXACT_ARITHMETIC_MESSAGE, exact_quotient
 from qwed_tax.diagnostics import TaxDiagnosticStatus
 from qwed_tax.guards.dtaa_guard import DTAAGuard
 from qwed_tax.guards.poem_guard import PoEMGuard
@@ -100,6 +100,50 @@ class TestParseClaimedAmount:
     def test_ambiguous_forms_are_rejected(self, claim):
         with pytest.raises(ValueError):
             parse_claimed_amount(claim, "claim")
+
+
+class TestClaimMagnitude:
+    @pytest.mark.parametrize(
+        "claim",
+        [
+            Decimal("1E+999999999"),
+            Decimal("1E-999999999"),
+            Decimal("0E-999999999"),
+            "1" + "0" * 1000,
+            10**1000,
+            "0." + "0" * 1000 + "1",
+        ],
+    )
+    def test_out_of_range_claims_are_rejected_before_formatting(self, claim):
+        # Fixed-point formatting of Decimal("1E+999999999") would build a
+        # string of about a gigabyte.
+        with pytest.raises(ValueError):
+            parse_claimed_amount(claim, "claim")
+
+    @pytest.mark.parametrize("claim", ["9" * 1000, Decimal("5E+3"), "0." + "0" * 998 + "1"])
+    def test_in_range_claims_are_accepted(self, claim):
+        parse_claimed_amount(claim, "claim")
+
+    def test_tds_rejects_huge_exponent_claim_quickly(self):
+        res = TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction=Decimal("1E+999999999"))
+        assert res["verified"] is False
+        assert res["error"] == invalid_amount_claim_message("claimed_deduction")
+
+
+class TestExactQuotient:
+    def test_non_terminating_is_none(self):
+        assert exact_quotient(Decimal(1), Decimal(3)) is None
+
+    def test_terminating_beyond_precision_is_an_error_not_none(self):
+        # 1 / 2**2000 = 5**2000 * 10**-2000 terminates, but 5**2000 has
+        # 1398 digits, more than the 1000-digit exact precision.
+        assert exact_quotient(Decimal(1), Decimal(2**1100)) is not None  # 769 digits: fits
+        with pytest.raises(ValueError):
+            exact_quotient(Decimal(1), Decimal(2**2000))
+
+    def test_huge_exponents_do_not_expand(self):
+        with pytest.raises(ValueError):
+            exact_quotient(Decimal("1E-999999999"), Decimal("4"))
 
 
 class TestCanonicalClaimToken:
@@ -329,6 +373,27 @@ class TestValuationClaim:
         assert res["shares_issued"] is None
         assert diag.status is VERIFIED
 
+    @pytest.mark.parametrize(
+        "args",
+        [
+            # cap is the price: 1E-999999999 / 1E-999999999 is exactly 1, but
+            # fixed-point output of the price would be about a gigabyte.
+            ("1E-999999999", "1E-999999999", "0", "1"),
+            ("1E+999999999", "10", "0.2", "5"),
+            ("100000", "10", "0.2", "1E+5000"),
+        ],
+    )
+    def test_out_of_range_inputs_fail_closed(self, args):
+        res = self.guard.verify_conversion(*args, claimed_shares="1")
+        assert res["verified"] is False
+        assert "Invalid numerical input" in res["error"]
+
+    def test_huge_int_input_fails_closed_without_raising(self):
+        # str(10**5000) raises under CPython's int-to-str digit limit.
+        res = self.guard.verify_conversion(10**5000, "10", "0.2", "5", claimed_shares="1")
+        assert res["verified"] is False
+        assert res["audit_trace"]["inputs"] == {"invalid_field": "investment"}
+
     @pytest.mark.parametrize("investment", ["Infinity", "NaN", None, True])
     def test_non_finite_or_non_numeric_input_fails_closed(self, investment):
         # On main, an "Infinity" investment returned verified=True with
@@ -439,7 +504,8 @@ class TestPoEMClaim:
                         key_management_location="India", claimed_residency="NON_RESIDENT")
         assert under["metrics"]["assets_outside_ratio"] == half["metrics"]["assets_outside_ratio"] == "0.5"
         assert under["audit_trace"]["inputs"]["assets_outside_india"] != half["audit_trace"]["inputs"]["assets_outside_india"]
-        assert under["verified"] is True and half["verified"] is True
+        assert under["verified"] is True
+        assert half["verified"] is True
 
     def test_exactly_fifty_percent_passes_aboi(self):
         res, _ = _poem(
@@ -520,7 +586,22 @@ class TestDTAAClaim:
     def test_invalid_claim_is_rejected(self, claim):
         res = self.guard.verify_foreign_tax_credit(*self.ARGS, claimed_credit=claim)
         assert res["verified"] is False
-        assert "claimed_credit" in res["error"]
+        assert res["error"] == invalid_amount_claim_message("claimed_credit")
+
+    @pytest.mark.parametrize(
+        "args, message",
+        [
+            (("pending", "200", "30"), "foreign_income must be a numeric value."),
+            (("Infinity", "200", "30"), "foreign_income must be a finite numeric value."),
+            (("1000", "-1", "30"), "foreign_tax_paid must be a non-negative numeric value."),
+            (("1000", "200", "30", "x"), "foreign_tax_limit_rate must be a numeric value."),
+        ],
+    )
+    def test_input_errors_use_fixed_messages_under_message_and_error(self, args, message):
+        res = self.guard.verify_foreign_tax_credit(*args, claimed_credit="150")
+        assert res["verified"] is False
+        assert res["message"] == message
+        assert res["error"] == message
 
     def test_full_credit_path_matching_claim(self):
         res = self.guard.verify_foreign_tax_credit(1000, 100, 30.0, claimed_credit="100")
@@ -648,10 +729,12 @@ class TestInvestmentClaim:
         assert res["verified"] is False
         assert "holding_period_days" in res["error"]
 
-    @pytest.mark.parametrize("tx_type", [TransactionType.F_O, "intraday", "garbage"])
-    def test_unmodelled_transaction_type_fails_closed(self, tx_type):
-        res = self.guard.verify_classification(tx_type, 0, claimed_head="STCG")
+    @pytest.mark.parametrize("tx_type", [TransactionType.F_O, "intraday", "garbage", None])
+    @pytest.mark.parametrize("claim", ["STCG", "LTCG", "SPECULATIVE_BUSINESS"])
+    def test_unmodelled_transaction_type_fails_closed(self, tx_type, claim):
+        res = self.guard.verify_classification(tx_type, 400, claimed_head=claim)
         assert res["verified"] is False
+        assert res["classification"] == "Unknown"
 
 
 # ---------------------------------------------------------------------------

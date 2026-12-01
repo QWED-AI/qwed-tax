@@ -11,6 +11,8 @@ import re
 from decimal import Decimal
 from typing import Any, Mapping, Optional
 
+from qwed_tax.numeric import within_exact_range
+
 # A claimed amount in string form: ASCII digits with an optional fractional
 # part. Python's Decimal also accepts signs, exponents ("1e3"), underscores
 # ("10_000"), surrounding whitespace and non-ASCII digits ("１０００"), which
@@ -64,6 +66,10 @@ def parse_claimed_amount(value: Any, field_name: str) -> Decimal:
 
     if parsed < 0:
         raise ValueError(f"{field_name} must be non-negative.")
+    # Guards format claims in fixed-point notation, so a short Decimal with a
+    # huge exponent (Decimal("1E+999999999")) would expand to gigabytes.
+    if not within_exact_range(parsed):
+        raise ValueError(f"{field_name} is out of the supported range.")
     return parsed
 
 

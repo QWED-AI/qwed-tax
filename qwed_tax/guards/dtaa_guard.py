@@ -22,6 +22,7 @@ class DTAAGuard:
         return {
             "verified": False,
             "message": message,
+            "error": message,
             "allowable_credit": "0",
             "excess_tax_lapsed": "0",
         }

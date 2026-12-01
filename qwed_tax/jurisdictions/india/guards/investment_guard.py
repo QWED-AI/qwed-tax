@@ -54,6 +54,12 @@ class InvestmentGuard:
                 "error": "holding_period_days must be a non-negative integer.",
             }
 
+        # Only INTRADAY and DELIVERY are modelled. Return Unknown here rather
+        # than rely on Z3 leaving both unconstrained heads False for F_O or an
+        # unrecognised type.
+        if tx_type not in (TransactionType.INTRADAY, TransactionType.DELIVERY):
+            return {"classification": "Unknown", "verified": False}
+
         s = Solver()
 
         # Variables

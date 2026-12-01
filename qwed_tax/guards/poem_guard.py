@@ -168,12 +168,13 @@ class PoEMGuard:
                 "payroll_outside_ratio": decimal_text(payroll_ratio),
                 # Exact amounts behind the 50% tests; the ratios above are
                 # rounded, so 49.999...% and 50% would hash the same.
-                "assets_total": decimal_text(parsed_values["assets_total"]),
-                "assets_outside_india": decimal_text(parsed_values["assets_outside"]),
-                "employees_total": employees_total,
-                "employees_outside_india": employees_outside_india,
-                "payroll_total": decimal_text(parsed_values["payroll_total"]),
-                "payroll_outside_india": decimal_text(parsed_values["payroll_outside"]),
+                # str(Decimal) is exact and stays compact for huge exponents.
+                "assets_total": str(parsed_values["assets_total"]),
+                "assets_outside_india": str(parsed_values["assets_outside"]),
+                "employees_total": str(employees_total),
+                "employees_outside_india": str(employees_outside_india),
+                "payroll_total": str(parsed_values["payroll_total"]),
+                "payroll_outside_india": str(parsed_values["payroll_outside"]),
                 "key_management_location": key_management_location,
             },
             claimed_residency,

@@ -110,7 +110,7 @@ class ReciprocityGuard:
                 "message": (
                     f"No reciprocity agreement between {residence.value} and {work.value}. "
                     f"Default withholding is for Work State ({work.value}), but the guard "
-                    f"cannot verify the claimed withholding treatment without a claim to compare."
+                    f"does not model this pair, so it cannot verify the withholding state."
                 ),
             }
 

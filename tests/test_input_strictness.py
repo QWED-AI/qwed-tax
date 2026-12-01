@@ -61,6 +61,7 @@ class TestIssue21ValuationEdgeCases:
     def test_negative_discount_blocked(self):
         res = self.guard.verify_conversion("100000", "100", "-0.5", "100")
         assert res["verified"] is False
+        assert "Discount must be between 0 and 1" in res["error"]
 
     def test_discount_of_one_blocked(self):
         res = self.guard.verify_conversion("100000", "100", "1", "100")
@@ -75,14 +76,17 @@ class TestIssue21ValuationEdgeCases:
     def test_zero_next_round_price_blocked(self):
         res = self.guard.verify_conversion("100000", "100", "0.2", "0")
         assert res["verified"] is False
+        assert "must be positive" in res["error"]
 
     def test_zero_investment_blocked(self):
         res = self.guard.verify_conversion("0", "100", "0.2", "100")
         assert res["verified"] is False
+        assert "must be positive" in res["error"]
 
     def test_negative_investment_blocked(self):
         res = self.guard.verify_conversion("-1000", "100", "0.2", "100")
         assert res["verified"] is False
+        assert "must be positive" in res["error"]
 
     def test_valid_conversion_passes(self):
         res = self.guard.verify_conversion("100000", "80", "0.2", "100", claimed_shares="1250")

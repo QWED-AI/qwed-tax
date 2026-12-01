@@ -10,6 +10,7 @@ from qwed_tax.numeric import (
     exact_arithmetic,
     exact_quotient,
     parse_decimal_field,
+    within_exact_range,
 )
 
 class ValuationGuard:
@@ -45,16 +46,10 @@ class ValuationGuard:
         not a terminating decimal, a claimed share count cannot be verified.
         A wrong claimed price is still reported as a mismatch in that case.
         """
-        raw_inputs = {
-            "investment": str(investment),
-            "cap": str(cap),
-            "discount": str(discount),
-            "next_round_price": str(next_round_price),
-        }
-        values, error = self._parse_inputs(investment, cap, discount, next_round_price, raw_inputs)
+        values, error = self._parse_inputs(investment, cap, discount, next_round_price)
         if error is not None:
             return error
-        computed, error = self._compute(values, raw_inputs)
+        computed, error = self._compute(values)
         if error is not None:
             return error
         result, trace_inputs = self._computed_result(values, computed)
@@ -71,12 +66,17 @@ class ValuationGuard:
         return self._apply_claims(result, trace_inputs, computed, claimed_price, claimed_shares)
 
     @staticmethod
+    def _evidence(values: Dict[str, Decimal], *names: str) -> Dict[str, str]:
+        # str(Decimal) is exact and compact (scientific form for huge
+        # exponents), unlike fixed-point formatting.
+        return {name: str(values[name]) for name in names}
+
     def _parse_inputs(
+        self,
         investment: Any,
         cap: Any,
         discount: Any,
         next_round_price: Any,
-        raw_inputs: Dict[str, str],
     ) -> Tuple[Optional[Dict[str, Decimal]], Optional[Dict[str, Any]]]:
         values: Dict[str, Decimal] = {}
         for name, raw in (
@@ -86,11 +86,15 @@ class ValuationGuard:
             ("next_round_price", next_round_price),
         ):
             parsed, reason = parse_decimal_field(raw, name)
+            if reason is None and not within_exact_range(parsed):
+                reason = f"{name} is out of the supported range."
             if reason is not None:
+                # The rejected value is not formatted again: str() of a huge
+                # int raises, which would escape instead of failing closed.
                 return None, {
                     "verified": False,
                     "error": "Invalid numerical input for valuation.",
-                    "audit_trace": build_trace(SAFE_CONVERSION, "INVALID_INPUT", raw_inputs),
+                    "audit_trace": build_trace(SAFE_CONVERSION, "INVALID_INPUT", {"invalid_field": name}),
                 }
             values[name] = parsed
 
@@ -98,19 +102,18 @@ class ValuationGuard:
             return None, {
                 "verified": False,
                 "error": "Discount must be between 0 and 1.",
-                "audit_trace": build_trace(SAFE_CONVERSION, "INVALID_DISCOUNT", {"discount": raw_inputs["discount"]}),
+                "audit_trace": build_trace(SAFE_CONVERSION, "INVALID_DISCOUNT", self._evidence(values, "discount")),
             }
         if values["cap"] <= 0 or values["next_round_price"] <= 0 or values["investment"] <= 0:
             return None, {
                 "verified": False,
                 "error": "Cap, next round price, and investment must be positive.",
-                "audit_trace": build_trace(SAFE_CONVERSION, "NON_POSITIVE_INPUT", {"cap": raw_inputs["cap"], "next_round_price": raw_inputs["next_round_price"], "investment": raw_inputs["investment"]}),
+                "audit_trace": build_trace(SAFE_CONVERSION, "NON_POSITIVE_INPUT", self._evidence(values, "cap", "next_round_price", "investment")),
             }
         return values, None
 
-    @staticmethod
     def _compute(
-        values: Dict[str, Decimal], raw_inputs: Dict[str, str]
+        self, values: Dict[str, Decimal]
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
         try:
             with exact_arithmetic():
@@ -127,7 +130,11 @@ class ValuationGuard:
             return None, {
                 "verified": False,
                 "error": INEXACT_ARITHMETIC_MESSAGE,
-                "audit_trace": build_trace(SAFE_CONVERSION, "INEXACT_INPUT", raw_inputs),
+                "audit_trace": build_trace(
+                    SAFE_CONVERSION,
+                    "INEXACT_INPUT",
+                    self._evidence(values, "investment", "cap", "discount", "next_round_price"),
+                ),
             }
         method = "CAP" if final_price == values["cap"] else "DISCOUNT"
         return {"final_price": final_price, "shares": shares, "method": method}, None
@@ -144,10 +151,10 @@ class ValuationGuard:
             "method": computed["method"],
         }
         trace_inputs: Dict[str, Any] = {
-            "investment": decimal_text(values["investment"]),
-            "cap": decimal_text(values["cap"]),
-            "discount": decimal_text(values["discount"]),
-            "next_round_price": decimal_text(values["next_round_price"]),
+            "investment": str(values["investment"]),
+            "cap": str(values["cap"]),
+            "discount": str(values["discount"]),
+            "next_round_price": str(values["next_round_price"]),
             "final_price": result["deterministic_price"],
             "shares_issued": result["shares_issued"],
             "method": computed["method"],

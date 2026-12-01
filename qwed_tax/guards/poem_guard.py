@@ -78,8 +78,16 @@ _LETTER_RUN = re.compile(r"[A-Z]+")
 # state in "Indianapolis, IN, USA" or the street number in "356, Orchard
 # Road" is not read as India. A subdivision code (IN-XX) is distinctive, so
 # it also counts as one part of a location ("Pune, IN-MH").
-_INDIA_CODE_TEXT = re.compile(r"IN|IND|356|IN-[A-Z]{2}")
-_INDIA_SUBDIVISION = re.compile(r"IN-[A-Z]{2}")
+# Assigned ISO 3166-2:IN subdivision codes (states and union territories),
+# with both the codes ISO replaced in 2023 (CT, OR, TG, UT) and their new
+# forms (CG, OD, TS, UK), and the pre-2020 DD and DN. A generic IN-XX would
+# also catch US state pairs such as "IN-MI" (Indiana-Michigan).
+_INDIA_SUBDIVISIONS = (
+    "AN|AP|AR|AS|BR|CG|CH|CT|DD|DH|DL|DN|GA|GJ|HP|HR|JH|JK|KA|KL|LA|LD|MH|ML|MN|MP|MZ|"
+    "NL|OD|OR|PB|PY|RJ|SK|TG|TN|TR|TS|UK|UP|UT|WB"
+)
+_INDIA_CODE_TEXT = re.compile(r"IN|IND|356|IN-(?:" + _INDIA_SUBDIVISIONS + ")")
+_INDIA_SUBDIVISION = re.compile(r"IN-(?:" + _INDIA_SUBDIVISIONS + ")")
 # A location's parts, for the whole-part check: a part that spells India or
 # Bharat, or an India subdivision code, once its spaces are removed
 # ("Pune, IN DIA", "Pune, IN - MH") names India.
@@ -355,7 +363,9 @@ class PoEMGuard:
         "absent" (None or blank), "invalid" (not a string), "india" (exactly
         India, ASCII), "mentions_india" (India or Bharat as a token, spaced or
         punctuated, in any text including non-ASCII text such as "Mumbai,
-        India — HQ"; or an India ISO code as the whole text), or "other".
+        India — HQ"; IN, IND or 356 as the whole text; or an assigned India
+        subdivision code such as IN-MH as the whole text or as one part of
+        it, "Pune, IN-MH"), or "other".
         """
         if location is None:
             return "absent"

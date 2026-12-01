@@ -5,7 +5,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from qwed_tax.audit import FEMA_SCHEDULE_I, LRS_LIMIT, build_trace
 from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import decimal_text, parse_decimal_input
+from qwed_tax.numeric import decimal_evidence, decimal_text, parse_decimal_input, within_exact_range
 
 # Prohibited purposes (FEMA Schedule I and LRS restrictions), matched as
 # whole words or phrases in the purpose text, so a word that merely contains
@@ -34,8 +34,9 @@ _PROHIBITED_GLUED = frozenset("".join(phrase) for phrase in _PROHIBITED_PHRASES)
 # must be one of these. Free text is not classified, so anything else is
 # UNKNOWN_PURPOSE and fails closed (#66, #87).
 _PURPOSES: Dict[str, str] = {
-    "EDUCATION": "EDUCATION", "STUDIES": "EDUCATION", "STUDY_ABROAD": "EDUCATION", "TUITION": "EDUCATION",
-    "MEDICAL": "MEDICAL_TREATMENT", "MEDICAL_TREATMENT": "MEDICAL_TREATMENT",
+    "EDUCATION": "EDUCATION", "STUDY": "EDUCATION", "STUDIES": "EDUCATION", "STUDY_ABROAD": "EDUCATION",
+    "STUDIES_ABROAD": "EDUCATION", "TUITION": "EDUCATION",
+    "MEDICAL": "MEDICAL_TREATMENT", "MEDICAL_TREATMENT": "MEDICAL_TREATMENT", "MEDICAL_EXPENSES": "MEDICAL_TREATMENT",
     "TRAVEL": "TRAVEL", "PRIVATE_VISIT": "TRAVEL", "TOURISM": "TRAVEL",
     "BUSINESS_TRAVEL": "BUSINESS_TRAVEL", "BUSINESS_TRIP": "BUSINESS_TRAVEL",
     "TOUR_PACKAGE": "TOUR_PACKAGE", "OVERSEAS_TOUR_PACKAGE": "TOUR_PACKAGE",
@@ -44,7 +45,8 @@ _PURPOSES: Dict[str, str] = {
     "EMIGRATION": "EMIGRATION", "EMPLOYMENT": "EMPLOYMENT",
     "INVESTMENT": "INVESTMENT", "OVERSEAS_INVESTMENT": "INVESTMENT", "EQUITY_INVESTMENT": "INVESTMENT",
     "DEBT_INVESTMENT": "INVESTMENT", "MUTUAL_FUNDS": "INVESTMENT",
-    "PROPERTY_PURCHASE": "PROPERTY_PURCHASE", "IMMOVABLE_PROPERTY": "PROPERTY_PURCHASE",
+    "PROPERTY_PURCHASE": "PROPERTY_PURCHASE", "PURCHASE_OF_PROPERTY": "PROPERTY_PURCHASE",
+    "IMMOVABLE_PROPERTY": "PROPERTY_PURCHASE",
 }
 _SEPARATORS = re.compile(r"[\s_-]+")
 _PURPOSE_CHARS = re.compile(r"[A-Z0-9_]+")
@@ -103,6 +105,16 @@ class RemittanceGuard:
                 "error": f"BLOCKED: {exc}",
                 "audit_trace": build_trace(LRS_LIMIT, "INVALID_INPUT", {"amount_usd": str(amount_usd), "financial_year_usage": str(financial_year_usage)}),
             }
+
+        # Values outside the exact range are refused before anything formats
+        # them in fixed-point, where "1E-999999999" would expand to gigabytes.
+        for name, value in (("amount_usd", current_txn), ("financial_year_usage", usage)):
+            if not within_exact_range(value):
+                return {
+                    "verified": False,
+                    "error": f"BLOCKED: {name} is outside the supported numeric range.",
+                    "audit_trace": build_trace(LRS_LIMIT, "OUT_OF_RANGE", {"field": name, "value": decimal_evidence(value)}),
+                }
 
         if current_txn < 0:
             return {

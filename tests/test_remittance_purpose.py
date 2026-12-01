@@ -62,7 +62,10 @@ def test_words_that_merely_contain_a_prohibited_word_are_not_prohibited(purpose)
      ("Medical Treatment", "MEDICAL_TREATMENT"), ("medical", "MEDICAL_TREATMENT"), ("business-travel", "BUSINESS_TRAVEL"),
      ("travel", "TRAVEL"), ("overseas tour package", "TOUR_PACKAGE"), ("gift", "GIFT"),
      ("family maintenance", "MAINTENANCE_OF_RELATIVES"), ("investment", "INVESTMENT"), ("  INVESTMENT  ", "INVESTMENT"),
-     ("mutual_funds", "INVESTMENT"), ("property purchase", "PROPERTY_PURCHASE")],
+     ("mutual_funds", "INVESTMENT"), ("property purchase", "PROPERTY_PURCHASE"),
+     # aliases added after review (Sentry)
+     ("study", "EDUCATION"), ("Studies abroad", "EDUCATION"), ("Purchase of property", "PROPERTY_PURCHASE"),
+     ("medical expenses", "MEDICAL_TREATMENT")],
 )
 def test_recognised_purposes_reach_the_limit_check(purpose, canonical):
     res, diag = _check(purpose)
@@ -91,6 +94,29 @@ def test_unrecognised_purposes_fail_closed(purpose):
     assert res["audit_trace"]["outcome"] == "UNKNOWN_PURPOSE"
     assert diag.status is TaxDiagnosticStatus.UNVERIFIABLE
     assert diag.proof_ref is None
+
+
+@pytest.mark.parametrize(
+    "amount, usage, field",
+    [("1E-999999999", "0", "amount_usd"), ("-1E-999999999", "0", "amount_usd"),
+     ("1000", "1E-999999999", "financial_year_usage"), ("1E+1000", "0", "amount_usd"),
+     ("0." + "0" * 1000 + "1", "0", "amount_usd")],
+    ids=lambda v: v[:16],
+)
+def test_out_of_range_amounts_fail_closed_with_compact_evidence(amount, usage, field):
+    # On main, an amount of "1E-99999999" verified with a 100 MB trace.
+    res, diag = _check("education", amount=amount, usage=usage)
+    assert res["verified"] is False
+    assert res["audit_trace"]["outcome"] == "OUT_OF_RANGE"
+    assert res["audit_trace"]["inputs"]["field"] == field
+    assert len(str(res)) < 1000
+    assert diag.status is TaxDiagnosticStatus.BLOCKED
+
+
+@pytest.mark.parametrize("amount", ["0." + "0" * 999 + "1", "1000"])
+def test_amounts_at_the_range_bound_are_still_checked(amount):
+    res, _ = _check("education", amount=amount)
+    assert res["verified"] is True
 
 
 def test_prohibited_word_inside_a_recognised_looking_text_still_blocks():

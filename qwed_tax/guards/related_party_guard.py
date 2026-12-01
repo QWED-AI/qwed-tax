@@ -1,6 +1,37 @@
-from typing import Dict, Any
+import re
+from typing import Dict, Any, Optional
 
 from qwed_tax.numeric import decimal_text, parse_decimal_input
+
+# Section 185 covers loans to directors and to persons a director is
+# interested in. A borrower_role that mentions any of these is blocked; the
+# match is a substring on purpose, so glued or extended forms
+# ("BOARDMEMBER", "DIRECTORS_RELATIVE") are caught.
+_PROHIBITED_MARKERS = ("DIRECTOR", "PARTNER", "BOARD", "RELATIVE")
+
+# Borrowers the guard can treat as outside Section 185 (closed vocabulary,
+# #66). Any other role is UNKNOWN_BORROWER_ROLE and fails closed: it is never
+# verified by default.
+_PERMITTED_ROLES: Dict[str, str] = {
+    "EMPLOYEE": "EMPLOYEE",
+    "EMPLOYEES": "EMPLOYEE",
+    "SUBSIDIARY": "SUBSIDIARY",
+    "SUBSIDIARY_COMPANY": "SUBSIDIARY",
+    "WHOLLY_OWNED_SUBSIDIARY": "WHOLLY_OWNED_SUBSIDIARY",
+    "THIRD_PARTY": "THIRD_PARTY",
+    "UNRELATED_COMPANY": "UNRELATED_COMPANY",
+    "UNRELATED_PARTY": "THIRD_PARTY",
+}
+_SEPARATORS = re.compile(r"[\s_-]+")
+_ROLE_CHARS = re.compile(r"[A-Z0-9_]+")
+
+
+def _normalized_role(borrower_role: Any) -> Optional[str]:
+    """Upper-case, separator-folded ASCII text, or None if unusable."""
+    if not isinstance(borrower_role, str) or not borrower_role.isascii():
+        return None
+    normalized = _SEPARATORS.sub("_", borrower_role.strip().upper()).strip("_")
+    return normalized if _ROLE_CHARS.fullmatch(normalized) else None
 
 class RelatedPartyGuard:
     """
@@ -12,11 +43,8 @@ class RelatedPartyGuard:
         """
         Deterministic verification of Loans to Directors (Section 185).
         """
-        # Prohibited Roles (Companies Act 2013 Sec 185 / Generic Corporate Governance)
-        prohibited_roles = ["DIRECTOR", "DIRECTOR_RELATIVE", "PARTNER", "PARTNER_OF_DIRECTOR", "HOLDING_COMPANY_DIRECTOR"]
-        
-        lender_clean = lender_type.upper().replace(" ", "_")
-        borrower_clean = borrower_role.upper().replace(" ", "_")
+        lender_clean = lender_type.upper().replace(" ", "_") if isinstance(lender_type, str) else "LENDER"
+        borrower_clean = _normalized_role(borrower_role)
         try:
             parsed_interest_rate = parse_decimal_input(interest_rate, "interest_rate")
             parsed_market_rate = parse_decimal_input(market_rate, "market_rate")
@@ -24,7 +52,7 @@ class RelatedPartyGuard:
             return {"verified": False, "risk": "INVALID_RATE_INPUT", "message": str(exc)}
         
         # Rule 1: Absolute Prohibition (unless exempted)
-        if any(role in borrower_clean for role in prohibited_roles):
+        if borrower_clean is not None and any(marker in borrower_clean for marker in _PROHIBITED_MARKERS):
             # Check Exemptions would go here (e.g. is_managing_director & employee_scheme)
             # For now, default to BLOCK high risk.
             return {
@@ -36,6 +64,19 @@ class RelatedPartyGuard:
                 ),
             }
             
+        # A role outside the closed vocabulary cannot be shown to be outside
+        # Section 185, so it fails closed instead of passing by default.
+        if borrower_clean is None or borrower_clean not in _PERMITTED_ROLES:
+            return {
+                "verified": False,
+                "risk": "UNKNOWN_BORROWER_ROLE",
+                "message": (
+                    "Borrower role is not in the guard's vocabulary, so Section 185 cannot be "
+                    "ruled out. Use a recognised role (employee, subsidiary, wholly owned "
+                    "subsidiary, third party, unrelated company)."
+                ),
+            }
+
         # Rule 2: Interest Rate Benchmarking (Section 186)
         # Corporate loans must yield at least Gov Security / Market Rate
         if parsed_interest_rate < parsed_market_rate:
@@ -48,4 +89,4 @@ class RelatedPartyGuard:
                 ),
             }
             
-        return {"verified": True, "note": "Loan compliance verified."}
+        return {"verified": True, "note": "Loan compliance verified.", "borrower_role": _PERMITTED_ROLES[borrower_clean]}

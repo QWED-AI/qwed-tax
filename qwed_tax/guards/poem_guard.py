@@ -7,6 +7,7 @@ from qwed_tax.claims import canonical_claim_token
 from qwed_tax.diagnostics import TaxDiagnosticResult
 from qwed_tax.numeric import (
     INEXACT_ARITHMETIC_MESSAGE,
+    decimal_evidence,
     decimal_text,
     exact_arithmetic,
     parse_decimal_input,
@@ -168,13 +169,12 @@ class PoEMGuard:
                 "payroll_outside_ratio": decimal_text(payroll_ratio),
                 # Exact amounts behind the 50% tests; the ratios above are
                 # rounded, so 49.999...% and 50% would hash the same.
-                # str(Decimal) is exact and stays compact for huge exponents.
-                "assets_total": str(parsed_values["assets_total"]),
-                "assets_outside_india": str(parsed_values["assets_outside"]),
-                "employees_total": str(employees_total),
-                "employees_outside_india": str(employees_outside_india),
-                "payroll_total": str(parsed_values["payroll_total"]),
-                "payroll_outside_india": str(parsed_values["payroll_outside"]),
+                "assets_total": decimal_evidence(parsed_values["assets_total"]),
+                "assets_outside_india": decimal_evidence(parsed_values["assets_outside"]),
+                "employees_total": decimal_evidence(Decimal(employees_total)),
+                "employees_outside_india": decimal_evidence(Decimal(employees_outside_india)),
+                "payroll_total": decimal_evidence(parsed_values["payroll_total"]),
+                "payroll_outside_india": decimal_evidence(parsed_values["payroll_outside"]),
                 "key_management_location": key_management_location,
             },
             claimed_residency,
@@ -288,6 +288,24 @@ class PoEMGuard:
                     "audit_trace": audit_trace,
                     "residency": result.get("residency"),
                     "reason": result.get("reason"),
+                },
+            )
+
+        inputs = audit_trace.get("inputs") or {}
+        claimed = result.get("claimed_residency")
+        if not (
+            claimed == result.get("residency")
+            and claimed == inputs.get("residency")
+            and claimed == inputs.get("claimed_residency")
+        ):
+            # A hand-edited dict whose claim differs from the determined
+            # residency (in the result or the hashed trace) must not pass.
+            return TaxDiagnosticResult.blocked(
+                agent_message="PoEM residency verification could not be completed.",
+                developer_fields={
+                    "constraint_id": audit_trace["rule_id"],
+                    "audit_trace": audit_trace,
+                    "error": "Claimed residency does not match the determined residency.",
                 },
             )
 

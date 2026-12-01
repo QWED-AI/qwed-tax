@@ -6,10 +6,12 @@ from qwed_tax.claims import invalid_amount_claim_message, parse_claimed_amount
 from qwed_tax.diagnostics import TaxDiagnosticResult
 from qwed_tax.numeric import (
     INEXACT_ARITHMETIC_MESSAGE,
+    decimal_evidence,
     decimal_text,
     exact_arithmetic,
     exact_quotient,
     parse_decimal_field,
+    same_decimal_values,
     within_exact_range,
 )
 
@@ -21,6 +23,17 @@ class ValuationGuard:
 
     # Outcomes where the claim cannot be proven either way (not a wrong claim).
     _UNVERIFIABLE_OUTCOMES: frozenset[str] = frozenset({"SHARES_NOT_EXACT"})
+
+    _SHARES_NOT_EXACT_MESSAGES: Dict[str, str] = {
+        "non_terminating": (
+            "Investment / price is not a terminating decimal, and the guard does not "
+            "model share rounding, so claimed_shares cannot be verified."
+        ),
+        "out_of_range": (
+            "Investment / price is outside the exact range the guard supports, "
+            "so claimed_shares cannot be verified."
+        ),
+    }
 
     def verify_conversion(
         self,
@@ -67,9 +80,7 @@ class ValuationGuard:
 
     @staticmethod
     def _evidence(values: Dict[str, Decimal], *names: str) -> Dict[str, str]:
-        # str(Decimal) is exact and compact (scientific form for huge
-        # exponents), unlike fixed-point formatting.
-        return {name: str(values[name]) for name in names}
+        return {name: decimal_evidence(values[name]) for name in names}
 
     def _parse_inputs(
         self,
@@ -123,9 +134,8 @@ class ValuationGuard:
                 return None, {
                     "verified": False,
                     "error": "Final price resolved to zero — cannot compute shares.",
-                    "audit_trace": build_trace(SAFE_CONVERSION, "ZERO_PRICE", {"final_price": decimal_text(final_price)}),
+                    "audit_trace": build_trace(SAFE_CONVERSION, "ZERO_PRICE", {"final_price": decimal_evidence(final_price)}),
                 }
-            shares = exact_quotient(values["investment"], final_price)
         except ValueError:
             return None, {
                 "verified": False,
@@ -137,7 +147,31 @@ class ValuationGuard:
                 ),
             }
         method = "CAP" if final_price == values["cap"] else "DISCOUNT"
-        return {"final_price": final_price, "shares": shares, "method": method}, None
+        shares, shares_issue = self._exact_shares(values["investment"], final_price)
+        return {
+            "final_price": final_price,
+            "shares": shares,
+            "shares_issue": shares_issue,
+            "method": method,
+        }, None
+
+    @staticmethod
+    def _exact_shares(investment: Decimal, final_price: Decimal) -> Tuple[Optional[Decimal], Optional[str]]:
+        """Return (shares, None), or (None, why the share count is not exact).
+
+        A share count that cannot be represented exactly makes a claimed
+        share count unverifiable, but does not stop a claimed price from
+        being checked.
+        """
+        try:
+            shares = exact_quotient(investment, final_price)
+        except ValueError:
+            return None, "out_of_range"
+        if shares is None:
+            return None, "non_terminating"
+        if not within_exact_range(shares):
+            return None, "out_of_range"
+        return shares, None
 
     @staticmethod
     def _computed_result(
@@ -151,12 +185,9 @@ class ValuationGuard:
             "method": computed["method"],
         }
         trace_inputs: Dict[str, Any] = {
-            "investment": str(values["investment"]),
-            "cap": str(values["cap"]),
-            "discount": str(values["discount"]),
-            "next_round_price": str(values["next_round_price"]),
-            "final_price": result["deterministic_price"],
-            "shares_issued": result["shares_issued"],
+            **ValuationGuard._evidence(values, "investment", "cap", "discount", "next_round_price"),
+            "final_price": decimal_evidence(computed["final_price"]),
+            "shares_issued": decimal_evidence(shares) if shares is not None else None,
             "method": computed["method"],
         }
         return result, trace_inputs
@@ -209,7 +240,7 @@ class ValuationGuard:
 
         for name, value in claims.items():
             result[name] = decimal_text(value)
-            trace_inputs[name] = decimal_text(value)
+            trace_inputs[name] = decimal_evidence(value)
 
         # A proven mismatch (for example a wrong price) is reported before the
         # share count is classed as unverifiable.
@@ -219,18 +250,29 @@ class ValuationGuard:
             result.update(verified=False, error="Conversion mismatch: " + "; ".join(mismatches) + ".")
         elif "claimed_shares" in claims and computed["shares"] is None:
             outcome = "SHARES_NOT_EXACT"
-            result.update(
-                verified=False,
-                error=(
-                    "Investment / price is not a terminating decimal, and the guard does not "
-                    "model share rounding, so claimed_shares cannot be verified."
-                ),
-            )
+            result.update(verified=False, error=self._SHARES_NOT_EXACT_MESSAGES[computed["shares_issue"]])
         else:
             outcome = "CONVERSION_VERIFIED"
             result.update(verified=True, error=None)
         result["audit_trace"] = build_trace(SAFE_CONVERSION, outcome, trace_inputs)
         return result
+
+    @staticmethod
+    def _claims_match(result: Dict[str, Any], audit_trace: Dict[str, Any]) -> bool:
+        """True when every claim equals the computed value, in the result and
+        in the hashed audit trace (a hand-edited dict must not pass)."""
+        inputs = audit_trace.get("inputs") or {}
+        pairs = (
+            ("claimed_price", "deterministic_price", "final_price"),
+            ("claimed_shares", "shares_issued", "shares_issued"),
+        )
+        for claim_key, result_key, trace_key in pairs:
+            if result.get(claim_key) is None:
+                continue
+            values = (result.get(claim_key), result.get(result_key), inputs.get(claim_key), inputs.get(trace_key))
+            if not same_decimal_values(values):
+                return False
+        return True
 
     @staticmethod
     def to_diagnostic(result: Dict[str, Any]) -> TaxDiagnosticResult:
@@ -284,6 +326,16 @@ class ValuationGuard:
                     "deterministic_price": result.get("deterministic_price"),
                     "shares_issued": result.get("shares_issued"),
                     "method": result.get("method"),
+                },
+            )
+
+        if not ValuationGuard._claims_match(result, audit_trace):
+            return TaxDiagnosticResult.blocked(
+                agent_message="Valuation verification could not be completed.",
+                developer_fields={
+                    "constraint_id": audit_trace["rule_id"],
+                    "audit_trace": audit_trace,
+                    "error": "Claimed values do not match the computed conversion.",
                 },
             )
 

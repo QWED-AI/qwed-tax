@@ -6,7 +6,7 @@ maps to VERIFIED or carries a proof_ref. Claims are parsed strictly: any input
 another parser could read as a different value is rejected, not interpreted.
 """
 
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 import pytest
 
@@ -17,7 +17,7 @@ from qwed_tax.claims import (
     invalid_amount_claim_message,
     parse_claimed_amount,
 )
-from qwed_tax.numeric import INEXACT_ARITHMETIC_MESSAGE, exact_quotient
+from qwed_tax.numeric import INEXACT_ARITHMETIC_MESSAGE, decimal_evidence, exact_quotient
 from qwed_tax.diagnostics import TaxDiagnosticStatus
 from qwed_tax.guards.dtaa_guard import DTAAGuard
 from qwed_tax.guards.poem_guard import PoEMGuard
@@ -144,6 +144,76 @@ class TestExactQuotient:
     def test_huge_exponents_do_not_expand(self):
         with pytest.raises(ValueError):
             exact_quotient(Decimal("1E-999999999"), Decimal("4"))
+
+
+class TestCanonicalEvidence:
+    """Equal values give the same proof_ref however they are spelled."""
+
+    @pytest.mark.parametrize(
+        "spellings",
+        [("1E+3", "1000", "1000.00"), ("0.2", "0.20", "2E-1"), ("0", "0.000", "-0")],
+    )
+    def test_decimal_evidence_is_canonical(self, spellings):
+        assert len({decimal_evidence(Decimal(s)) for s in spellings}) == 1
+
+    def test_decimal_evidence_ignores_context_and_stays_compact(self):
+        with localcontext() as ctx:
+            ctx.capitals = 0
+            assert decimal_evidence(Decimal("1E-999999999")) == "1E-999999999"
+        assert len(decimal_evidence(Decimal("1E+999999999"))) < 20
+
+    def test_tds_claim_spelling_does_not_change_proof(self):
+        refs = {
+            TDSGuard.to_diagnostic(
+                TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction=claim)
+            ).proof_ref
+            for claim in ("5000", "5000.00", Decimal("5E+3"))
+        }
+        assert len(refs) == 1
+
+    def test_valuation_input_spelling_does_not_change_proof(self):
+        refs = {
+            ValuationGuard.to_diagnostic(
+                ValuationGuard().verify_conversion(inv, "10", "0.2", "5", claimed_shares="25000")
+            ).proof_ref
+            for inv in ("100000", "1E+5", "100000.00")
+        }
+        assert len(refs) == 1
+
+    def test_poem_amount_spelling_does_not_change_proof(self):
+        refs = {_poem(assets_total=total, claimed_residency="NON_RESIDENT")[1].proof_ref for total in ("100", "1E+2", "100.0")}
+        assert len(refs) == 1
+
+
+class TestToDiagnosticRejectsEditedResults:
+    """A verified=True dict whose claim does not equal the computed value
+    (in the result or in the hashed trace) never maps to VERIFIED."""
+
+    def test_tds_edited_claim(self):
+        res = dict(TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction="5000"))
+        res["claimed_deduction"] = "1"
+        assert TDSGuard.to_diagnostic(res).status is BLOCKED
+
+    def test_tds_edited_trace_claim(self):
+        res = dict(TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction="5000"))
+        res["audit_trace"] = {**res["audit_trace"], "inputs": {**res["audit_trace"]["inputs"], "claimed_deduction": "1"}}
+        assert TDSGuard.to_diagnostic(res).status is BLOCKED
+
+    def test_valuation_edited_claim(self):
+        res = dict(ValuationGuard().verify_conversion("100000", "10", "0.2", "5", claimed_shares="25000"))
+        res["claimed_shares"] = "999999999"
+        assert ValuationGuard.to_diagnostic(res).status is BLOCKED
+
+    def test_poem_edited_claim(self):
+        res, _ = _poem(claimed_residency="NON_RESIDENT")
+        res = {**res, "claimed_residency": "RESIDENT"}
+        assert PoEMGuard.to_diagnostic(res).status is BLOCKED
+        assert PoEMGuard.to_diagnostic(res).proof_ref is None
+
+    def test_poem_edited_residency(self):
+        res, _ = _poem(claimed_residency="NON_RESIDENT")
+        res = {**res, "residency": "RESIDENT", "claimed_residency": "RESIDENT"}
+        assert PoEMGuard.to_diagnostic(res).status is BLOCKED
 
 
 class TestCanonicalClaimToken:
@@ -370,6 +440,23 @@ class TestValuationClaim:
     def test_right_price_alone_with_non_terminating_shares_is_verified(self):
         res, diag = self._diag("100000", "3", "0", "10", claimed_price="3")
         assert res["verified"] is True
+        assert res["shares_issued"] is None
+        assert diag.status is VERIFIED
+
+    def test_share_count_below_exact_range_does_not_block_price_claim(self):
+        # 1E-1000 / 10 = 1E-1001 shares: outside the range a claim can state.
+        res, diag = self._diag("1E-1000", "10", "0", "20", claimed_price="10")
+        assert res["shares_exact"] is False
+        assert diag.status is VERIFIED
+        res, diag = self._diag("1E-1000", "10", "0", "20", claimed_shares="1")
+        assert res["audit_trace"]["outcome"] == "SHARES_NOT_EXACT"
+        assert "outside the exact range" in res["error"]
+        assert diag.status is UNVERIFIABLE
+
+    def test_terminating_share_count_beyond_precision_does_not_block_price_claim(self):
+        # 1 / 2**2000 terminates but needs 1398 digits.
+        price = str(2**2000)
+        res, diag = self._diag("1", price, "0", str(2**2001), claimed_price=price)
         assert res["shares_issued"] is None
         assert diag.status is VERIFIED
 
@@ -905,7 +992,7 @@ class TestPreFlightClaims:
 
     def test_admission_with_unhashable_evidence_blocks(self, monkeypatch):
         tds = dict(self._real_tds(claimed_deduction="5000"))
-        tds["audit_trace"] = {**tds["audit_trace"], "inputs": {"x": object()}}
+        tds["audit_trace"] = {**tds["audit_trace"], "inputs": {**tds["audit_trace"]["inputs"], "x": object()}}
         report = self._audit_with_tds_result(monkeypatch, tds)
         assert report["allowed"] is False
         assert "no proof could be bound" in report["blocks"][0]

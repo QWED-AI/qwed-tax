@@ -12,7 +12,7 @@ from decimal import (
     Rounded,
     localcontext,
 )
-from typing import Any, Iterator, Optional, Tuple
+from typing import Any, Iterable, Iterator, Optional, Tuple
 
 # Arithmetic whose result is compared for exact equality with a claim must not
 # round silently. The default Decimal context keeps 28 significant digits, so
@@ -63,6 +63,48 @@ def within_exact_range(value: Decimal) -> bool:
     short input such as "1E-999999999" into gigabytes.
     """
     return value.adjusted() < EXACT_DIGITS and value.as_tuple().exponent >= -EXACT_DIGITS
+
+
+def decimal_evidence(value: Decimal) -> str:
+    """Canonical text for a finite Decimal in audit evidence.
+
+    Equal values always give the same text ("1E+3", "1000" and "1000.00" all
+    give "1000"), independent of the caller's decimal context, so a proof_ref
+    depends on the value and not on how it was spelled. Within the exact
+    range the text is plain fixed-point; outside it, a compact scientific
+    form, so a short input like "1E-999999999" cannot expand to gigabytes.
+    """
+    sign, digits, exponent = value.as_tuple()
+    if not any(digits):
+        return "0"
+    # Strip trailing zeros from the coefficient (exact; no context involved).
+    kept = len(digits)
+    while digits[kept - 1] == 0:
+        kept -= 1
+    exponent += len(digits) - kept
+    digits = digits[:kept]
+    canonical = Decimal((sign, digits, exponent))
+    if within_exact_range(canonical):
+        return format(canonical, "f")
+    return f"{'-' if sign else ''}{''.join(map(str, digits))}E{exponent}"
+
+
+def same_decimal_values(values: Iterable[Any]) -> bool:
+    """True when every value parses as the same finite Decimal.
+
+    Used by to_diagnostic() to check that a claim, the computed value and
+    their copies in the audit trace agree. Any missing or malformed value
+    gives False (fail closed).
+    """
+    parsed = []
+    for value in values:
+        if value is None or isinstance(value, bool):
+            return False
+        candidate, reason = parse_decimal_field(value, "value")
+        if reason is not None:
+            return False
+        parsed.append(candidate)
+    return bool(parsed) and all(item == parsed[0] for item in parsed)
 
 
 def decimal_text(value: Decimal) -> str:

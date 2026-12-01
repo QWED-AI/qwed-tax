@@ -6,9 +6,11 @@ from qwed_tax.claims import invalid_amount_claim_message, parse_claimed_amount
 from qwed_tax.diagnostics import TaxDiagnosticResult
 from qwed_tax.numeric import (
     INEXACT_ARITHMETIC_MESSAGE,
+    decimal_evidence,
     decimal_text,
     exact_arithmetic,
     parse_decimal_input,
+    same_decimal_values,
 )
 
 class TDSGuard:
@@ -107,7 +109,7 @@ class TDSGuard:
                 "deduction": "0",
                 "net_payable": decimal_text(inv_amt),
             }
-        trace_inputs["deduction"] = result["deduction"]
+        trace_inputs["deduction"] = decimal_evidence(deduction)
 
         if claimed_deduction is None:
             result.update(
@@ -129,7 +131,7 @@ class TDSGuard:
             return result
 
         verified = claimed == deduction
-        trace_inputs["claimed_deduction"] = decimal_text(claimed)
+        trace_inputs["claimed_deduction"] = decimal_evidence(claimed)
         result.update(
             verified=verified,
             claimed_deduction=decimal_text(claimed),
@@ -188,6 +190,24 @@ class TDSGuard:
                     "audit_trace": audit_trace,
                     "deduction": result.get("deduction"),
                     "net_payable": result.get("net_payable"),
+                },
+            )
+
+        inputs = audit_trace.get("inputs") or {}
+        if not same_decimal_values((
+            result.get("claimed_deduction"),
+            result.get("deduction"),
+            inputs.get("claimed_deduction"),
+            inputs.get("deduction"),
+        )):
+            # A hand-edited dict whose claim differs from the computed
+            # deduction (in the result or the hashed trace) must not pass.
+            return TaxDiagnosticResult.blocked(
+                agent_message="Tax deduction verification could not be completed.",
+                developer_fields={
+                    "constraint_id": audit_trace["rule_id"],
+                    "audit_trace": audit_trace,
+                    "error": "Claimed deduction does not match the computed deduction.",
                 },
             )
 

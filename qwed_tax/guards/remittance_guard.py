@@ -10,6 +10,7 @@ from qwed_tax.numeric import (
     decimal_evidence,
     decimal_text,
     exact_arithmetic,
+    minimal_decimal,
     parse_decimal_input,
     within_exact_range,
 )
@@ -70,6 +71,7 @@ def _is_prohibited(purpose: str) -> bool:
     return (
         any(word in _PROHIBITED_WORDS for word in words)
         or bool(pairs & _PROHIBITED_PHRASES)
+        or any(word in _PROHIBITED_GLUED for word in words)
         or "".join(words) in _PROHIBITED_GLUED
     )
 
@@ -163,7 +165,9 @@ class RemittanceGuard:
         # usage 250000 plus an amount of 1E-30 rounds back to 250000 and passes.
         try:
             with exact_arithmetic():
-                total = usage + current_txn
+                # Minimal forms, so padding zeros ("0E-1000") cannot make
+                # an exact sum look inexact; a lost nonzero digit still does.
+                total = minimal_decimal(usage) + minimal_decimal(current_txn)
         except ValueError:
             return {
                 "verified": False,

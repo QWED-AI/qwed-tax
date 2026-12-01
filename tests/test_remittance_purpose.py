@@ -26,6 +26,8 @@ def _check(purpose, amount="1000", usage="0"):
      "SPORTSBETTING", "casino", "Casinos", "lottery tickets", "lotteries", "horse racing", "horse race",
      "sweepstakes", "margin trading", "MARGIN_TRADING", "margin-trading", "MARGINTRADING", "margin calls",
      "football pools", "banned magazines", "forex trading", "online gaming", "poker", "wager",
+     # glued forms inside longer text (CodeRabbit)
+     "payment for ONLINEGAMBLING", "SPORTSBETTING fees", "fees: margintrading",
      # inflections (cubic)
      "gambled", "gambler", "Gamblers", "wagered", "bettor", "BETTORS", "jackpots",
      # format and compatibility characters cannot hide a prohibited word
@@ -158,6 +160,11 @@ def test_purpose_outcome_takes_precedence_over_out_of_range_amount(purpose, outc
         ("1E+6", "1E+3", "LIMIT_EXCEEDED"),
         # Here the sum itself needs 1006 digits, so it fails closed.
         ("250000", "0." + "0" * 999 + "1", "INEXACT"),
+        # Padding zeros do not make an exact sum inexact (CodeRabbit).
+        ("1000", "0E-1000", "WITHIN_LIMIT"),
+        ("0E-1000", "250000", "WITHIN_LIMIT"),
+        ("1000." + "0" * 999, "0E-1000", "WITHIN_LIMIT"),
+        ("1000." + "0" * 999, "250000", "LIMIT_EXCEEDED"),
         # A sum that needs more than 1000 digits cannot be computed exactly.
         ("9E+999", "1E-1000", "INEXACT"),
     ],

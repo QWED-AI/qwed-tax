@@ -65,6 +65,22 @@ def within_exact_range(value: Decimal) -> bool:
     return value.adjusted() < EXACT_DIGITS and value.as_tuple().exponent >= -EXACT_DIGITS
 
 
+def minimal_decimal(value: Decimal) -> Decimal:
+    """The same finite value with trailing coefficient zeros stripped.
+
+    Exact and independent of any decimal context: "1000.00" becomes 1E+3 and
+    every zero ("0E-1000", "-0") becomes 0. Exact arithmetic on minimal forms
+    cannot fail just because an operand carried padding zeros.
+    """
+    sign, digits, exponent = value.as_tuple()
+    if not any(digits):
+        return Decimal(0)
+    kept = len(digits)
+    while digits[kept - 1] == 0:
+        kept -= 1
+    return Decimal((sign, digits[:kept], exponent + len(digits) - kept))
+
+
 def decimal_evidence(value: Decimal) -> str:
     """Canonical text for a finite Decimal in audit evidence.
 
@@ -74,16 +90,10 @@ def decimal_evidence(value: Decimal) -> str:
     range the text is plain fixed-point; outside it, a compact scientific
     form, so a short input like "1E-999999999" cannot expand to gigabytes.
     """
-    sign, digits, exponent = value.as_tuple()
+    canonical = minimal_decimal(value)
+    sign, digits, exponent = canonical.as_tuple()
     if not any(digits):
         return "0"
-    # Strip trailing zeros from the coefficient (exact; no context involved).
-    kept = len(digits)
-    while digits[kept - 1] == 0:
-        kept -= 1
-    exponent += len(digits) - kept
-    digits = digits[:kept]
-    canonical = Decimal((sign, digits, exponent))
     if within_exact_range(canonical):
         return format(canonical, "f")
     return f"{'-' if sign else ''}{''.join(map(str, digits))}E{exponent}"

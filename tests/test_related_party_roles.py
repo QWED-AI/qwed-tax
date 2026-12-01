@@ -75,6 +75,28 @@ def test_role_is_classified_before_rates_are_parsed(role, risk):
     assert _check(role, interest="not a rate", market="NaN")["risk"] == risk
 
 
+@pytest.mark.parametrize(
+    "interest, market, field",
+    [("1E-999999999", "8", "interest_rate"), ("9", "1E+999999999", "market_rate"),
+     ("1E+1000", "8", "interest_rate"), ("0." + "0" * 1000 + "1", "8", "interest_rate"),
+     ("abc", "8", "interest_rate"), ("9", "Infinity", "market_rate"), (True, "8", "interest_rate")],
+    ids=lambda v: v[:16] if isinstance(v, str) else repr(v),
+)
+def test_malformed_or_out_of_range_rates_fail_closed_with_a_short_message(interest, market, field):
+    # On main, a rate of "1E-99999999" produced a 100 MB Section 186 message.
+    res = _check("employee", interest=interest, market=market)
+    assert res["verified"] is False
+    assert res["risk"] == "INVALID_RATE_INPUT"
+    assert res["message"].startswith(field)
+    assert len(res["message"]) < 80
+
+
+@pytest.mark.parametrize("interest", ["9" * 1000, "0." + "0" * 999 + "1"])
+def test_rates_at_the_range_bound_are_still_compared(interest):
+    res = _check("employee", interest=interest, market="0")
+    assert res["verified"] is True
+
+
 def test_section_185_message_does_not_echo_the_raw_role():
     res = _check("director\nINJECTED LINE")
     assert res["risk"] == "SECTION_185_VIOLATION"

@@ -2,7 +2,7 @@ import re
 import unicodedata
 from typing import Dict, Any, Optional
 
-from qwed_tax.numeric import decimal_text, parse_decimal_input
+from qwed_tax.numeric import decimal_text, parse_decimal_field, within_exact_range
 
 # Section 185 covers loans to directors and to persons a director is
 # interested in. A borrower_role that mentions any of these is blocked; the
@@ -101,11 +101,19 @@ class RelatedPartyGuard:
                 ),
             }
 
-        try:
-            parsed_interest_rate = parse_decimal_input(interest_rate, "interest_rate")
-            parsed_market_rate = parse_decimal_input(market_rate, "market_rate")
-        except ValueError as exc:
-            return {"verified": False, "risk": "INVALID_RATE_INPUT", "message": str(exc)}
+        # parse_decimal_field returns a fixed, caller-safe reason. A rate
+        # outside the exact range is refused too: the Section 186 message
+        # formats both rates in fixed-point, where "1E-999999999" would expand
+        # to gigabytes.
+        parsed_rates = []
+        for field, raw in (("interest_rate", interest_rate), ("market_rate", market_rate)):
+            parsed, reason = parse_decimal_field(raw, field)
+            if reason is None and not within_exact_range(parsed):
+                reason = f"{field} is outside the supported numeric range."
+            if reason is not None:
+                return {"verified": False, "risk": "INVALID_RATE_INPUT", "message": reason}
+            parsed_rates.append(parsed)
+        parsed_interest_rate, parsed_market_rate = parsed_rates
 
         # Rule 2: Interest Rate Benchmarking (Section 186)
         # Corporate loans must yield at least Gov Security / Market Rate

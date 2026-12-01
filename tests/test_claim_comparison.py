@@ -1692,7 +1692,9 @@ class TestPoEMReviewRound4:
 
     @pytest.mark.parametrize(
         "location",
-        ["Board meets in DIA, Denver", "board meets in dia", "Key managers in Diamond Bay", "Main IN DIA office"],
+        ["Board meets in DIA, Denver", "board meets in dia", "Key managers in Diamond Bay", "Main IN DIA office",
+         # Unicode spaces are spaces (Devin)
+         "Board meets in\u00a0DIA, Denver", "board meets in\u3000dia", "Main IN\u2009DIA office"],
     )
     def test_spaced_multi_letter_words_do_not_name_india(self, location):
         res, diag = _shell(key_management_location=location, key_management_in_india=False,
@@ -1777,13 +1779,15 @@ class TestPoEMReviewRound4:
 
     @pytest.mark.parametrize(
         "location",
-        ["IN\x1cDIA", "I\x1dN\x1eD\x1fI\x1fA", "BHA\x1cRAT", "Pune,\x1fIN\x1cDIA", "IN\u00a0DIA",
-         "IN\u3000DIA"],
-        ids=["x1c", "x1d-x1f", "bharat x1c", "pune", "nbsp", "ideographic space"],
+        ["IN\x1cDIA", "I\x1dN\x1eD\x1fI\x1fA", "BHA\x1cRAT", "Pune,\x1fIN\x1cDIA", "IN\x85DIA",
+         "I\u00a0N\u00a0D\u00a0I\u00a0A"],
+        ids=["x1c", "x1d-x1f", "bharat x1c", "pune", "x85", "nbsp single letters"],
     )
     def test_control_and_unicode_spaces_join_like_punctuation(self, location):
-        # Sentry: str.split() read U+001C-U+001F (and Unicode spaces) as
-        # whitespace, so "IN" + U+001C + "DIA" was two words and slipped past.
+        # Sentry: str.split() read U+001C-U+001F as whitespace, so "IN" +
+        # U+001C + "DIA" was two words and slipped past. Control characters
+        # join like punctuation; Unicode spaces stay spaces, so single
+        # letters still join across them.
         res, _ = _shell(key_management_location=location, key_management_in_india=False,
                         claimed_residency="NON_RESIDENT")
         assert res["verified"] is False
@@ -1792,8 +1796,9 @@ class TestPoEMReviewRound4:
     @pytest.mark.parametrize(
         "location",
         ["IN\ufe63MH", "\uff29\uff2e\uff0d\uff2d\uff28", "\uff29\uff2e\uff24", "\uff29\uff2e", "\uff13\uff15\uff16",
-         "IN\u2010MH"],
-        ids=["small hyphen", "full-width IN-MH", "full-width IND", "full-width IN", "full-width 356", "unicode hyphen"],
+         "IN\u2010MH", "IN\u2212MH", "IN\u02d7MH", "IN\u2796MH", "IN\u2043MH"],
+        ids=["small hyphen", "full-width IN-MH", "full-width IND", "full-width IN", "full-width 356", "unicode hyphen",
+             "minus sign", "modifier minus", "heavy minus", "hyphen bullet"],
     )
     def test_codes_written_with_compatibility_characters_conflict(self, location):
         # Devin: folding put spaces inside "IN" + small hyphen + "MH", so the

@@ -60,11 +60,17 @@ _INDIA_NAMES = frozenset({"INDIA", "BHARAT"})
 # letters, ligatures) folds as a separate piece, so it cannot glue a letter
 # onto a name it sits next to.
 _SAME_LETTER_TAGS = ("<wide>", "<narrow>", "<font>")
-# Only these characters count as spaces in a location. str.split() would
-# also treat the control characters U+001C-U+001F and Unicode spaces as
-# whitespace, which would let them split a name ("IN" + U+001C + "DIA")
-# without counting as a joining gap.
-_SPACES = re.compile(r"[ \t\n\r\f\v]+")
+# Spaces in a location: ASCII space, tab and line breaks, and the Unicode
+# space and line separators (no-break space, ideographic space, ...).
+# str.split() would also treat the control characters U+001C-U+001F and
+# U+0085 as whitespace, which would let them split a name ("IN" + U+001C +
+# "DIA") without counting as a joining gap; here they join like punctuation.
+_SPACES = re.compile(
+    "[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+"
+)
+# Characters read as "-" in an India subdivision code ("IN-MH"), besides
+# Unicode dash punctuation: minus signs, which are maths symbols.
+_CODE_DASHES = frozenset("\u2212\u02d7\u2796\u2043")
 _LETTER_RUN = re.compile(r"[A-Z]+")
 # India's ISO 3166 codes, only as the whole text (alpha-2, alpha-3, numeric,
 # or an ISO 3166-2 subdivision such as "IN-MH"), so the word "in" inside a
@@ -129,7 +135,7 @@ class PoEMGuard:
         (bool). ``key_management_location`` is free text and is read only for
         exactly "India" in ASCII (any case, surrounding spaces, tabs or line
         breaks; a no-break space, a control character or other non-ASCII
-        character does not count). The
+        character makes it unreadable without the boolean). The
         boolean is needed only where residency depends on where key
         management sits, that is for a foreign company that fails ABOI; there,
         any other text without the boolean fails closed.
@@ -365,7 +371,7 @@ class PoEMGuard:
             PoEMGuard._collapse_spaces("".join(PoEMGuard._fold_char(ch) for ch in location)),
             PoEMGuard._collapse_spaces(
                 "".join(
-                    "-" if unicodedata.category(ch) == "Pd" else ch
+                    "-" if unicodedata.category(ch) == "Pd" or ch in _CODE_DASHES else ch
                     for ch in unicodedata.normalize("NFKC", location)
                 )
             ),

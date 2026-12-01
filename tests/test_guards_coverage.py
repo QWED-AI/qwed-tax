@@ -632,8 +632,8 @@ class TestTaxPreFlightAudit:
         assert report["checks_run"] == ["international_remittance"]
         assert "exceeds LRS limit" in report["blocks"][0]
 
-    def test_pay_invoice_tds_requirement_blocks_and_adds_advisory(self):
-        """Invoice payments should block until required TDS is deducted."""
+    def test_pay_invoice_without_claimed_deduction_blocks(self):
+        """Invoice payments need a claimed TDS deduction to verify (#75)."""
         report = self.pf.audit_transaction(
             {
                 "action": "pay_invoice",
@@ -643,10 +643,39 @@ class TestTaxPreFlightAudit:
             }
         )
         assert report["allowed"] is False
+        assert report["checks_run"] == []
+        assert "claimed_deduction" in report["blocks"][0]
+
+    def test_pay_invoice_matching_claim_allows_and_adds_advisory(self):
+        """A claimed deduction equal to the required TDS allows the payment."""
+        report = self.pf.audit_transaction(
+            {
+                "action": "pay_invoice",
+                "service_type": "professional_fees",
+                "amount": 50000,
+                "ytd_payment": 0,
+                "claimed_deduction": "5000.00",
+            }
+        )
+        assert report["allowed"] is True
         assert report["checks_run"] == ["invoice_tds"]
-        assert "advisories" in report
+        assert report["blocks"] == []
         assert "TDS Required" in report["advisories"][0]
-        assert "requires TDS deduction" in report["blocks"][0]
+
+    def test_pay_invoice_wrong_claim_blocks(self):
+        """A claimed deduction that differs from the required TDS blocks."""
+        report = self.pf.audit_transaction(
+            {
+                "action": "pay_invoice",
+                "service_type": "professional_fees",
+                "amount": 50000,
+                "ytd_payment": 0,
+                "claimed_deduction": "0",
+            }
+        )
+        assert report["allowed"] is False
+        assert report["checks_run"] == ["invoice_tds"]
+        assert "TDS mismatch" in report["blocks"][0]
 
     def test_pay_invoice_non_numeric_values_block_without_crashing(self):
         """Pay-invoice checks must fail closed on non-numeric values."""
@@ -656,6 +685,7 @@ class TestTaxPreFlightAudit:
                 "service_type": "professional_fees",
                 "amount": "pending",
                 "ytd_payment": "carry_forward",
+                "claimed_deduction": "0",
             }
         )
         assert report["allowed"] is False
@@ -670,6 +700,7 @@ class TestTaxPreFlightAudit:
                 "service_type": "professional_fees",
                 "amount": float("nan"),
                 "ytd_payment": float("inf"),
+                "claimed_deduction": "0",
             }
         )
         assert report["allowed"] is False
@@ -748,14 +779,16 @@ class TestIssue16FailClosedUnknownRules:
         assert res["verified"] is False
         assert "manual review required" in res["message"]
 
-    def test_address_known_state_still_passes(self):
-        """Known state with matching zip prefix must still pass — no regression."""
+    def test_address_known_state_prefix_match_is_not_verified(self):
+        """A matching zip prefix is a heuristic: consistent, not verified (#75)."""
         from qwed_tax.address_guard import AddressGuard
         from qwed_tax.models import Address, State
         guard = AddressGuard()
         addr = Address(street="123 Main St", city="New York", state=State.NY, zip_code="10001")
         res = guard.verify_address(addr)
-        assert res["verified"] is True
+        assert res["verified"] is False
+        assert res["heuristic_only"] is True
+        assert res["zip_prefix_matches_state"] is True
 
 
 # ------------------------------------------------------------------

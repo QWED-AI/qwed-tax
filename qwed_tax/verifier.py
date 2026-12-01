@@ -103,6 +103,7 @@ class TaxPreFlight:
                     "cap_price",
                     "discount",
                     "next_round_price",
+                    "claimed_shares",
                 ),
                 "supported_if": "_supports_startup_valuation",
                 "handler": "_check_startup_valuation",
@@ -125,7 +126,7 @@ class TaxPreFlight:
         "pay_invoice": [
             {
                 "name": "invoice_tds",
-                "required": ("service_type", "amount", "ytd_payment"),
+                "required": ("service_type", "amount", "ytd_payment", "claimed_deduction"),
                 "handler": "_check_invoice_tds",
             }
         ],
@@ -322,9 +323,11 @@ class TaxPreFlight:
             intent["investment_amount"],
             intent["cap_price"],
             intent["discount"],
-            intent["next_round_price"]
+            intent["next_round_price"],
+            claimed_price=intent["claimed_price"] if self._has_field(intent, "claimed_price") else None,
+            claimed_shares=intent["claimed_shares"],
         )
-        if not val_check["verified"]:
+        if val_check["verified"] is not True:
             report["allowed"] = False
             report["blocks"].append(val_check["error"])
 
@@ -352,21 +355,20 @@ class TaxPreFlight:
         tds_check = self.withholding.calculate_deduction(
             intent["service_type"],
             intent["amount"],
-            intent["ytd_payment"]
+            intent["ytd_payment"],
+            claimed_deduction=intent["claimed_deduction"],
         )
-        if not tds_check["verified"]:
+        if tds_check["verified"] is not True:
             report["allowed"] = False
             report["blocks"].append(tds_check["error"])
             return
 
-        deduction = tds_check.get("deduction")
-        if deduction is not None and Decimal(deduction) > 0:
-            report["allowed"] = False
+        # The claimed deduction matched the computed one exactly, so the
+        # payment is allowed; the required deduction is surfaced as advisory.
+        deduction = tds_check["deduction"]
+        if Decimal(deduction) > 0:
             report["advisories"] = report.get("advisories", [])
             report["advisories"].append(f"TDS Required: Deduct {deduction} from payment.")
-            report["blocks"].append(
-                f"Invoice payment requires TDS deduction of {deduction} before execution."
-            )
 
 class TaxVerifier:
     """

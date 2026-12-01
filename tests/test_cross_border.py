@@ -93,6 +93,7 @@ class TestCrossBorderTax:
             payroll_total=3,
             payroll_outside_india=1,
             key_management_location="OUTSIDE",
+            claimed_residency="NON_RESIDENT",
         )
         assert res["verified"] is True
         assert res["metrics"]["assets_outside_ratio"] == "0.3333"

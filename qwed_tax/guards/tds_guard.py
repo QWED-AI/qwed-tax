@@ -1,9 +1,10 @@
 from decimal import Decimal
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from qwed_tax.audit import TDS_194C, TDS_194H, TDS_194I, TDS_194J, build_trace
+from qwed_tax.claims import parse_claimed_amount
 from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import decimal_text, parse_decimal_input
+from qwed_tax.numeric import decimal_text, exact_arithmetic, parse_decimal_input
 
 class TDSGuard:
     """
@@ -21,11 +22,32 @@ class TDSGuard:
             "RENT_LAND": {"threshold": Decimal("240000"), "rate": Decimal("0.10"), "rule": TDS_194I},
         }
 
-    def calculate_deduction(self, service_type: str, invoice_amount: Any, ytd_payment: Any) -> Dict[str, Any]:
+    @staticmethod
+    def _rule_key(service_type: Any) -> Optional[str]:
+        # ASCII only: "ſ".upper() == "S", so "COMMIſſION" would otherwise map
+        # to COMMISSION.
+        if not isinstance(service_type, str) or not service_type.isascii():
+            return None
+        return service_type.upper().replace(" ", "_")
+
+    def calculate_deduction(
+        self,
+        service_type: str,
+        invoice_amount: Any,
+        ytd_payment: Any,
+        claimed_deduction: Optional[Any] = None,
+    ) -> Dict[str, Any]:
         """
-        Verifies if TDS must be deducted before paying the vendor.
+        Compute the TDS deduction for an invoice and verify a claimed deduction.
+
+        Returns verified=True only when ``claimed_deduction`` equals the
+        computed deduction exactly (no rounding or tolerance). Without a claim
+        the result carries the computed deduction with computed_only=True and
+        verified=False: a value the guard computed itself is not a verified
+        claim (#18, #75).
         """
-        rule = self.tds_rules.get(service_type.upper().replace(" ", "_"))
+        rule_key = self._rule_key(service_type)
+        rule = self.tds_rules.get(rule_key) if rule_key else None
         if not rule:
             return {
                 "verified": False,
@@ -40,59 +62,101 @@ class TDSGuard:
                 "verified": False,
                 "error": str(exc),
             }
-        
-        total_exposure = inv_amt + ytd_amt
+        if inv_amt < 0:
+            return {"verified": False, "error": "invoice_amount must be a non-negative numeric value."}
+        if ytd_amt < 0:
+            return {"verified": False, "error": "ytd_payment must be a non-negative numeric value."}
+
         threshold = rule["threshold"]
-        
         # Logic: If total YTD exposure (including current invoice) crosses threshold, deduct TDS.
         # Usually TDS is on the entire amount once threshold is crossed, but for simplicity here
         # we apply to current invoice. In rigorous systems, we'd catch up previous undeducted too.
-        if total_exposure > threshold:
-            deduction = inv_amt * rule["rate"]
-            return {
-                "verified": True,
+        try:
+            with exact_arithmetic():
+                total_exposure = inv_amt + ytd_amt
+                deduction_required = total_exposure > threshold
+                if deduction_required:
+                    deduction = inv_amt * rule["rate"]
+                    net_payable = inv_amt - deduction
+        except ValueError as exc:
+            return {"verified": False, "error": str(exc)}
+
+        trace_inputs: Dict[str, Any] = {
+            "service_type": rule_key,
+            "total_exposure": decimal_text(total_exposure),
+            "threshold": decimal_text(threshold),
+        }
+        if deduction_required:
+            outcome = "DEDUCTION_REQUIRED"
+            result: Dict[str, Any] = {
                 "deduction": decimal_text(deduction),
-                "net_payable": decimal_text(inv_amt - deduction),
+                "net_payable": decimal_text(net_payable),
                 # Kept for backward compatibility; audit_trace carries the
                 # canonical statutory reference.
                 "section": service_type,
-                "audit_trace": build_trace(
-                    rule["rule"],
-                    "DEDUCTION_REQUIRED",
-                    {
-                        "service_type": service_type.upper().replace(" ", "_"),
-                        "total_exposure": decimal_text(total_exposure),
-                        "threshold": decimal_text(threshold),
-                    },
-                ),
             }
+        else:
+            outcome = "BELOW_THRESHOLD"
+            deduction = Decimal("0")
+            result = {
+                "deduction": "0",
+                "net_payable": decimal_text(inv_amt),
+            }
+        trace_inputs["deduction"] = result["deduction"]
 
-        return {
-            "verified": True,
-            "deduction": "0",
-            "net_payable": decimal_text(inv_amt),
-            "audit_trace": build_trace(
-                rule["rule"],
-                "BELOW_THRESHOLD",
-                {
-                    "service_type": service_type.upper().replace(" ", "_"),
-                    "total_exposure": decimal_text(total_exposure),
-                    "threshold": decimal_text(threshold),
-                },
+        if claimed_deduction is None:
+            result.update(
+                verified=False,
+                computed_only=True,
+                error="Computed TDS deduction only. Provide claimed_deduction for deterministic verification.",
+                audit_trace=build_trace(rule["rule"], outcome, trace_inputs),
+            )
+            return result
+
+        try:
+            claimed = parse_claimed_amount(claimed_deduction, "claimed_deduction")
+        except ValueError as exc:
+            result.update(
+                verified=False,
+                error=str(exc),
+                audit_trace=build_trace(rule["rule"], "INVALID_CLAIM", trace_inputs),
+            )
+            return result
+
+        verified = claimed == deduction
+        trace_inputs["claimed_deduction"] = decimal_text(claimed)
+        result.update(
+            verified=verified,
+            claimed_deduction=decimal_text(claimed),
+            error=None if verified else (
+                f"TDS mismatch: computed deduction is {result['deduction']}, "
+                f"claimed deduction is {decimal_text(claimed)}."
             ),
-        }
+            audit_trace=build_trace(rule["rule"], outcome, trace_inputs),
+        )
+        return result
 
     @staticmethod
     def to_diagnostic(result: Dict[str, Any]) -> TaxDiagnosticResult:
         """Convert a legacy calculate_deduction() dict to TaxDiagnosticResult.
 
-        Backward-compatible migration helper. Guards that already produce
-        audit_trace can be converted with zero logic change.
+        VERIFIED (with proof_ref) only for a matched claimed_deduction. A
+        computed-only result, or one that carries no claim, is UNVERIFIABLE.
         """
-        verified = result.get("verified", False)
         audit_trace = result.get("audit_trace")
 
-        if not verified:
+        if result.get("computed_only"):
+            return TaxDiagnosticResult.unverifiable(
+                agent_message="Tax deduction was computed but not verified against a claim.",
+                developer_fields={
+                    "constraint_id": audit_trace["rule_id"] if audit_trace else "TDS_COMPUTED_ONLY",
+                    "audit_trace": audit_trace,
+                    "deduction": result.get("deduction"),
+                    "net_payable": result.get("net_payable"),
+                },
+            )
+
+        if result.get("verified") is not True:
             return TaxDiagnosticResult.blocked(
                 agent_message="Tax deduction verification could not be completed.",
                 developer_fields={
@@ -101,6 +165,7 @@ class TDSGuard:
                     "error": result.get("error"),
                     "deduction": result.get("deduction"),
                     "net_payable": result.get("net_payable"),
+                    "claimed_deduction": result.get("claimed_deduction"),
                 },
             )
 
@@ -108,6 +173,17 @@ class TDSGuard:
             raise ValueError(
                 "VERIFIED result requires audit_trace — "
                 "use UNVERIFIABLE if no evidence was established."
+            )
+
+        if result.get("claimed_deduction") is None:
+            return TaxDiagnosticResult.unverifiable(
+                agent_message="Tax deduction was not verified against a claim.",
+                developer_fields={
+                    "constraint_id": audit_trace["rule_id"],
+                    "audit_trace": audit_trace,
+                    "deduction": result.get("deduction"),
+                    "net_payable": result.get("net_payable"),
+                },
             )
 
         return TaxDiagnosticResult.verified(
@@ -119,6 +195,7 @@ class TDSGuard:
                 "audit_trace": audit_trace,
                 "deduction": result.get("deduction"),
                 "net_payable": result.get("net_payable"),
+                "claimed_deduction": result.get("claimed_deduction"),
             },
             evidence=audit_trace,
         )

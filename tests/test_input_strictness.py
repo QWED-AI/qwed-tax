@@ -85,12 +85,12 @@ class TestIssue21ValuationEdgeCases:
         assert res["verified"] is False
 
     def test_valid_conversion_passes(self):
-        res = self.guard.verify_conversion("100000", "80", "0.2", "100")
+        res = self.guard.verify_conversion("100000", "80", "0.2", "100", claimed_shares="1250")
         assert res["verified"] is True
         assert res["method"] == "CAP"
 
     def test_valid_discount_path_passes(self):
-        res = self.guard.verify_conversion("100000", "100", "0.2", "100")
+        res = self.guard.verify_conversion("100000", "100", "0.2", "100", claimed_shares="1250")
         assert res["verified"] is True
         assert res["method"] == "DISCOUNT"
 

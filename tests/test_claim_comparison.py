@@ -1,0 +1,739 @@
+"""Claim-comparison contract for the guards listed in #75 (contract from #18).
+
+A guard returns verified=True only when a caller-supplied claim equals the
+value it computed. With no claim it returns a computed_only result that never
+maps to VERIFIED or carries a proof_ref. Claims are parsed strictly: any input
+another parser could read as a different value is rejected, not interpreted.
+"""
+
+from decimal import Decimal
+
+import pytest
+
+from qwed_tax import TaxPreFlight
+from qwed_tax.address_guard import AddressGuard
+from qwed_tax.claims import canonical_claim_token, parse_claimed_amount
+from qwed_tax.diagnostics import TaxDiagnosticStatus
+from qwed_tax.guards.dtaa_guard import DTAAGuard
+from qwed_tax.guards.poem_guard import PoEMGuard
+from qwed_tax.guards.tds_guard import TDSGuard
+from qwed_tax.guards.valuation_guard import ValuationGuard
+from qwed_tax.jurisdictions.india.guards.investment_guard import (
+    InvestmentGuard,
+    TransactionType,
+)
+from qwed_tax.jurisdictions.us.reciprocity_guard import ReciprocityGuard
+from qwed_tax.models import Address, State, WorkArrangement
+
+VERIFIED = TaxDiagnosticStatus.VERIFIED
+UNVERIFIABLE = TaxDiagnosticStatus.UNVERIFIABLE
+BLOCKED = TaxDiagnosticStatus.BLOCKED
+
+# Amount claims equal to 5000 that must be accepted.
+EQUAL_AMOUNT_CLAIMS = [
+    "5000",
+    "5000.00",
+    "5000.000",
+    "05000",
+    5000,
+    Decimal("5000.00"),
+    Decimal("5E+3"),
+]
+
+# Amount claims that must be rejected as invalid even though Python's Decimal
+# would read most of them as 5000.
+INVALID_AMOUNT_CLAIMS = [
+    "5e3",
+    "5E3",
+    "5_000",
+    "5,000",
+    " 5000",
+    "5000 ",
+    "5000\n",
+    "\t5000",
+    "+5000",
+    "-5000",
+    "5000.",
+    ".5",
+    "",
+    "0x1388",
+    "NaN",
+    "Infinity",
+    "５０００",  # full-width digits
+    "٥٠٠٠",  # Arabic-Indic digits
+    "५०००",  # Devanagari digits
+    "5000​",  # zero-width space
+    5000.0,  # float
+    True,
+    Decimal("NaN"),
+    Decimal("Infinity"),
+    Decimal("-5000"),
+    [5000],
+]
+
+# Amount claims that parse but differ from 5000: a mismatch, not a match.
+NEAR_MISS_AMOUNT_CLAIMS = [
+    "5000.001",
+    "4999.99",
+    "5000.0000000000000000000000000001",
+    Decimal("5000.0000000000000000000000000001"),
+    "0",
+]
+
+
+# ---------------------------------------------------------------------------
+# Shared claim parsers
+# ---------------------------------------------------------------------------
+
+
+class TestParseClaimedAmount:
+    @pytest.mark.parametrize("claim", EQUAL_AMOUNT_CLAIMS)
+    def test_equal_forms_parse_to_5000(self, claim):
+        assert parse_claimed_amount(claim, "claim") == Decimal("5000")
+
+    @pytest.mark.parametrize("claim", INVALID_AMOUNT_CLAIMS)
+    def test_ambiguous_forms_are_rejected(self, claim):
+        with pytest.raises(ValueError):
+            parse_claimed_amount(claim, "claim")
+
+
+class TestCanonicalClaimToken:
+    VOCAB = {"RESIDENT": "RESIDENT", "NONRESIDENT": "NON_RESIDENT"}
+
+    @pytest.mark.parametrize(
+        "claim",
+        ["NON_RESIDENT", "non_resident", "Non-Resident", "NON RESIDENT", "NONRESIDENT", " NON_RESIDENT\n"],
+    )
+    def test_case_and_separators_are_ignored(self, claim):
+        assert canonical_claim_token(claim, self.VOCAB) == "NON_RESIDENT"
+
+    @pytest.mark.parametrize(
+        "claim",
+        [
+            "NON\tRESIDENT",  # internal tab
+            "NON_RESİDENT",  # Turkish dotted capital I
+            "non_resıdent",  # dotless i: "ı".upper() == "I"
+            "NON_REſIDENT",  # long s: "ſ".upper() == "S"
+            "ＮＯＮ＿ＲＥＳＩＤＥＮＴ",  # full-width
+            "NОN_RESIDENT",  # Cyrillic O
+            "NON_​RESIDENT",  # zero-width space
+            "NOT_RESIDENT",
+            "NR",
+            "NON_RESIDENTS",
+            "NON_RESIDENT.",
+            "",
+            "---",
+            True,
+            1,
+        ],
+    )
+    def test_look_alikes_and_unknown_values_are_rejected(self, claim):
+        assert canonical_claim_token(claim, self.VOCAB) is None
+
+
+# ---------------------------------------------------------------------------
+# TDSGuard
+# ---------------------------------------------------------------------------
+
+
+class TestTDSClaim:
+    def setup_method(self):
+        self.guard = TDSGuard()
+
+    def _diag(self, **kwargs):
+        res = self.guard.calculate_deduction("PROFESSIONAL_FEES", "50000", "0", **kwargs)
+        return res, TDSGuard.to_diagnostic(res)
+
+    def test_no_claim_is_computed_only_and_unverifiable(self):
+        res, diag = self._diag()
+        assert res["verified"] is False
+        assert res["computed_only"] is True
+        assert res["deduction"] == "5000.00"
+        assert diag.status is UNVERIFIABLE
+        assert diag.proof_ref is None
+
+    @pytest.mark.parametrize("claim", EQUAL_AMOUNT_CLAIMS)
+    def test_matching_claim_is_verified_with_proof(self, claim):
+        res, diag = self._diag(claimed_deduction=claim)
+        assert res["verified"] is True
+        assert diag.status is VERIFIED
+        assert diag.proof_ref is not None
+        # The proof binds the claim: it is part of the hashed audit trace.
+        assert Decimal(diag.audit_trace["inputs"]["claimed_deduction"]) == Decimal("5000")
+
+    @pytest.mark.parametrize("claim", NEAR_MISS_AMOUNT_CLAIMS)
+    def test_mismatching_claim_is_blocked(self, claim):
+        res, diag = self._diag(claimed_deduction=claim)
+        assert res["verified"] is False
+        assert "TDS mismatch" in res["error"]
+        assert diag.status is BLOCKED
+        assert diag.proof_ref is None
+
+    @pytest.mark.parametrize("claim", INVALID_AMOUNT_CLAIMS)
+    def test_invalid_claim_is_blocked(self, claim):
+        res, diag = self._diag(claimed_deduction=claim)
+        assert res["verified"] is False
+        assert diag.status is BLOCKED
+
+    def test_below_threshold_requires_a_zero_claim(self):
+        assert self.guard.calculate_deduction("PROFESSIONAL_FEES", "30000", "0", claimed_deduction="0")["verified"] is True
+        assert self.guard.calculate_deduction("PROFESSIONAL_FEES", "30000", "0", claimed_deduction="3000")["verified"] is False
+
+    def test_no_rounding_tolerance_on_fractional_deduction(self):
+        # 30000.01 * 10% = 3000.001; the guard does not model TDS rounding.
+        assert self.guard.calculate_deduction("PROFESSIONAL_FEES", "30000.01", "0", claimed_deduction="3000.001")["verified"] is True
+        assert self.guard.calculate_deduction("PROFESSIONAL_FEES", "30000.01", "0", claimed_deduction="3000.00")["verified"] is False
+
+    def test_threshold_sum_is_exact(self):
+        # On main, 30000 + 1E-28 rounded to 30000 (28-digit context): no
+        # deduction, labelled VERIFIED. The exposure is above the threshold.
+        res = self.guard.calculate_deduction("PROFESSIONAL_FEES", "30000", "1E-28", claimed_deduction="0")
+        assert res["verified"] is False
+        assert res["audit_trace"]["outcome"] == "DEDUCTION_REQUIRED"
+
+    def test_inputs_beyond_exact_precision_fail_closed(self):
+        res = self.guard.calculate_deduction("PROFESSIONAL_FEES", "9" * 1001, "0", claimed_deduction="0")
+        assert res["verified"] is False
+        assert "exactly" in res["error"]
+
+    @pytest.mark.parametrize("field", ["invoice_amount", "ytd_payment"])
+    def test_negative_amounts_fail_closed(self, field):
+        args = {"invoice_amount": "50000", "ytd_payment": "0"}
+        args[field] = "-1"
+        res = self.guard.calculate_deduction("PROFESSIONAL_FEES", claimed_deduction="0", **args)
+        assert res["verified"] is False
+        assert field in res["error"]
+
+    @pytest.mark.parametrize(
+        "service_type",
+        ["profeſſional_fees", "professıonal_fees", "ＰROFESSIONAL_FEES", 123],
+    )
+    def test_non_ascii_or_non_string_service_type_fails_closed(self, service_type):
+        res = self.guard.calculate_deduction(service_type, "50000", "0", claimed_deduction="5000")
+        assert res["verified"] is False
+        assert "No TDS rule configured" in res["error"]
+
+    def test_legacy_verified_dict_without_claim_is_not_verified(self):
+        res = self.guard.calculate_deduction("PROFESSIONAL_FEES", "50000", "0")
+        legacy = {k: v for k, v in res.items() if k not in ("computed_only", "error")}
+        legacy["verified"] = True
+        diag = TDSGuard.to_diagnostic(legacy)
+        assert diag.status is UNVERIFIABLE
+        assert diag.proof_ref is None
+
+    def test_guard_holds_no_state_between_calls(self):
+        self.guard.calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction="5000")
+        assert TDSGuard.to_diagnostic(
+            self.guard.calculate_deduction("PROFESSIONAL_FEES", "50000", "0")
+        ).status is UNVERIFIABLE
+
+
+# ---------------------------------------------------------------------------
+# ValuationGuard
+# ---------------------------------------------------------------------------
+
+
+class TestValuationClaim:
+    # investment 100000, cap 10, next round 5 at 20% discount -> price 4, 25000 shares
+    ARGS = ("100000", "10", "0.2", "5")
+
+    def setup_method(self):
+        self.guard = ValuationGuard()
+
+    def _diag(self, *args, **kwargs):
+        res = self.guard.verify_conversion(*(args or self.ARGS), **kwargs)
+        return res, ValuationGuard.to_diagnostic(res)
+
+    def test_no_claim_is_computed_only_and_unverifiable(self):
+        res, diag = self._diag()
+        assert res["verified"] is False
+        assert res["computed_only"] is True
+        assert res["deterministic_price"] == "4.0"
+        assert res["shares_issued"] == "25000"
+        assert diag.status is UNVERIFIABLE
+        assert diag.proof_ref is None
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"claimed_shares": "25000"},
+            {"claimed_shares": 25000},
+            {"claimed_price": "4"},
+            {"claimed_price": "4.0"},
+            {"claimed_price": "4", "claimed_shares": "25000.00"},
+        ],
+    )
+    def test_matching_claim_is_verified_with_proof(self, kwargs):
+        res, diag = self._diag(**kwargs)
+        assert res["verified"] is True
+        assert diag.status is VERIFIED
+        assert diag.proof_ref is not None
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"claimed_shares": "999999999"},
+            {"claimed_shares": "25000.0001"},
+            {"claimed_price": "5"},
+            {"claimed_price": "4", "claimed_shares": "1"},
+            {"claimed_price": "10", "claimed_shares": "25000"},
+        ],
+    )
+    def test_mismatching_claim_is_blocked(self, kwargs):
+        res, diag = self._diag(**kwargs)
+        assert res["verified"] is False
+        assert "Conversion mismatch" in res["error"]
+        assert diag.status is BLOCKED
+        assert diag.proof_ref is None
+
+    @pytest.mark.parametrize("claim", ["2.5e4", "25,000", 25000.0, True, "-25000"])
+    def test_invalid_claim_is_blocked(self, claim):
+        res, diag = self._diag(claimed_shares=claim)
+        assert res["verified"] is False
+        assert diag.status is BLOCKED
+
+    @pytest.mark.parametrize("claim", ["33333", "33333.33333333333333333333333"])
+    def test_non_terminating_share_count_is_unverifiable(self, claim):
+        # 100000 / 3 has no exact decimal form and share rounding is not modelled.
+        res, diag = self._diag("100000", "3", "0", "10", claimed_shares=claim)
+        assert res["verified"] is False
+        assert res["shares_exact"] is False
+        assert res["shares_issued"] is None
+        assert diag.status is UNVERIFIABLE
+        assert diag.proof_ref is None
+
+    @pytest.mark.parametrize("investment", ["Infinity", "NaN", None, True])
+    def test_non_finite_or_non_numeric_input_fails_closed(self, investment):
+        # On main, an "Infinity" investment returned verified=True with
+        # shares_issued "Infinity".
+        res = self.guard.verify_conversion(investment, "10", "0.2", "5", claimed_shares="1")
+        assert res["verified"] is False
+        assert "Invalid numerical input" in res["error"]
+
+
+# ---------------------------------------------------------------------------
+# PoEMGuard
+# ---------------------------------------------------------------------------
+
+
+def _poem(**overrides):
+    args = dict(
+        company_name="X",
+        is_foreign_incorp=True,
+        turnover_total="1",
+        turnover_outside_india="1",
+        assets_total="100",
+        assets_outside_india="60",
+        employees_total=10,
+        employees_outside_india=6,
+        payroll_total="100",
+        payroll_outside_india="60",
+        key_management_location="Singapore",
+    )
+    args.update(overrides)
+    res = PoEMGuard().determine_residency(**args)
+    return res, PoEMGuard.to_diagnostic(res)
+
+
+def _shell(**overrides):
+    """A foreign company that fails ABOI (10% outside India)."""
+    return _poem(
+        assets_outside_india="10",
+        employees_outside_india=1,
+        payroll_outside_india="10",
+        **overrides,
+    )
+
+
+class TestPoEMClaim:
+    def test_no_claim_is_computed_only_and_unverifiable(self):
+        res, diag = _poem()
+        assert res["verified"] is False
+        assert res["computed_only"] is True
+        assert res["residency"] == "NON_RESIDENT"
+        assert diag.status is UNVERIFIABLE
+        assert diag.proof_ref is None
+
+    def test_domestic_company_without_claim_is_unverifiable(self):
+        res, diag = _poem(is_foreign_incorp=False)
+        assert res["residency"] == "RESIDENT"
+        assert diag.status is UNVERIFIABLE
+
+    @pytest.mark.parametrize("claim", ["NON_RESIDENT", "non-resident", "Non Resident", "NONRESIDENT"])
+    def test_matching_claim_is_verified_with_proof(self, claim):
+        res, diag = _poem(claimed_residency=claim)
+        assert res["verified"] is True
+        assert res["claimed_residency"] == "NON_RESIDENT"
+        assert diag.status is VERIFIED
+        assert diag.proof_ref is not None
+
+    def test_domestic_company_matching_claim_is_verified(self):
+        res, diag = _poem(is_foreign_incorp=False, claimed_residency="RESIDENT")
+        assert diag.status is VERIFIED
+
+    def test_mismatching_claim_is_blocked(self):
+        res, diag = _poem(claimed_residency="RESIDENT")
+        assert res["verified"] is False
+        assert "Residency mismatch" in res["error"]
+        assert diag.status is BLOCKED
+        assert diag.proof_ref is None
+
+    @pytest.mark.parametrize(
+        "claim",
+        ["non_resıdent", "NON_REſIDENT", "NОN_RESIDENT", "NON\tRESIDENT", "NR", "", True],
+    )
+    def test_invalid_claim_is_blocked(self, claim):
+        res, diag = _poem(claimed_residency=claim)
+        assert res["verified"] is False
+        assert "Invalid claimed_residency" in res["error"]
+        assert diag.status is BLOCKED
+
+    def test_fifty_percent_test_is_exact(self):
+        # Assets outside India are 0.4999...9 (31 digits) of the total. On
+        # main the 28-digit ratio rounded to 0.5, so the company passed ABOI
+        # and was labelled NON_RESIDENT with a proof_ref.
+        res, _ = _poem(
+            assets_total="1" + "0" * 31,
+            assets_outside_india=str(5 * 10**30 - 1),
+            key_management_location="India",
+            claimed_residency="NON_RESIDENT",
+        )
+        assert res["is_aboi"] is False
+        assert res["residency"] == "RESIDENT"
+        assert res["verified"] is False
+
+    def test_exactly_fifty_percent_passes_aboi(self):
+        res, _ = _poem(
+            assets_outside_india="50",
+            employees_outside_india=5,
+            payroll_outside_india="50",
+            claimed_residency="NON_RESIDENT",
+        )
+        assert res["is_aboi"] is True
+        assert res["verified"] is True
+
+    @pytest.mark.parametrize("location", ["India", "india", " India ", "IndIA\t", "INDIA\n"])
+    def test_india_management_location_forms(self, location):
+        # On main, " India " (padded) did not equal "INDIA" and gave NON_RESIDENT.
+        res, _ = _shell(key_management_location=location, claimed_residency="RESIDENT")
+        assert res["residency"] == "RESIDENT"
+        assert res["verified"] is True
+
+    @pytest.mark.parametrize(
+        "location",
+        ["Mumbai, India", "INDIA.", "Bharat", "Republic of India", "Ｉｎｄｉａ", "", "   ", None, 1],
+    )
+    def test_ambiguous_management_location_fails_closed(self, location):
+        # On main these were all read as "outside India" (NON_RESIDENT, VERIFIED).
+        res, diag = _shell(key_management_location=location, claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert res["residency"] == "UNVERIFIABLE"
+        assert diag.status is BLOCKED
+
+    def test_management_outside_india_is_non_resident(self):
+        res, _ = _shell(key_management_location="Singapore", claimed_residency="NON_RESIDENT")
+        assert res["verified"] is True
+
+    @pytest.mark.parametrize("value", ["False", "True", 0, 1, None])
+    def test_is_foreign_incorp_must_be_bool(self, value):
+        res, _ = _poem(is_foreign_incorp=value, claimed_residency="RESIDENT")
+        assert res["verified"] is False
+        assert "is_foreign_incorp" in res["reason"]
+
+    @pytest.mark.parametrize("counts", [(True, True), ("10", "6"), (10.0, 6)])
+    def test_employee_counts_must_be_ints(self, counts):
+        res, _ = _poem(employees_total=counts[0], employees_outside_india=counts[1], claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "employee counts" in res["reason"]
+
+
+# ---------------------------------------------------------------------------
+# DTAAGuard
+# ---------------------------------------------------------------------------
+
+
+class TestDTAAClaim:
+    # income 1000, paid 200, home 30% (300), treaty 15% (150) -> credit 150.00
+    ARGS = ("1000", "200", "30", "15")
+
+    def setup_method(self):
+        self.guard = DTAAGuard()
+
+    def test_no_claim_is_computed_only(self):
+        res = self.guard.verify_foreign_tax_credit(*self.ARGS)
+        assert res["verified"] is False
+        assert res["computed_only"] is True
+        assert res["allowable_credit"] == "150.00"
+
+    @pytest.mark.parametrize("claim", ["150", "150.00", 150, Decimal("150.0")])
+    def test_matching_claim_is_verified(self, claim):
+        res = self.guard.verify_foreign_tax_credit(*self.ARGS, claimed_credit=claim)
+        assert res["verified"] is True
+        assert Decimal(res["claimed_credit"]) == Decimal("150")
+
+    @pytest.mark.parametrize("claim", ["150.001", "149.99", "200", "0"])
+    def test_mismatching_claim_is_rejected(self, claim):
+        res = self.guard.verify_foreign_tax_credit(*self.ARGS, claimed_credit=claim)
+        assert res["verified"] is False
+        assert "FTC mismatch" in res["error"]
+
+    @pytest.mark.parametrize("claim", [150.0, "1.5e2", " 150", "-150", True])
+    def test_invalid_claim_is_rejected(self, claim):
+        res = self.guard.verify_foreign_tax_credit(*self.ARGS, claimed_credit=claim)
+        assert res["verified"] is False
+        assert "claimed_credit" in res["error"]
+
+    def test_full_credit_path_matching_claim(self):
+        res = self.guard.verify_foreign_tax_credit(1000, 100, 30.0, claimed_credit="100")
+        assert res["verified"] is True
+        assert res["message"] == "Full Foreign Tax Credit allowed."
+
+
+# ---------------------------------------------------------------------------
+# ReciprocityGuard
+# ---------------------------------------------------------------------------
+
+
+class TestReciprocityClaim:
+    def setup_method(self):
+        self.guard = ReciprocityGuard()
+
+    def test_no_claim_is_computed_only(self):
+        res = self.guard.verify_reciprocity("NJ", "PA")
+        assert res["verified"] is False
+        assert res["computed_only"] is True
+        assert res["withholding_state"] == State.NJ
+
+    @pytest.mark.parametrize("claim", ["NJ", "nj", " NJ ", State.NJ])
+    def test_matching_claim_is_verified(self, claim):
+        res = self.guard.verify_reciprocity("NJ", "PA", claimed_withholding_state=claim)
+        assert res["verified"] is True
+        assert res["claimed_withholding_state"] == State.NJ
+
+    def test_work_state_claim_for_reciprocal_pair_is_rejected(self):
+        res = self.guard.verify_reciprocity("NJ", "PA", claimed_withholding_state="PA")
+        assert res["verified"] is False
+        assert "mismatch" in res["message"]
+
+    @pytest.mark.parametrize(
+        "claim",
+        ["ﬂ", "ＮＪ", "N J", "NJ​", "NewJersey", "ZZ", 1, True],
+    )
+    def test_invalid_claim_is_rejected(self, claim):
+        res = self.guard.verify_reciprocity("NJ", "PA", claimed_withholding_state=claim)
+        assert res["verified"] is False
+        assert "Invalid claimed_withholding_state" in res["message"]
+
+    def test_ligature_state_input_is_rejected(self):
+        # "ﬂ".upper() == "FL": on main this coerced to State.FL and
+        # FL/FL returned verified=True.
+        res = self.guard.verify_reciprocity("ﬂ", "FL", claimed_withholding_state="FL")
+        assert res["verified"] is False
+        assert "Unknown residence state" in res["message"]
+
+    def test_unmodelled_pair_is_rejected_even_with_claim(self):
+        res = self.guard.verify_reciprocity("NY", "TX", claimed_withholding_state="TX")
+        assert res["verified"] is False
+        assert "No reciprocity agreement" in res["message"]
+
+    @pytest.mark.parametrize("same_state", [1, 0, "yes", "True"])
+    def test_same_state_must_be_bool(self, same_state):
+        res = self.guard.verify_reciprocity("NY", "NY", same_state=same_state, claimed_withholding_state="NY")
+        assert res["verified"] is False
+
+    def test_determine_withholding_state_contract(self):
+        home = Address(street="1 Main St", city="Trenton", state=State.NJ, zip_code="08601")
+        work = Address(street="2 Office Rd", city="Philly", state=State.PA, zip_code="19101")
+        arrangement = WorkArrangement(employee_id="E1", residence_address=home, work_address=work)
+        assert self.guard.determine_withholding_state(arrangement)["computed_only"] is True
+        assert self.guard.determine_withholding_state(arrangement)["verified"] is False
+        assert self.guard.determine_withholding_state(arrangement, claimed_withholding_state="NJ")["verified"] is True
+        assert self.guard.determine_withholding_state(arrangement, claimed_withholding_state="PA")["verified"] is False
+
+
+# ---------------------------------------------------------------------------
+# InvestmentGuard
+# ---------------------------------------------------------------------------
+
+
+class TestInvestmentClaim:
+    def setup_method(self):
+        self.guard = InvestmentGuard()
+
+    def test_no_claim_is_computed_only(self):
+        res = self.guard.verify_classification(TransactionType.DELIVERY, 400)
+        assert res["verified"] is False
+        assert res["computed_only"] is True
+        assert res["head"] == "LTCG"
+
+    @pytest.mark.parametrize(
+        "tx_type, days, claim",
+        [
+            (TransactionType.DELIVERY, 400, "LTCG"),
+            (TransactionType.DELIVERY, 400, "ltcg"),
+            (TransactionType.DELIVERY, 366, "LTCG"),
+            (TransactionType.DELIVERY, 365, "STCG"),
+            (TransactionType.DELIVERY, 0, "STCG"),
+            (TransactionType.INTRADAY, 0, "SPECULATIVE_BUSINESS"),
+            (TransactionType.INTRADAY, 0, "speculative business"),
+            ("DELIVERY", 400, "LTCG"),
+        ],
+    )
+    def test_matching_claim_is_verified(self, tx_type, days, claim):
+        res = self.guard.verify_classification(tx_type, days, claimed_head=claim)
+        assert res["verified"] is True
+
+    @pytest.mark.parametrize(
+        "tx_type, days, claim",
+        [
+            (TransactionType.DELIVERY, 400, "STCG"),
+            (TransactionType.DELIVERY, 365, "LTCG"),
+            (TransactionType.INTRADAY, 0, "STCG"),
+        ],
+    )
+    def test_mismatching_claim_is_rejected(self, tx_type, days, claim):
+        res = self.guard.verify_classification(tx_type, days, claimed_head=claim)
+        assert res["verified"] is False
+        assert "Classification mismatch" in res["error"]
+
+    @pytest.mark.parametrize("claim", ["Capital Gains", "LTCGs", "ꓡTCG", "LТCG", "", 1])
+    def test_invalid_claim_is_rejected(self, claim):
+        res = self.guard.verify_classification(TransactionType.DELIVERY, 400, claimed_head=claim)
+        assert res["verified"] is False
+        assert "Invalid claimed_head" in res["error"]
+
+    @pytest.mark.parametrize("days", [-5, -1, 365.0, "400", True, None])
+    def test_invalid_holding_period_fails_closed(self, days):
+        # On main, -5 days returned verified=True (STCG).
+        res = self.guard.verify_classification(TransactionType.DELIVERY, days, claimed_head="STCG")
+        assert res["verified"] is False
+        assert "holding_period_days" in res["error"]
+
+    @pytest.mark.parametrize("tx_type", [TransactionType.F_O, "intraday", "garbage"])
+    def test_unmodelled_transaction_type_fails_closed(self, tx_type):
+        res = self.guard.verify_classification(tx_type, 0, claimed_head="STCG")
+        assert res["verified"] is False
+
+
+# ---------------------------------------------------------------------------
+# AddressGuard
+# ---------------------------------------------------------------------------
+
+
+class TestAddressGuardHeuristic:
+    def setup_method(self):
+        self.guard = AddressGuard()
+
+    def _check(self, state, zip_code):
+        return self.guard.verify_address(Address(street="a", city="b", state=state, zip_code=zip_code))
+
+    @pytest.mark.parametrize(
+        "state, zip_code",
+        [(State.NY, "10001"), (State.NY, "10001-1234"), (State.CA, "96813"), (State.FL, "34002")],
+    )
+    def test_consistent_prefix_is_never_verified(self, state, zip_code):
+        # CA "96813" is Honolulu and FL "34002" is an APO code: a prefix
+        # match does not prove the address.
+        res = self._check(state, zip_code)
+        assert res["verified"] is False
+        assert res["heuristic_only"] is True
+        assert res["zip_prefix_matches_state"] is True
+
+    @pytest.mark.parametrize(
+        "state, zip_code",
+        [
+            (State.CA, "90xyz"),
+            (State.NY, "10"),
+            (State.NY, "1000"),
+            (State.NY, "100011"),
+            (State.NY, "100011234"),
+            (State.NY, "10001-12"),
+            (State.NY, "１０００１"),
+            (State.NY, " 10001"),
+            (State.NY, ""),
+        ],
+    )
+    def test_malformed_zip_is_rejected(self, state, zip_code):
+        # On main, CA "90xyz" and NY "10" returned verified=True.
+        res = self._check(state, zip_code)
+        assert res["verified"] is False
+        assert "not a 5-digit ZIP" in res["message"]
+
+    def test_mismatched_prefix_is_rejected(self):
+        res = self._check(State.NY, "90210")
+        assert res["verified"] is False
+        assert res["zip_prefix_matches_state"] is False
+
+
+# ---------------------------------------------------------------------------
+# TaxPreFlight
+# ---------------------------------------------------------------------------
+
+
+class TestPreFlightClaims:
+    CORPORATE = {
+        "action": "corporate_action",
+        "investment_round": "convertible_note",
+        "investment_amount": "100000",
+        "cap_price": "10",
+        "discount": "0.2",
+        "next_round_price": "5",
+    }
+    INVOICE = {
+        "action": "pay_invoice",
+        "service_type": "professional_fees",
+        "ytd_payment": "0",
+    }
+
+    def setup_method(self):
+        self.pf = TaxPreFlight()
+
+    def test_corporate_action_without_claimed_shares_blocks(self):
+        report = self.pf.audit_transaction(dict(self.CORPORATE))
+        assert report["allowed"] is False
+        assert "claimed_shares" in report["blocks"][0]
+
+    def test_corporate_action_wrong_claimed_shares_blocks(self):
+        # The #75 reproduction: on main this was allowed.
+        report = self.pf.audit_transaction({**self.CORPORATE, "claimed_shares": "999999999"})
+        assert report["allowed"] is False
+        assert report["checks_run"] == ["startup_valuation"]
+        assert "Conversion mismatch" in report["blocks"][0]
+
+    def test_corporate_action_matching_claimed_shares_allows(self):
+        report = self.pf.audit_transaction({**self.CORPORATE, "claimed_shares": "25000"})
+        assert report["allowed"] is True
+        assert report["blocks"] == []
+
+    def test_corporate_action_wrong_claimed_price_blocks(self):
+        report = self.pf.audit_transaction({**self.CORPORATE, "claimed_shares": "25000", "claimed_price": "5"})
+        assert report["allowed"] is False
+
+    def test_corporate_action_empty_claimed_price_is_ignored(self):
+        report = self.pf.audit_transaction({**self.CORPORATE, "claimed_shares": "25000", "claimed_price": ""})
+        assert report["allowed"] is True
+
+    @pytest.mark.parametrize("claim", ["2.5e4", 25000.0, " 25000"])
+    def test_corporate_action_ambiguous_claim_blocks(self, claim):
+        report = self.pf.audit_transaction({**self.CORPORATE, "claimed_shares": claim})
+        assert report["allowed"] is False
+
+    def test_pay_invoice_below_threshold_without_claim_blocks(self):
+        report = self.pf.audit_transaction({**self.INVOICE, "amount": "1000"})
+        assert report["allowed"] is False
+        assert "claimed_deduction" in report["blocks"][0]
+
+    @pytest.mark.parametrize("claim, allowed", [("0", True), (0, True), ("100", False), ("0.0", True)])
+    def test_pay_invoice_below_threshold_claims(self, claim, allowed):
+        report = self.pf.audit_transaction({**self.INVOICE, "amount": "1000", "claimed_deduction": claim})
+        assert report["allowed"] is allowed
+        assert "advisories" not in report
+
+    def test_pay_invoice_preflight_and_diagnostic_agree(self):
+        intent = {**self.INVOICE, "amount": "50000", "claimed_deduction": "5000"}
+        report = self.pf.audit_transaction(intent)
+        diag = TDSGuard.to_diagnostic(
+            TDSGuard().calculate_deduction("professional_fees", "50000", "0", claimed_deduction="5000")
+        )
+        assert report["allowed"] is True
+        assert diag.status is VERIFIED

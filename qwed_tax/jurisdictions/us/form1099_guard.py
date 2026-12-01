@@ -14,15 +14,25 @@ class Form1099Guard:
     Verifies IRS 1099 Filing Requirements.
     Determines if logic requires filing 1099-NEC or 1099-MISC.
     """
-    
+
     def verify_filing_requirement(self, payment: ContractorPayment):
         """
         Returns which form (if any) is required based on payment type and amount.
         Reference: IRS Instructions for Forms 1099-MISC and 1099-NEC.
+
+        ``filing_required`` is one of:
+
+        - ``True``: the amount meets the threshold; ``form`` names the form.
+        - ``False``: the amount is below the threshold; ``form`` is None.
+        - ``"UNVERIFIABLE"`` (a string, not a bool): the guard cannot answer,
+          because no rule is configured for the payment type, or the amount
+          is negative or non-finite. ``form`` is None. Callers must check for
+          this value explicitly; it is truthy, so ``if filing_required:``
+          would wrongly read it as "filing required".
         """
         amount = payment.amount
         ptype = payment.payment_type
-        
+
         rule = _FILING_RULES.get(ptype)
         if rule is None:
             return {

@@ -175,6 +175,32 @@ class TestITCNegativeAmounts:
         assert len(trace["inputs"]["value"]) < 32
         assert InputCreditGuard.to_diagnostic(res).status is BLOCKED
 
+    @pytest.mark.parametrize(
+        "amount",
+        ["0E-1001", "-0E-1001", "1." + "0" * 1001, "0." + "0" * 1000 + "1", "1E+1000", "1E-999999999"],
+        ids=lambda v: v[:16],
+    )
+    def test_out_of_range_evidence_reproduces_the_rejection(self, amount):
+        # Devin: decimal_evidence recorded "0E-1001" as "0", which is in range,
+        # so replaying the trace did not reproduce the rejection.
+        from qwed_tax.numeric import within_exact_range
+
+        res = self.guard.verify_itc_eligibility("office supplies", amount, "1")
+        trace = res["audit_trace"]
+        assert trace["outcome"] == "OUT_OF_RANGE"
+        recorded = Decimal(trace["inputs"]["value"])
+        assert recorded.as_tuple() == Decimal(amount).as_tuple()
+        assert not within_exact_range(recorded)
+        replay = self.guard.verify_itc_eligibility("office supplies", trace["inputs"]["value"], "1")
+        assert replay["audit_trace"]["outcome"] == "OUT_OF_RANGE"
+
+    @pytest.mark.parametrize("amount, tax_paid", [("abc", "1"), ("1", "NaN"), (True, "1"), ("1", None)])
+    def test_malformed_amounts_keep_a_fixed_reason(self, amount, tax_paid):
+        res = self.guard.verify_itc_eligibility("office supplies", amount, tax_paid)
+        assert res["verified"] is False
+        assert res["eligible_itc"] == "0"
+        assert res["reason"].split(" ")[0] in ("amount", "tax_paid")
+
     @pytest.mark.parametrize("amount", ["9" * 1000, "0." + "0" * 999 + "1"])
     def test_values_at_the_range_bound_are_still_checked(self, amount):
         # Just inside the exact range: classified normally, not refused.

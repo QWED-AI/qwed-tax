@@ -115,6 +115,27 @@ def test_out_of_range_amounts_fail_closed_with_compact_evidence(amount, usage, f
 
 
 @pytest.mark.parametrize(
+    "amount, usage, field, raw",
+    [("0E-1001", "0", "amount_usd", "0E-1001"), ("1000", "0E-1001", "financial_year_usage", "0E-1001"),
+     ("1." + "0" * 1001, "0", "amount_usd", "1." + "0" * 1001), ("1E+1000", "0", "amount_usd", "1E+1000")],
+    ids=lambda v: v[:16],
+)
+def test_out_of_range_evidence_reproduces_the_rejection(amount, usage, field, raw):
+    # decimal_evidence recorded "0E-1001" as "0", which is in range, so the
+    # trace could not reproduce the rejection (Devin, on the ITC sibling in #100).
+    from decimal import Decimal
+
+    from qwed_tax.numeric import within_exact_range
+
+    res, _ = _check("education", amount=amount, usage=usage)
+    trace = res["audit_trace"]
+    assert (trace["outcome"], trace["inputs"]["field"]) == ("OUT_OF_RANGE", field)
+    recorded = Decimal(trace["inputs"]["value"])
+    assert recorded.as_tuple() == Decimal(raw).as_tuple()
+    assert not within_exact_range(recorded)
+
+
+@pytest.mark.parametrize(
     "amount, usage, outcome",
     [("-1E-999999999", "0", "NEGATIVE_AMOUNT"), ("1000", "-1E-999999999", "NEGATIVE_USAGE")],
     ids=lambda v: v[:16],

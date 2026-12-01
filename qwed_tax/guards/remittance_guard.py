@@ -153,12 +153,15 @@ class RemittanceGuard:
 
         # Values outside the exact range are refused before the limit path
         # formats them in fixed-point, where "1E-999999999" would expand to gigabytes.
+        # The value is recorded exactly (str), so the trace reproduces the
+        # rejection: decimal_evidence would record "0E-1001" as "0", which is
+        # in range. str() never expands beyond the value's own digits.
         for name, value in (("amount_usd", current_txn), ("financial_year_usage", usage)):
             if not within_exact_range(value):
                 return {
                     "verified": False,
                     "error": f"BLOCKED: {name} is outside the supported numeric range.",
-                    "audit_trace": build_trace(LRS_LIMIT, "OUT_OF_RANGE", {"field": name, "value": decimal_evidence(value)}),
+                    "audit_trace": build_trace(LRS_LIMIT, "OUT_OF_RANGE", {"field": name, "value": str(value)}),
                 }
 
         # 3. Limit Check, in exact arithmetic: in the default 28-digit context

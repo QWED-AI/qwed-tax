@@ -1,4 +1,4 @@
-from typing import Any, ClassVar, Dict, Optional
+from typing import Any, Callable, ClassVar, Dict, Optional
 from decimal import Decimal
 from .diagnostics import TaxDiagnosticStatus
 from .guards.speculation_guard import SpeculationGuard
@@ -145,6 +145,24 @@ class TaxPreFlight:
         self.indirect_tax = InputCreditGuard()
         self.withholding = TDSGuard()
 
+        # Explicit dispatch tables for _ACTION_CHECKS, instead of getattr on
+        # a name: only these methods can run. A handler or predicate name in
+        # _ACTION_CHECKS that is missing here blocks the action.
+        self._handlers: Dict[str, Callable[[Dict[str, Any], Dict[str, Any]], None]] = {
+            "_check_worker_classification": self._check_worker_classification,
+            "_check_economic_nexus": self._check_economic_nexus,
+            "_check_trader_setoff": self._check_trader_setoff,
+            "_check_capital_gains": self._check_capital_gains,
+            "_check_corporate_loans": self._check_corporate_loans,
+            "_check_startup_valuation": self._check_startup_valuation,
+            "_check_international_remittance": self._check_international_remittance,
+            "_check_expense_itc": self._check_expense_itc,
+            "_check_invoice_tds": self._check_invoice_tds,
+        }
+        self._predicates: Dict[str, Callable[[Dict[str, Any]], bool]] = {
+            "_supports_startup_valuation": self._supports_startup_valuation,
+        }
+
     def audit_transaction(self, intent: Dict[str, Any]) -> Dict[str, Any]:
         """
         The 'Pre-Flight' Check for Agentic Finance.
@@ -168,6 +186,10 @@ class TaxPreFlight:
                 f"TaxPreFlight requires a supported action. Supported actions: {supported_actions}.",
                 action=requested_action,
             )
+
+        dispatch_error = self._dispatch_error(canonical_action)
+        if dispatch_error is not None:
+            return self._blocked_report(dispatch_error, action=canonical_action)
 
         report = {
             "allowed": True,
@@ -201,7 +223,7 @@ class TaxPreFlight:
 
         for check in selected_checks:
             report["checks_run"].append(check["name"])
-            getattr(self, check["handler"])(intent, report)
+            self._handlers[check["handler"]](intent, report)
 
         report["checks_not_run"] = self._compute_checks_not_run(
             canonical_action, report["checks_run"]
@@ -209,6 +231,23 @@ class TaxPreFlight:
         return report
 
     # ---- extracted checks (each keeps complexity flat) ----
+
+    def _dispatch_error(self, action: str) -> str | None:
+        """A fixed reason the action's checks cannot be dispatched, or None.
+
+        Every handler and predicate named in _ACTION_CHECKS must be in the
+        explicit tables; otherwise the action blocks before any check runs,
+        so a check is never silently skipped.
+        """
+        for check in self._ACTION_CHECKS[action]:
+            name = check.get("name")
+            handler = check.get("handler")
+            if not isinstance(handler, str) or handler not in self._handlers:
+                return f"Action '{action}' check '{name}' has no registered handler; blocked."
+            predicate = check.get("supported_if")
+            if predicate is not None and (not isinstance(predicate, str) or predicate not in self._predicates):
+                return f"Action '{action}' check '{name}' has no registered predicate; blocked."
+        return None
 
     def _normalize_action(self, action: Any) -> str | None:
         if not isinstance(action, str) or not action.strip():
@@ -236,7 +275,7 @@ class TaxPreFlight:
                 continue
 
             predicate_name = check.get("supported_if")
-            if predicate_name and not getattr(self, predicate_name)(intent):
+            if predicate_name and not self._predicates[predicate_name](intent):
                 continue
 
             selected.append(check)

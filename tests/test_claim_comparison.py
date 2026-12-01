@@ -1154,3 +1154,79 @@ class TestPreFlightClaims:
         )
         assert report["allowed"] is True
         assert diag.status is VERIFIED
+
+
+# ---------------------------------------------------------------------------
+# TaxPreFlight dispatch: explicit tables, no getattr (QWED Security #7, #8)
+# ---------------------------------------------------------------------------
+
+
+class TestPreFlightDispatch:
+    VALID_INVOICE = {
+        "action": "pay_invoice",
+        "service_type": "professional_fees",
+        "amount": "50000",
+        "ytd_payment": "0",
+        "claimed_deduction": "5000",
+    }
+
+    def test_every_name_in_action_checks_resolves_to_that_method(self):
+        pf = TaxPreFlight()
+        for checks in TaxPreFlight._ACTION_CHECKS.values():
+            for check in checks:
+                handler = pf._handlers[check["handler"]]
+                assert handler.__func__ is TaxPreFlight.__dict__[check["handler"]]
+                if "supported_if" in check:
+                    predicate = pf._predicates[check["supported_if"]]
+                    assert predicate.__func__ is TaxPreFlight.__dict__[check["supported_if"]]
+
+    def test_no_getattr_dispatch_remains(self):
+        import inspect
+
+        assert "getattr(" not in inspect.getsource(TaxPreFlight)
+
+    def test_valid_intent_still_allowed(self):
+        assert TaxPreFlight().audit_transaction(dict(self.VALID_INVOICE))["allowed"] is True
+
+    @staticmethod
+    def _preflight_with(action, index, **overrides):
+        checks = [dict(c) for c in TaxPreFlight._ACTION_CHECKS[action]]
+        checks[index].update(overrides)
+
+        class _Patched(TaxPreFlight):
+            _ACTION_CHECKS = {**TaxPreFlight._ACTION_CHECKS, action: checks}
+
+        return _Patched()
+
+    @pytest.mark.parametrize(
+        "name",
+        ["_check_invoice_tds_typo", "_check_invoice_tds ", "_CHECK_INVOICE_TDS", "_check_\u0131nvoice_tds", "__init__", None, 1],
+    )
+    def test_unknown_handler_blocks_before_any_check_runs(self, name):
+        pf = self._preflight_with("pay_invoice", 0, handler=name)
+        report = pf.audit_transaction(dict(self.VALID_INVOICE))
+        assert report["allowed"] is False
+        assert report["checks_run"] == []
+        assert "no registered handler" in report["blocks"][0]
+
+    @pytest.mark.parametrize("name", ["_supports_typo", "_supports_startup_valuation ", "_SUPPORTS_STARTUP_VALUATION", 1])
+    def test_unknown_predicate_blocks_before_any_check_runs(self, name):
+        index = [c["name"] for c in TaxPreFlight._ACTION_CHECKS["corporate_action"]].index("startup_valuation")
+        pf = self._preflight_with("corporate_action", index, supported_if=name)
+        report = pf.audit_transaction({
+            "action": "corporate_action", "investment_round": "convertible_note",
+            "investment_amount": "100000", "cap_price": "10", "discount": "0.2",
+            "next_round_price": "5", "claimed_shares": "25000",
+        })
+        assert report["allowed"] is False
+        assert report["checks_run"] == []
+        assert "no registered predicate" in report["blocks"][0]
+
+    @pytest.mark.parametrize(
+        "action",
+        ["pay_\u0131nvoice", "PAY_INV\u0130ICE", "pay\u200b_invoice", "\uff50\uff41\uff59_invoice", "pay-invoice", "_check_invoice_tds"],
+    )
+    def test_look_alike_action_names_do_not_resolve(self, action):
+        report = TaxPreFlight().audit_transaction({**self.VALID_INVOICE, "action": action})
+        assert report["allowed"] is False
+        assert "supported action" in report["blocks"][0]

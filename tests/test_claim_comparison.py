@@ -1609,3 +1609,45 @@ class TestPoEMKeyManagementInIndia:
         assert diag.status is VERIFIED
         res, diag = _poem(key_management_location=object(), claimed_residency="NON_RESIDENT")
         assert diag.status is VERIFIED
+
+
+class TestPoEMLocationVariants:
+    """Adversarial variants of the location text (global CLAUDE.md list)."""
+
+    @pytest.mark.parametrize("location", ["India", "INDIA", "india", "  India  ", "India\t", "\nIndia\n"])
+    def test_exact_india_forms_read_as_india(self, location):
+        res, diag = _shell(key_management_location=location, claimed_residency="RESIDENT")
+        assert diag.status is VERIFIED
+
+    @pytest.mark.parametrize(
+        "location",
+        [
+            "India\u00a0",            # no-break space
+            "\u0406ndia",             # Cyrillic I
+            "Indi\u0430",             # Cyrillic a
+            "In\u200bdia",            # zero-width space
+            "\uff29\uff4e\uff44\uff49\uff41",  # full-width (NFKC folds to India)
+            "in", "IN ", "IND", "356",
+            "Republic of India", "India.", "india-in", "Indiaa", "Indai",
+            "Chennai", "Madras", "Kolkata", "Calcutta", "Mumbai", "Bombay",
+            "", "   ", "x" * 100000, "India" * 20000,
+        ],
+        ids=lambda v: v[:20].encode("unicode_escape").decode() or "empty",
+    )
+    def test_everything_else_without_the_flag_fails_closed(self, location):
+        res, diag = _shell(key_management_location=location, claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert diag.status is BLOCKED
+
+    @pytest.mark.parametrize("location", ["356", "in", "IN ", "India.", "india-in", "Republic of India", "IN-MH"])
+    def test_readable_india_forms_conflict_with_flag_false(self, location):
+        res, _ = _shell(key_management_location=location, key_management_in_india=False, claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    @pytest.mark.parametrize("location", ["\u0406ndia", "In\u200bdia", "India\u00a0"])
+    def test_unreadable_text_defers_to_the_flag(self, location):
+        # Non-ASCII text cannot be read safely, so the structured flag
+        # decides; the text alone can never verify.
+        assert _shell(key_management_location=location, key_management_in_india=True, claimed_residency="RESIDENT")[1].status is VERIFIED
+        assert _shell(key_management_location=location, claimed_residency="RESIDENT")[1].status is BLOCKED

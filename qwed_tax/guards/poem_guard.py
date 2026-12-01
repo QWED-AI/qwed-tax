@@ -47,7 +47,7 @@ _RESIDENCY_CLAIMS: Dict[str, str] = {
 # mentions India in another form ("Mumbai, India", "I.N.D.I.A", "IN")
 # contradicts key_management_in_india=False and fails closed.
 _INDIA_MENTION = re.compile(r"INDIA|BHARAT")
-_INDIA_CODES = frozenset({"IN", "IND"})
+_INDIA_CODES = frozenset({"IN", "IND", "356"})  # ISO 3166-1 alpha-2, alpha-3, numeric
 
 _LOCATION_NEEDS_FLAG = (
     "Provide key_management_in_india (true or false). key_management_location is free "
@@ -282,7 +282,7 @@ class PoEMGuard:
 
         "absent" (None or blank), "invalid" (not a string), "india" (exactly
         India), "mentions_india" (India in another form: "Mumbai, India",
-        "I.N.D.I.A", the ISO codes "IN" / "IND" as a word), or "other" (any
+        "I.N.D.I.A", the ISO codes "IN" / "IND" / "356" as a word), or "other" (any
         other text, including non-ASCII text that cannot be read safely).
         """
         if location is None:
@@ -297,7 +297,7 @@ class PoEMGuard:
         if normalized == "INDIA":
             return "india"
         letters = re.sub(r"[^A-Z]", "", normalized)
-        words = set(re.split(r"[^A-Z]+", normalized))
+        words = set(re.split(r"[^A-Z0-9]+", normalized))
         if _INDIA_MENTION.search(letters) or words & _INDIA_CODES:
             return "mentions_india"
         return "other"

@@ -92,9 +92,14 @@ class TestITCCategoryVocabulary:
         assert res["audit_trace"]["outcome"] == "UNKNOWN_CATEGORY"
         assert diag.status is UNVERIFIABLE
 
-    @pytest.mark.parametrize("category", ["restaurants", "advertisement", "advertisements"])
-    def test_added_aliases(self, category):
-        assert self._check(category)[0]["audit_trace"]["outcome"] in ("BLOCKED", "ALLOWED")
+    @pytest.mark.parametrize(
+        "category, rule_id, outcome",
+        [("restaurants", "ITC_BLOCKED_17_5", "BLOCKED"), ("advertisement", "ITC_ELIGIBLE", "ALLOWED"),
+         ("advertisements", "ITC_ELIGIBLE", "ALLOWED")],
+    )
+    def test_added_aliases(self, category, rule_id, outcome):
+        trace = self._check(category)[0]["audit_trace"]
+        assert (trace["rule_id"], trace["outcome"]) == (rule_id, outcome)
 
     def test_personal_heuristic_still_blocks_unrecognised_text(self):
         res, diag = self._check("personal expense")

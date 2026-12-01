@@ -9,6 +9,13 @@ _FILING_RULES = {
     PaymentType.ATTORNEY_FEES: ("1099-MISC", Decimal("600.00")),
 }
 
+def _amount_text(amount: Decimal) -> str:
+    """The amount for a message, cut short so a huge coefficient cannot
+    flood it. str() keeps an extreme exponent compact ("-1E+999999999")."""
+    text = str(amount)
+    return text if len(text) <= 40 else text[:37] + "..."
+
+
 class Form1099Guard:
     """
     Verifies IRS 1099 Filing Requirements.
@@ -43,11 +50,25 @@ class Form1099Guard:
 
         # A negative or non-finite amount is malformed, not "below the
         # threshold": answering "no filing required" would be a guess (#66).
-        if not isinstance(amount, Decimal) or not amount.is_finite() or amount < 0:
+        # ContractorPayment does not validate assignment, so a float or other
+        # type set after construction is refused here too.
+        if not isinstance(amount, Decimal):
             return {
                 "filing_required": "UNVERIFIABLE",
                 "form": None,
-                "reason": "Payment amount must be a finite, non-negative value. Cannot verify filing requirement.",
+                "reason": (
+                    f"Payment amount must be a Decimal (got {type(amount).__name__}). "
+                    "Cannot verify filing requirement."
+                ),
+            }
+        if not amount.is_finite() or amount < 0:
+            return {
+                "filing_required": "UNVERIFIABLE",
+                "form": None,
+                "reason": (
+                    f"Payment amount must be finite and non-negative (got {_amount_text(amount)}). "
+                    "Cannot verify filing requirement."
+                ),
             }
 
         form_name, threshold = rule

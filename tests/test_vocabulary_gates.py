@@ -207,6 +207,21 @@ class TestITCNegativeAmounts:
         res = self.guard.verify_itc_eligibility("office supplies", amount, "1")
         assert res["verified"] is True
 
+    @pytest.mark.parametrize(
+        "category, rule_id",
+        [("catering", "ITC_BLOCKED_17_5"), ("food and beverage", "ITC_BLOCKED_17_5"),
+         ("personal expense", "ITC_PERSONAL_CONSUMPTION"), ("personal consumption", "ITC_PERSONAL_CONSUMPTION")],
+    )
+    @pytest.mark.parametrize("amount", ["-5", "abc", "1E-999999999", "0E-1001"], ids=lambda v: v[:12])
+    def test_blocked_category_trace_cites_the_statute_even_with_a_bad_amount(self, category, rule_id, amount):
+        # cubic: a 17(5) or personal-consumption block needs no amounts, so it
+        # is decided first and its trace cites the statute.
+        res = self.guard.verify_itc_eligibility(category, amount, "1")
+        assert res["verified"] is False
+        assert res["eligible_itc"] == "0"
+        assert res["audit_trace"]["rule_id"] == rule_id
+        assert InputCreditGuard.to_diagnostic(res).status is BLOCKED
+
     def test_negative_check_names_the_field(self):
         assert "tax_paid" in self.guard.verify_itc_eligibility("office supplies", "1000", "-1")["reason"]
         assert "amount" in self.guard.verify_itc_eligibility("office supplies", "-1", "1")["reason"]
@@ -231,6 +246,23 @@ class TestForm1099NegativeAmounts:
         # On main, -700 NEC gave a confident filing_required=False.
         res = Form1099Guard().verify_filing_requirement(self._payment(amount))
         assert res["filing_required"] == "UNVERIFIABLE"
+        # cubic: the reason names the received value.
+        assert f"(got {amount})" in res["reason"]
+
+    @pytest.mark.parametrize("amount, type_name", [(700.0, "float"), (700, "int"), ("700", "str"), (None, "NoneType")])
+    def test_non_decimal_amount_names_the_type(self, amount, type_name):
+        # ContractorPayment does not validate assignment, so a non-Decimal
+        # set after construction reaches the guard.
+        payment = self._payment("700")
+        payment.amount = amount
+        res = Form1099Guard().verify_filing_requirement(payment)
+        assert res["filing_required"] == "UNVERIFIABLE"
+        assert f"must be a Decimal (got {type_name})" in res["reason"]
+
+    def test_long_negative_amount_is_cut_short_in_the_reason(self):
+        res = Form1099Guard().verify_filing_requirement(self._payment("-" + "9" * 5000))
+        assert res["filing_required"] == "UNVERIFIABLE"
+        assert len(res["reason"]) < 200
 
     @pytest.mark.parametrize("amount", ["NaN", "Infinity", "-Infinity"])
     def test_non_finite_amount_is_unverifiable(self, amount):

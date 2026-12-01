@@ -118,6 +118,13 @@ class InputCreditGuard:
         # are malformed too.
         if canonical is None and not is_personal:
             return self._unknown_category(expense_category)
+        # Section 17(5) and personal-consumption blocks need no amounts, so
+        # they are decided next and their trace cites the statute even when
+        # an amount is also invalid. Only gift and eligible categories depend
+        # on the amounts.
+        category_block = self._category_block(normalized_cat, is_personal, expense_category)
+        if category_block is not None:
+            return category_block
         amounts, amount_error = self._validated_amounts(amount, tax_paid)
         if amount_error is not None:
             return amount_error
@@ -150,6 +157,26 @@ class InputCreditGuard:
                 ),
             }
 
+        if normalized_cat not in _ELIGIBLE_CATEGORIES:
+            # Defensive: every recognised category is handled above.
+            return self._unknown_category(expense_category)
+
+        return {
+            "verified": True,
+            "eligible_itc": decimal_text(parsed_tax_paid),
+            "note": "Expense is in an eligible category for Input Tax Credit.",
+            "audit_trace": build_trace(
+                ITC_ELIGIBLE,
+                "ALLOWED",
+                {"expense_category": normalized_cat, "category_match": "eligible_category"},
+            ),
+        }
+
+    def _category_block(
+        self, normalized_cat: str, is_personal: bool, expense_category: Any
+    ) -> Optional[Dict[str, Any]]:
+        """A BLOCKED result for a Section 17(5) or personal-consumption
+        category, or None for a category whose outcome depends on amounts."""
         # Blocked categories
         if normalized_cat in self.blocked_categories:
             return {
@@ -177,21 +204,7 @@ class InputCreditGuard:
                     {"expense_category": normalized_cat},
                 ),
             }
-
-        if normalized_cat not in _ELIGIBLE_CATEGORIES:
-            # Defensive: every recognised category is handled above.
-            return self._unknown_category(expense_category)
-
-        return {
-            "verified": True,
-            "eligible_itc": decimal_text(parsed_tax_paid),
-            "note": "Expense is in an eligible category for Input Tax Credit.",
-            "audit_trace": build_trace(
-                ITC_ELIGIBLE,
-                "ALLOWED",
-                {"expense_category": normalized_cat, "category_match": "eligible_category"},
-            ),
-        }
+        return None
 
     @staticmethod
     def _validated_amounts(

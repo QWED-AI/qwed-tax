@@ -140,7 +140,7 @@ If a feature requires live data sync, classification-corpus maintenance, or fili
     *   **TCS**: Applies 20% Tax Collected at Source on generic investments/tours.
 5.  **Accounts Payable Guards**:
     *   **InputCreditGuard**: Blocks ITC on 'Blocked List' (Sec 17(5)) like Food/Motor Vehicles.
-    *   **TDSGuard**: Verifies a `claimed_deduction` against the withholding tax (1% vs 10%) due on Contractor/Professional payments.
+    *   **TDSGuard**: Verifies a `claimed_deduction` against the TDS due on contractor (194C), professional-fee (194J) and commission (194H) payments, using the FY 2025-26 rates and thresholds. 194C applies both its tests: a single payment above ₹30,000, or a yearly aggregate above ₹1,00,000. When an aggregate threshold is first crossed with earlier payments (a catch-up deduction is due), and for rent under 194I (a monthly test), the result is unverifiable rather than a partial deduction.
 
 ## 🔒 Zero-Data Leakage
 Unlike cloud APIs (Avalara/Vertex), `qwed-tax` runs **100% Locally**.

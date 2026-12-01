@@ -85,12 +85,12 @@ class TestTDSAuditTrace:
 
     def test_deduction_required_emits_section_trace(self):
         # Professional fees -> Sec 194J, threshold crossed.
-        res = self.guard.calculate_deduction("PROFESSIONAL_FEES", 50000, 0)
+        res = self.guard.calculate_deduction("PROFESSIONAL_FEES", 60000, 0)
         assert res["audit_trace"]["rule_id"] == "TDS_194J"
         assert res["audit_trace"]["statute"] == "Income Tax Act, Section 194J"
         assert res["audit_trace"]["outcome"] == "DEDUCTION_REQUIRED"
         # Legacy keys preserved (additive-only contract).
-        assert res["deduction"] == "5000.00"
+        assert res["deduction"] == "6000.00"
         assert res["section"] == "PROFESSIONAL_FEES"
 
     def test_below_threshold_emits_trace(self):

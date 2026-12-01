@@ -18,20 +18,43 @@ from qwed_tax.numeric import (
     within_exact_range,
 )
 
+# TDS rules for FY 2025-26: Finance Act 2025 thresholds, in force from
+# 1 April 2025. Section 194H's 2% rate applies from 1 October 2024 (Finance
+# (No. 2) Act 2024). Thresholds are "exceeds" (>), as the Act words them.
+TDS_TABLE = "FY 2025-26"
+TDS_TABLE_EFFECTIVE_FROM = "2025-04-01"
+
 class TDSGuard:
     """
     Guard for Tax Deducted at Source (TDS) / Withholding Tax.
     Enforces deduction rates based on service type and thresholds.
     """
+
+    # Outcomes where the inputs cannot establish the deduction (#73): neither
+    # verified nor a wrong claim.
+    _UNVERIFIABLE_OUTCOMES: frozenset[str] = frozenset({"CATCH_UP_REQUIRED", "MONTHLY_TEST_UNSUPPORTED"})
+
     def __init__(self):
-        # 2025 TDS Thresholds & Rates (Simplified based on India Income Tax Act)
-        # Rates are strict Decimal to avoid float errors
+        # Rates are strict Decimal to avoid float errors.
         self.tds_rules = {
-            "PROFESSIONAL_FEES": {"threshold": Decimal("30000"), "rate": Decimal("0.10"), "rule": TDS_194J},
-            "CONTRACTOR_INDIVIDUAL": {"threshold": Decimal("30000"), "rate": Decimal("0.01"), "rule": TDS_194C},
-            "CONTRACTOR_FIRM": {"threshold": Decimal("30000"), "rate": Decimal("0.02"), "rule": TDS_194C},
-            "COMMISSION": {"threshold": Decimal("15000"), "rate": Decimal("0.05"), "rule": TDS_194H},
-            "RENT_LAND": {"threshold": Decimal("240000"), "rate": Decimal("0.10"), "rule": TDS_194I},
+            # 194J: aggregate in the financial year above 50,000.
+            "PROFESSIONAL_FEES": {"rule": TDS_194J, "rate": Decimal("0.10"), "aggregate_threshold": Decimal("50000")},
+            # 194C: a single payment above 30,000, or an aggregate in the
+            # financial year above 1,00,000.
+            "CONTRACTOR_INDIVIDUAL": {
+                "rule": TDS_194C, "rate": Decimal("0.01"),
+                "single_threshold": Decimal("30000"), "aggregate_threshold": Decimal("100000"),
+            },
+            "CONTRACTOR_FIRM": {
+                "rule": TDS_194C, "rate": Decimal("0.02"),
+                "single_threshold": Decimal("30000"), "aggregate_threshold": Decimal("100000"),
+            },
+            # 194H: aggregate in the financial year above 20,000, at 2%.
+            "COMMISSION": {"rule": TDS_194H, "rate": Decimal("0.02"), "aggregate_threshold": Decimal("20000")},
+            # 194I: above 50,000 per month or part of a month. Invoice and
+            # year-to-date amounts cannot express a monthly test, so rent is
+            # UNVERIFIABLE until the input model supports it.
+            "RENT_LAND": {"rule": TDS_194I, "rate": Decimal("0.10"), "monthly_threshold": Decimal("50000")},
         }
 
     @staticmethod
@@ -55,6 +78,61 @@ class TDSGuard:
                 return f"{name} is out of the supported range."
         return None
 
+    @staticmethod
+    def _outcome(rule: Dict[str, Any], inv_amt: Decimal, ytd_amt: Decimal, aggregate: Decimal) -> str:
+        """Which deduction applies to this invoice under the rule (#73)."""
+        if "monthly_threshold" in rule:
+            return "MONTHLY_TEST_UNSUPPORTED"
+        aggregate_threshold = rule["aggregate_threshold"]
+        if aggregate > aggregate_threshold:
+            if ytd_amt > aggregate_threshold or ytd_amt == 0:
+                # Crossed earlier in the year, or this invoice is the whole
+                # aggregate: TDS is due on this invoice.
+                return "DEDUCTION_REQUIRED"
+            # First crossing with earlier payments: TDS is also due on those,
+            # and what was deducted from them is not known.
+            return "CATCH_UP_REQUIRED"
+        single_threshold = rule.get("single_threshold")
+        if single_threshold is not None and inv_amt > single_threshold:
+            return "DEDUCTION_REQUIRED"
+        return "BELOW_THRESHOLD"
+
+    @staticmethod
+    def _trace_inputs(rule_key: str, rule: Dict[str, Any], inv_amt: Decimal, ytd_amt: Decimal, aggregate: Decimal) -> Dict[str, Any]:
+        """Decision inputs for the audit trace, including the applied
+        thresholds, rate, table year and effective date (#73)."""
+        inputs: Dict[str, Any] = {
+            "service_type": rule_key,
+            "invoice_amount": decimal_evidence(inv_amt),
+            "ytd_payment": decimal_evidence(ytd_amt),
+            "total_exposure": decimal_text(aggregate),
+            "rate": decimal_evidence(rule["rate"]),
+            "table": TDS_TABLE,
+            "effective_from": TDS_TABLE_EFFECTIVE_FROM,
+        }
+        for key, label in (
+            ("aggregate_threshold", "aggregate_threshold"),
+            ("single_threshold", "single_payment_threshold"),
+            ("monthly_threshold", "monthly_threshold"),
+        ):
+            if key in rule:
+                inputs[label] = decimal_evidence(rule[key])
+        return inputs
+
+    @staticmethod
+    def _unverifiable_message(outcome: str, rule: Dict[str, Any], ytd_amt: Decimal) -> str:
+        if outcome == "CATCH_UP_REQUIRED":
+            return (
+                f"The financial-year aggregate first exceeds {decimal_text(rule['aggregate_threshold'])} "
+                f"with this invoice, so TDS is also due on the earlier payments of {decimal_text(ytd_amt)}. "
+                "What was already deducted from them is not known, so the deduction cannot be verified."
+            )
+        return (
+            f"Section 194I applies a threshold of {decimal_text(rule['monthly_threshold'])} per month or "
+            f"part of a month ({TDS_TABLE}). Invoice and year-to-date amounts cannot apply a monthly test, "
+            "so the rent deduction cannot be verified."
+        )
+
     def calculate_deduction(
         self,
         service_type: str,
@@ -70,6 +148,11 @@ class TDSGuard:
         the result carries the computed deduction with computed_only=True and
         verified=False: a value the guard computed itself is not a verified
         claim (#18, #75).
+
+        Rules are the FY 2025-26 ones (#73). When the year's aggregate is
+        first crossed with earlier payments (a catch-up deduction is due on
+        them), and for 194I rent (a monthly test), the result is
+        UNVERIFIABLE: the guard never verifies a partial deduction.
         """
         rule_key = self._rule_key(service_type)
         rule = self.tds_rules.get(rule_key) if rule_key else None
@@ -91,27 +174,26 @@ class TDSGuard:
         if amount_error is not None:
             return {"verified": False, "error": amount_error}
 
-        threshold = rule["threshold"]
-        # Logic: If total YTD exposure (including current invoice) crosses threshold, deduct TDS.
-        # Usually TDS is on the entire amount once threshold is crossed, but for simplicity here
-        # we apply to current invoice. In rigorous systems, we'd catch up previous undeducted too.
         try:
             with exact_arithmetic():
                 total_exposure = inv_amt + ytd_amt
-                deduction_required = total_exposure > threshold
-                if deduction_required:
+            outcome = self._outcome(rule, inv_amt, ytd_amt, total_exposure)
+            if outcome == "DEDUCTION_REQUIRED":
+                with exact_arithmetic():
                     deduction = inv_amt * rule["rate"]
                     net_payable = inv_amt - deduction
         except ValueError:
             return {"verified": False, "error": INEXACT_ARITHMETIC_MESSAGE}
 
-        trace_inputs: Dict[str, Any] = {
-            "service_type": rule_key,
-            "total_exposure": decimal_text(total_exposure),
-            "threshold": decimal_text(threshold),
-        }
-        if deduction_required:
-            outcome = "DEDUCTION_REQUIRED"
+        trace_inputs = self._trace_inputs(rule_key, rule, inv_amt, ytd_amt, total_exposure)
+        if outcome in self._UNVERIFIABLE_OUTCOMES:
+            return {
+                "verified": False,
+                "error": self._unverifiable_message(outcome, rule, ytd_amt),
+                "audit_trace": build_trace(rule["rule"], outcome, trace_inputs),
+            }
+
+        if outcome == "DEDUCTION_REQUIRED":
             result: Dict[str, Any] = {
                 "deduction": decimal_text(deduction),
                 "net_payable": decimal_text(net_payable),
@@ -120,14 +202,23 @@ class TDSGuard:
                 "section": service_type,
             }
         else:
-            outcome = "BELOW_THRESHOLD"
             deduction = Decimal("0")
             result = {
                 "deduction": "0",
                 "net_payable": decimal_text(inv_amt),
             }
         trace_inputs["deduction"] = decimal_evidence(deduction)
+        return self._apply_claim(result, rule, outcome, trace_inputs, deduction, claimed_deduction)
 
+    @staticmethod
+    def _apply_claim(
+        result: Dict[str, Any],
+        rule: Dict[str, Any],
+        outcome: str,
+        trace_inputs: Dict[str, Any],
+        deduction: Decimal,
+        claimed_deduction: Optional[Any],
+    ) -> Dict[str, Any]:
         if claimed_deduction is None:
             result.update(
                 verified=False,
@@ -197,6 +288,17 @@ class TDSGuard:
                     "audit_trace": audit_trace,
                     "deduction": result.get("deduction"),
                     "net_payable": result.get("net_payable"),
+                },
+            )
+
+        outcome = audit_trace.get("outcome") if isinstance(audit_trace, dict) else None
+        if result.get("verified") is not True and outcome in TDSGuard._UNVERIFIABLE_OUTCOMES:
+            return TaxDiagnosticResult.unverifiable(
+                agent_message="Tax deduction cannot be verified from the inputs given.",
+                developer_fields={
+                    "constraint_id": trace_constraint_id(audit_trace, "TDS_UNKNOWN"),
+                    "audit_trace": audit_trace,
+                    "error": result.get("error"),
                 },
             )
 

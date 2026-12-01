@@ -221,7 +221,7 @@ class TestTDSGuardMigration:
         self.guard = TDSGuard()
 
     def test_deduction_required_to_diagnostic(self):
-        result = self.guard.calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction="5000")
+        result = self.guard.calculate_deduction("PROFESSIONAL_FEES", "50000", "60000", claimed_deduction="5000")
         diag = TDSGuard.to_diagnostic(result)
         assert diag.status is TaxDiagnosticStatus.VERIFIED
         assert diag.proof_ref is not None

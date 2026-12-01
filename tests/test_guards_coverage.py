@@ -653,7 +653,7 @@ class TestTaxPreFlightAudit:
                 "action": "pay_invoice",
                 "service_type": "professional_fees",
                 "amount": 50000,
-                "ytd_payment": 0,
+                "ytd_payment": 60000,
                 "claimed_deduction": "5000.00",
             }
         )
@@ -669,7 +669,7 @@ class TestTaxPreFlightAudit:
                 "action": "pay_invoice",
                 "service_type": "professional_fees",
                 "amount": 50000,
-                "ytd_payment": 0,
+                "ytd_payment": 60000,
                 "claimed_deduction": "0",
             }
         )

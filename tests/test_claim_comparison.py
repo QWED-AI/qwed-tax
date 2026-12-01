@@ -125,7 +125,7 @@ class TestClaimMagnitude:
         parse_claimed_amount(claim, "claim")
 
     def test_tds_rejects_huge_exponent_claim_quickly(self):
-        res = TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction=Decimal("1E+999999999"))
+        res = TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "60000", claimed_deduction=Decimal("1E+999999999"))
         assert res["verified"] is False
         assert res["error"] == invalid_amount_claim_message("claimed_deduction")
 
@@ -153,7 +153,7 @@ class TestClaimSubclasses:
         assert res["verified"] is False
 
     def test_tds_subclass_claim_is_not_verified(self):
-        res = TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction=_AlwaysEqual("1"))
+        res = TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "60000", claimed_deduction=_AlwaysEqual("1"))
         assert res["verified"] is False
 
     def test_preflight_subclass_claim_blocks(self):
@@ -172,7 +172,7 @@ class TestClaimSubclasses:
             __hash__ = int.__hash__
 
         assert parse_claimed_amount(Weird(7), "claim") == Decimal(7)
-        assert TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction=Weird(7))["verified"] is False
+        assert TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "60000", claimed_deduction=Weird(7))["verified"] is False
 
     @pytest.mark.parametrize(
         "claim", [10**100000, -(10**100000), 10**1000], ids=["1e100000", "minus-1e100000", "1e1000"]
@@ -217,7 +217,7 @@ class TestCanonicalEvidence:
     def test_tds_claim_spelling_does_not_change_proof(self):
         refs = {
             TDSGuard.to_diagnostic(
-                TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction=claim)
+                TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "60000", claimed_deduction=claim)
             ).proof_ref
             for claim in ("5000", "5000.00", Decimal("5E+3"))
         }
@@ -254,12 +254,12 @@ class TestToDiagnosticRejectsEditedResults:
     (in the result or in the hashed trace) never maps to VERIFIED."""
 
     def test_tds_edited_claim(self):
-        res = dict(TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction="5000"))
+        res = dict(TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "60000", claimed_deduction="5000"))
         res["claimed_deduction"] = "1"
         assert TDSGuard.to_diagnostic(res).status is BLOCKED
 
     def test_tds_edited_trace_claim(self):
-        res = dict(TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction="5000"))
+        res = dict(TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "60000", claimed_deduction="5000"))
         res["audit_trace"] = {**res["audit_trace"], "inputs": {**res["audit_trace"]["inputs"], "claimed_deduction": "1"}}
         assert TDSGuard.to_diagnostic(res).status is BLOCKED
 
@@ -287,7 +287,7 @@ class TestToDiagnosticRejectsEditedResults:
         assert ValuationGuard.to_diagnostic(res).status is BLOCKED
 
     def test_tds_float_claim_in_result_does_not_pass(self):
-        res = dict(TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction="5000"))
+        res = dict(TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "60000", claimed_deduction="5000"))
         res["claimed_deduction"] = 5000.0
         assert TDSGuard.to_diagnostic(res).status is BLOCKED
 
@@ -307,7 +307,7 @@ class TestToDiagnosticRejectsMalformedResults:
     """Hand-built results fail closed and never raise (CodeAnt, CodeRabbit)."""
 
     def _tds(self):
-        return dict(TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction="5000"))
+        return dict(TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "60000", claimed_deduction="5000"))
 
     def _val(self):
         return dict(ValuationGuard().verify_conversion("100000", "10", "0.2", "5", claimed_shares="25000"))
@@ -403,7 +403,7 @@ class TestTDSClaim:
         self.guard = TDSGuard()
 
     def _diag(self, **kwargs):
-        res = self.guard.calculate_deduction("PROFESSIONAL_FEES", "50000", "0", **kwargs)
+        res = self.guard.calculate_deduction("PROFESSIONAL_FEES", "50000", "60000", **kwargs)
         return res, TDSGuard.to_diagnostic(res)
 
     def test_no_claim_is_computed_only_and_unverifiable(self):
@@ -444,16 +444,19 @@ class TestTDSClaim:
         assert self.guard.calculate_deduction("PROFESSIONAL_FEES", "30000", "0", claimed_deduction="3000")["verified"] is False
 
     def test_no_rounding_tolerance_on_fractional_deduction(self):
-        # 30000.01 * 10% = 3000.001; the guard does not model TDS rounding.
-        assert self.guard.calculate_deduction("PROFESSIONAL_FEES", "30000.01", "0", claimed_deduction="3000.001")["verified"] is True
-        assert self.guard.calculate_deduction("PROFESSIONAL_FEES", "30000.01", "0", claimed_deduction="3000.00")["verified"] is False
+        # 50000.01 * 10% = 5000.001; the guard does not model TDS rounding.
+        assert self.guard.calculate_deduction("PROFESSIONAL_FEES", "50000.01", "0", claimed_deduction="5000.001")["verified"] is True
+        assert self.guard.calculate_deduction("PROFESSIONAL_FEES", "50000.01", "0", claimed_deduction="5000.00")["verified"] is False
 
     def test_threshold_sum_is_exact(self):
-        # On main, 30000 + 1E-28 rounded to 30000 (28-digit context): no
-        # deduction, labelled VERIFIED. The exposure is above the threshold.
-        res = self.guard.calculate_deduction("PROFESSIONAL_FEES", "30000", "1E-28", claimed_deduction="0")
+        # On main, threshold + 1E-28 rounded down to the threshold (28-digit
+        # context): no deduction, labelled VERIFIED. The exact exposure is
+        # above the threshold.
+        res = self.guard.calculate_deduction("PROFESSIONAL_FEES", "50000", "1E-28", claimed_deduction="0")
         assert res["verified"] is False
-        assert res["audit_trace"]["outcome"] == "DEDUCTION_REQUIRED"
+        # The exact sum exceeds the threshold for the first time with an
+        # earlier payment, so a catch-up deduction is due (#73).
+        assert res["audit_trace"]["outcome"] == "CATCH_UP_REQUIRED"
 
     def test_inputs_beyond_exact_precision_fail_closed(self):
         res = self.guard.calculate_deduction("PROFESSIONAL_FEES", "9" * 1001, "0", claimed_deduction="0")
@@ -497,7 +500,7 @@ class TestTDSClaim:
         assert "No TDS rule configured" in res["error"]
 
     def test_legacy_verified_dict_without_claim_is_not_verified(self):
-        res = self.guard.calculate_deduction("PROFESSIONAL_FEES", "50000", "0")
+        res = self.guard.calculate_deduction("PROFESSIONAL_FEES", "50000", "60000")
         legacy = {k: v for k, v in res.items() if k not in ("computed_only", "error")}
         legacy["verified"] = True
         diag = TDSGuard.to_diagnostic(legacy)
@@ -505,9 +508,9 @@ class TestTDSClaim:
         assert diag.proof_ref is None
 
     def test_guard_holds_no_state_between_calls(self):
-        self.guard.calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction="5000")
+        self.guard.calculate_deduction("PROFESSIONAL_FEES", "50000", "60000", claimed_deduction="5000")
         assert TDSGuard.to_diagnostic(
-            self.guard.calculate_deduction("PROFESSIONAL_FEES", "50000", "0")
+            self.guard.calculate_deduction("PROFESSIONAL_FEES", "50000", "60000")
         ).status is UNVERIFIABLE
 
 
@@ -1205,10 +1208,10 @@ class TestPreFlightClaims:
 
     def _audit_with_tds_result(self, monkeypatch, tds_result):
         monkeypatch.setattr(self.pf.withholding, "calculate_deduction", lambda *a, **k: tds_result)
-        return self.pf.audit_transaction({**self.INVOICE, "amount": "50000", "claimed_deduction": "5000"})
+        return self.pf.audit_transaction({**self.INVOICE, "amount": "50000", "ytd_payment": "60000", "claimed_deduction": "5000"})
 
     def _real_tds(self, **kwargs):
-        return TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", **kwargs)
+        return TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "60000", **kwargs)
 
     def test_admission_matching_claim_is_verified_with_proof_and_allowed(self):
         tds = self._real_tds(claimed_deduction="5000")
@@ -1266,10 +1269,10 @@ class TestPreFlightClaims:
         assert report["allowed"] is False
 
     def test_pay_invoice_preflight_and_diagnostic_agree(self):
-        intent = {**self.INVOICE, "amount": "50000", "claimed_deduction": "5000"}
+        intent = {**self.INVOICE, "amount": "50000", "ytd_payment": "60000", "claimed_deduction": "5000"}
         report = self.pf.audit_transaction(intent)
         diag = TDSGuard.to_diagnostic(
-            TDSGuard().calculate_deduction("professional_fees", "50000", "0", claimed_deduction="5000")
+            TDSGuard().calculate_deduction("professional_fees", "50000", "60000", claimed_deduction="5000")
         )
         assert report["allowed"] is True
         assert diag.status is VERIFIED
@@ -1285,7 +1288,7 @@ class TestPreFlightDispatch:
         "action": "pay_invoice",
         "service_type": "professional_fees",
         "amount": "50000",
-        "ytd_payment": "0",
+        "ytd_payment": "60000",
         "claimed_deduction": "5000",
     }
 
@@ -1349,3 +1352,127 @@ class TestPreFlightDispatch:
         report = TaxPreFlight().audit_transaction({**self.VALID_INVOICE, "action": action})
         assert report["allowed"] is False
         assert "supported action" in report["blocks"][0]
+
+
+# ---------------------------------------------------------------------------
+# TDS rules for FY 2025-26 and 194C's two tests (#73)
+# ---------------------------------------------------------------------------
+
+
+class TestTDSRulesFY2025_26:
+    def setup_method(self):
+        self.guard = TDSGuard()
+
+    def _check(self, service, invoice, ytd, claim=None):
+        kwargs = {} if claim is None else {"claimed_deduction": claim}
+        res = self.guard.calculate_deduction(service, invoice, ytd, **kwargs)
+        return res, TDSGuard.to_diagnostic(res)
+
+    # --- 194C: single payment above 30,000, or aggregate above 1,00,000 ---
+
+    @pytest.mark.parametrize(
+        "invoice, ytd",
+        [("20000", "15000"), ("30000", "0"), ("30000", "70000"), ("1", "99999")],
+    )
+    def test_194c_below_both_tests_owes_no_tds(self, invoice, ytd):
+        # The #73 reproduction: 20,000 with 15,000 earlier owed TDS on main.
+        res, diag = self._check("CONTRACTOR_INDIVIDUAL", invoice, ytd, claim="0")
+        assert res["audit_trace"]["outcome"] == "BELOW_THRESHOLD"
+        assert diag.status is VERIFIED
+
+    @pytest.mark.parametrize(
+        "service, invoice, ytd, deduction",
+        [
+            ("CONTRACTOR_INDIVIDUAL", "35000", "0", "350"),
+            ("CONTRACTOR_INDIVIDUAL", "30000.01", "0", "300.0001"),
+            ("CONTRACTOR_FIRM", "35000", "0", "700"),
+            ("CONTRACTOR_INDIVIDUAL", "35000", "50000", "350"),
+        ],
+    )
+    def test_194c_single_payment_above_30000_owes_tds_on_it(self, service, invoice, ytd, deduction):
+        res, diag = self._check(service, invoice, ytd, claim=deduction)
+        assert res["audit_trace"]["outcome"] == "DEDUCTION_REQUIRED"
+        assert diag.status is VERIFIED
+
+    @pytest.mark.parametrize("invoice, ytd", [("20000", "85000"), ("40000", "70000"), ("1", "100000")])
+    def test_194c_first_aggregate_crossing_with_earlier_payments_is_unverifiable(self, invoice, ytd):
+        # The #73 reproduction: main deducted on this invoice only (200),
+        # but TDS is also due on the earlier payments.
+        res, diag = self._check("CONTRACTOR_INDIVIDUAL", invoice, ytd, claim="200")
+        assert res["verified"] is False
+        assert res["audit_trace"]["outcome"] == "CATCH_UP_REQUIRED"
+        assert "earlier payments" in res["error"]
+        assert diag.status is UNVERIFIABLE
+        assert diag.proof_ref is None
+
+    def test_194c_aggregate_crossed_earlier_owes_tds_on_this_invoice(self):
+        res, diag = self._check("CONTRACTOR_INDIVIDUAL", "20000", "105000", claim="200")
+        assert res["audit_trace"]["outcome"] == "DEDUCTION_REQUIRED"
+        assert diag.status is VERIFIED
+
+    def test_194c_first_payment_above_aggregate_owes_tds_on_it(self):
+        res, diag = self._check("CONTRACTOR_INDIVIDUAL", "150000", "0", claim="1500")
+        assert diag.status is VERIFIED
+
+    # --- 194J, 194H: FY 2025-26 thresholds and rate ---
+
+    @pytest.mark.parametrize(
+        "service, invoice, outcome, deduction",
+        [
+            ("PROFESSIONAL_FEES", "40000", "BELOW_THRESHOLD", "0"),
+            ("PROFESSIONAL_FEES", "50000", "BELOW_THRESHOLD", "0"),
+            ("PROFESSIONAL_FEES", "60000", "DEDUCTION_REQUIRED", "6000"),
+            ("COMMISSION", "16000", "BELOW_THRESHOLD", "0"),
+            ("COMMISSION", "20000", "BELOW_THRESHOLD", "0"),
+            ("COMMISSION", "25000", "DEDUCTION_REQUIRED", "500"),
+        ],
+    )
+    def test_194j_and_194h_fy_2025_26_values(self, service, invoice, outcome, deduction):
+        # Main used 30,000 for 194J, and 15,000 at 5% for 194H.
+        res, diag = self._check(service, invoice, "0", claim=deduction)
+        assert res["audit_trace"]["outcome"] == outcome
+        assert diag.status is VERIFIED
+
+    def test_194h_old_5_percent_claim_is_a_mismatch(self):
+        res, _ = self._check("COMMISSION", "25000", "0", claim="1250")
+        assert res["verified"] is False
+        assert "TDS mismatch" in res["error"]
+
+    def test_194j_first_crossing_with_earlier_payments_is_unverifiable(self):
+        res, diag = self._check("PROFESSIONAL_FEES", "30000", "30000", claim="3000")
+        assert res["audit_trace"]["outcome"] == "CATCH_UP_REQUIRED"
+        assert diag.status is UNVERIFIABLE
+
+    # --- 194I: per-month threshold the inputs cannot express ---
+
+    @pytest.mark.parametrize("invoice, ytd, claim", [("40000", "0", "0"), ("60000", "0", "6000"), ("60000", "600000", "6000"), ("40000", "0", None)])
+    def test_194i_rent_is_unverifiable(self, invoice, ytd, claim):
+        res, diag = self._check("RENT_LAND", invoice, ytd, claim=claim)
+        assert res["verified"] is False
+        assert res["audit_trace"]["outcome"] == "MONTHLY_TEST_UNSUPPORTED"
+        assert "per month" in res["error"]
+        assert diag.status is UNVERIFIABLE
+
+    # --- audit trace and preflight ---
+
+    def test_trace_records_applied_thresholds_rate_and_table(self):
+        inputs = self._check("CONTRACTOR_FIRM", "35000", "0", claim="700")[0]["audit_trace"]["inputs"]
+        assert inputs["single_payment_threshold"] == "30000"
+        assert inputs["aggregate_threshold"] == "100000"
+        assert inputs["rate"] == "0.02"
+        assert inputs["table"] == "FY 2025-26"
+        assert inputs["effective_from"] == "2025-04-01"
+        rent = self._check("RENT_LAND", "60000", "0")[0]["audit_trace"]["inputs"]
+        assert rent["monthly_threshold"] == "50000"
+
+    @pytest.mark.parametrize(
+        "service, amount, ytd, claim",
+        [("contractor_individual", "20000", "85000", "200"), ("rent_land", "60000", "0", "6000")],
+    )
+    def test_preflight_blocks_unverifiable_tds(self, service, amount, ytd, claim):
+        report = TaxPreFlight().audit_transaction({
+            "action": "pay_invoice", "service_type": service, "amount": amount,
+            "ytd_payment": ytd, "claimed_deduction": claim,
+        })
+        assert report["allowed"] is False
+        assert report["checks_run"] == ["invoice_tds"]

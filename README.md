@@ -137,7 +137,7 @@ If a feature requires live data sync, classification-corpus maintenance, or fili
 4.  **RemittanceGuard (FEMA)**:
     *   **LRS Limit**: Enforces $250,000 annual limit per PAN.
     *   **Prohibited**: Blocks gambling, betting, lottery, racing, sweepstakes, margin trading and similar purposes (FEMA Schedule I and LRS), matched as whole words or phrases.
-    *   **Purpose codes**: `verify_lrs_limit` verifies only a recognised purpose: `education`, `medical_treatment`, `travel`, `business_travel`, `tour_package`, `gift`, `donation`, `maintenance_of_relatives`, `emigration`, `employment`, `investment` or `property_purchase` (case, spaces, hyphens and a few listed aliases are accepted). Any other text, including a free-text description, fails closed as `UNKNOWN_PURPOSE` (UNVERIFIABLE).
+    *   **Purpose codes**: `verify_lrs_limit` verifies only a recognised purpose: `education`, `medical_treatment`, `travel`, `business_travel`, `tour_package`, `gift`, `donation`, `maintenance_of_relatives`, `emigration`, `employment`, `investment` or `property_purchase` (case, spaces, hyphens and a few listed aliases are accepted). The prohibited screen runs first, on any text: a purpose that names a prohibited one (for example `lottery tickets`, or `education and lottery`) is `PROHIBITED` (BLOCKED). Any other unrecognised text, including a free-text description, fails closed as `UNKNOWN_PURPOSE` (UNVERIFIABLE).
     *   **TCS**: Applies 20% Tax Collected at Source on generic investments/tours.
 5.  **Accounts Payable Guards**:
     *   **InputCreditGuard**: Blocks ITC on 'Blocked List' (Sec 17(5)) like Food/Motor Vehicles.

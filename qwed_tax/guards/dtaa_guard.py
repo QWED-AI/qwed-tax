@@ -78,29 +78,45 @@ class DTAAGuard:
             ("foreign_tax_paid", foreign_tax_paid),
             ("home_tax_rate", home_tax_rate),
         ):
-            parsed, reason = parse_decimal_field(raw, name)
-            if reason is None and not within_exact_range(parsed):
-                # Outputs are fixed-point, so a tiny or huge exponent would
-                # expand to gigabytes.
-                reason = f"{name} is out of the supported range."
+            parsed, reason = DTAAGuard._parse_field(raw, name)
             if reason is not None:
                 return {}, reason
             values[name] = parsed
         for name in ("foreign_income", "foreign_tax_paid", "home_tax_rate"):
             if values[name] < 0:
                 return {}, f"{name} must be a non-negative numeric value."
+        if values["home_tax_rate"] > PERCENT_BASE:
+            return {}, "home_tax_rate must not exceed 100."
 
         values["foreign_tax_limit_rate"] = None
         if foreign_tax_limit_rate is not None:
-            parsed, reason = parse_decimal_field(foreign_tax_limit_rate, "foreign_tax_limit_rate")
-            if reason is None and not within_exact_range(parsed):
-                reason = "foreign_tax_limit_rate is out of the supported range."
+            parsed, reason = DTAAGuard._parse_rate(foreign_tax_limit_rate, "foreign_tax_limit_rate")
             if reason is not None:
                 return {}, reason
-            if parsed < 0:
-                return {}, "foreign_tax_limit_rate must be a non-negative numeric value."
             values["foreign_tax_limit_rate"] = parsed
         return values, None
+
+    @staticmethod
+    def _parse_field(raw: Any, name: str) -> Tuple[Optional[Decimal], Optional[str]]:
+        """Parse one amount; outputs are fixed-point, so a tiny or huge
+        exponent outside the exact range is rejected (it would expand to
+        gigabytes)."""
+        parsed, reason = parse_decimal_field(raw, name)
+        if reason is None and not within_exact_range(parsed):
+            reason = f"{name} is out of the supported range."
+        return parsed, reason
+
+    @staticmethod
+    def _parse_rate(raw: Any, name: str) -> Tuple[Optional[Decimal], Optional[str]]:
+        """Parse a percentage between 0 and 100."""
+        parsed, reason = DTAAGuard._parse_field(raw, name)
+        if reason is not None:
+            return None, reason
+        if parsed < 0:
+            return None, f"{name} must be a non-negative numeric value."
+        if parsed > PERCENT_BASE:
+            return None, f"{name} must not exceed 100."
+        return parsed, None
 
     @staticmethod
     def _compute_credit(values: Dict[str, Optional[Decimal]]) -> Dict[str, Optional[Decimal]]:

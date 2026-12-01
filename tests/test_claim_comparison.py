@@ -130,6 +130,58 @@ class TestClaimMagnitude:
         assert res["error"] == invalid_amount_claim_message("claimed_deduction")
 
 
+class _AlwaysEqual(Decimal):
+    def __eq__(self, other):
+        return True
+
+    def __ne__(self, other):
+        return False
+
+    __hash__ = Decimal.__hash__
+
+
+class TestClaimSubclasses:
+    """A claim's own __eq__ must not decide the match (Python callers)."""
+
+    def test_decimal_subclass_is_copied_to_plain_decimal(self):
+        parsed = parse_claimed_amount(_AlwaysEqual("7"), "claim")
+        assert type(parsed) is Decimal
+        assert parsed != Decimal("150")
+
+    def test_dtaa_subclass_claim_is_not_verified(self):
+        res = DTAAGuard().verify_foreign_tax_credit("1000", "200", "30", "15", claimed_credit=_AlwaysEqual("7"))
+        assert res["verified"] is False
+
+    def test_tds_subclass_claim_is_not_verified(self):
+        res = TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction=_AlwaysEqual("1"))
+        assert res["verified"] is False
+
+    def test_preflight_subclass_claim_blocks(self):
+        report = TaxPreFlight().audit_transaction({
+            "action": "corporate_action", "investment_round": "convertible_note",
+            "investment_amount": "100000", "cap_price": "10", "discount": "0.2",
+            "next_round_price": "5", "claimed_shares": _AlwaysEqual("1"),
+        })
+        assert report["allowed"] is False
+
+    def test_int_subclass_is_read_as_plain_int(self):
+        class Weird(int):
+            def __eq__(self, other):
+                return True
+
+            __hash__ = int.__hash__
+
+        assert parse_claimed_amount(Weird(7), "claim") == Decimal(7)
+        assert TDSGuard().calculate_deduction("PROFESSIONAL_FEES", "50000", "0", claimed_deduction=Weird(7))["verified"] is False
+
+    @pytest.mark.parametrize(
+        "claim", [10**100000, -(10**100000), 10**1000], ids=["1e100000", "minus-1e100000", "1e1000"]
+    )
+    def test_huge_int_claim_is_rejected_before_conversion(self, claim):
+        with pytest.raises(ValueError):
+            parse_claimed_amount(claim, "claim")
+
+
 class TestExactQuotient:
     def test_non_terminating_is_none(self):
         assert exact_quotient(Decimal(1), Decimal(3)) is None
@@ -697,17 +749,33 @@ class TestPoEMClaim:
         under, _ = _poem(assets_total=total, assets_outside_india=str(5 * 10**30 - 1),
                          key_management_location="India", claimed_residency="RESIDENT")
         half, _ = _poem(assets_total=total, assets_outside_india=str(5 * 10**30),
-                        key_management_location="India", claimed_residency="NON_RESIDENT")
+                        key_management_location="India", claimed_residency="RESIDENT")
         assert under["metrics"]["assets_outside_ratio"] == half["metrics"]["assets_outside_ratio"] == "0.5"
         assert under["audit_trace"]["inputs"]["assets_outside_india"] != half["audit_trace"]["inputs"]["assets_outside_india"]
         assert under["verified"] is True
         assert half["verified"] is True
 
-    def test_exactly_fifty_percent_passes_aboi(self):
-        res, _ = _poem(
+    def test_exactly_fifty_percent_outside_fails_aboi(self):
+        # CBDT Circular 6 of 2017: ABOI needs less than 50% in India, so
+        # exactly 50% outside is not ABOI; with management in India the
+        # company is RESIDENT.
+        res, diag = _poem(
             assets_outside_india="50",
             employees_outside_india=5,
             payroll_outside_india="50",
+            key_management_location="India",
+            claimed_residency="RESIDENT",
+        )
+        assert res["is_aboi"] is False
+        assert res["residency"] == "RESIDENT"
+        assert diag.status is VERIFIED
+
+    def test_just_over_fifty_percent_outside_passes_aboi(self):
+        res, _ = _poem(
+            assets_outside_india="50.0001",
+            employees_outside_india=6,
+            payroll_outside_india="50.0001",
+            key_management_location="India",
             claimed_residency="NON_RESIDENT",
         )
         assert res["is_aboi"] is True
@@ -809,6 +877,23 @@ class TestDTAAClaim:
         res = self.guard.verify_foreign_tax_credit(*args, claimed_credit="150")
         assert res["verified"] is False
         assert "out of the supported range" in res["error"]
+
+    @pytest.mark.parametrize(
+        "args, message",
+        [
+            (("1000", "5000", "500"), "home_tax_rate must not exceed 100."),
+            (("1000", "200", "30", "150"), "foreign_tax_limit_rate must not exceed 100."),
+        ],
+    )
+    def test_rates_above_100_percent_fail_closed(self, args, message):
+        # On main, a 500% home rate verified a credit five times the income.
+        res = self.guard.verify_foreign_tax_credit(*args, claimed_credit="5000")
+        assert res["verified"] is False
+        assert res["error"] == message
+
+    def test_rate_of_exactly_100_percent_is_allowed(self):
+        res = self.guard.verify_foreign_tax_credit("1000", "1000", "100", claimed_credit="1000")
+        assert res["verified"] is True
 
     def test_full_credit_path_matching_claim(self):
         res = self.guard.verify_foreign_tax_credit(1000, 100, 30.0, claimed_credit="100")
@@ -1037,6 +1122,39 @@ class TestPreFlightClaims:
         report = self.pf.audit_transaction(intent)
         assert report["allowed"] is False
         assert "startup_valuation" in report["blocks"][0]
+
+    LOAN_FIELDS = {"lender_type": "COMPANY", "borrower_role": "SUBSIDIARY", "interest_rate": "9", "market_rate": "8"}
+
+    @pytest.mark.parametrize(
+        "round_name",
+        ["Convertible_Note", "convertible note", "CONVERTIBLE_NOTE", " convertible_note", "convertible-note",
+         "convertible_note ", "Convertible Notes", "convertıble_note", "ｃonvertible_note", 1, True],
+    )
+    def test_other_convertible_note_spellings_block_even_with_valid_loan(self, round_name):
+        # A spelling variant must not skip the valuation check and let the
+        # loan check allow a wrong share count.
+        intent = {**self.CORPORATE, **self.LOAN_FIELDS, "investment_round": round_name, "claimed_shares": "1"}
+        report = self.pf.audit_transaction(intent)
+        assert report["allowed"] is False
+        assert "startup_valuation" in report["checks_run"]
+
+    def test_exact_convertible_note_with_matching_claim_and_loan_allows(self):
+        intent = {**self.CORPORATE, **self.LOAN_FIELDS, "claimed_shares": "25000"}
+        report = self.pf.audit_transaction(intent)
+        assert report["allowed"] is True
+        assert sorted(report["checks_run"]) == ["corporate_loans", "startup_valuation"]
+
+    def test_other_round_names_do_not_select_valuation(self):
+        report = self.pf.audit_transaction({**self.CORPORATE, **self.LOAN_FIELDS, "investment_round": "series_a"})
+        assert report["checks_run"] == ["corporate_loans"]
+
+    def test_valuation_admission_needs_a_proof(self, monkeypatch):
+        good = ValuationGuard().verify_conversion("100000", "10", "0.2", "5", claimed_shares="25000")
+        edited = {**good, "claimed_shares": None}  # verified=True, but no claim left
+        monkeypatch.setattr(self.pf.valuation, "verify_conversion", lambda *a, **k: edited)
+        report = self.pf.audit_transaction({**self.CORPORATE, "claimed_shares": "25000"})
+        assert report["allowed"] is False
+        assert "with a proof" in report["blocks"][0]
 
     def test_corporate_action_wrong_claimed_shares_blocks(self):
         # The #75 reproduction: on main this was allowed.

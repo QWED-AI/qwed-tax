@@ -11,7 +11,9 @@ import re
 from decimal import Decimal
 from typing import Any, Mapping, Optional
 
-from qwed_tax.numeric import within_exact_range
+from qwed_tax.numeric import EXACT_DIGITS, within_exact_range
+
+_INT_CLAIM_LIMIT = 10**EXACT_DIGITS
 
 # A claimed amount in string form: ASCII digits with an optional fractional
 # part. Python's Decimal also accepts signs, exponents ("1e3"), underscores
@@ -56,11 +58,18 @@ def parse_claimed_amount(value: Any, field_name: str) -> Decimal:
             )
         parsed = Decimal(value)
     elif isinstance(value, int):
-        parsed = Decimal(value)
+        # int.__index__ reads the plain value even for an int subclass, and
+        # the bound keeps a huge int from a slow Decimal conversion.
+        as_int = int.__index__(value)
+        if not -_INT_CLAIM_LIMIT < as_int < _INT_CLAIM_LIMIT:
+            raise ValueError(f"{field_name} is out of the supported range.")
+        parsed = Decimal(as_int)
     elif isinstance(value, Decimal):
-        if not value.is_finite():
+        # Copy into a plain Decimal so a subclass cannot bring its own
+        # __eq__ / __ne__ / is_finite to the comparison.
+        parsed = Decimal(value)
+        if not parsed.is_finite():
             raise ValueError(f"{field_name} must be a finite value.")
-        parsed = value
     else:
         raise ValueError(f"{field_name} must be a decimal string, int or Decimal.")
 

@@ -1,3 +1,4 @@
+import re
 from typing import Any, Callable, ClassVar, Dict, Optional
 from decimal import Decimal
 from .diagnostics import TaxDiagnosticStatus
@@ -106,7 +107,7 @@ class TaxPreFlight:
                     "next_round_price",
                     "claimed_shares",
                 ),
-                "select_if_equals": {"investment_round": "convertible_note"},
+                "select_if": "_names_convertible_note",
                 "supported_if": "_supports_startup_valuation",
                 "handler": "_check_startup_valuation",
             },
@@ -161,6 +162,7 @@ class TaxPreFlight:
         }
         self._predicates: Dict[str, Callable[[Dict[str, Any]], bool]] = {
             "_supports_startup_valuation": self._supports_startup_valuation,
+            "_names_convertible_note": self._names_convertible_note,
         }
 
     def audit_transaction(self, intent: Dict[str, Any]) -> Dict[str, Any]:
@@ -244,9 +246,10 @@ class TaxPreFlight:
             handler = check.get("handler")
             if not isinstance(handler, str) or handler not in self._handlers:
                 return f"Action '{action}' check '{name}' has no registered handler; blocked."
-            predicate = check.get("supported_if")
-            if predicate is not None and (not isinstance(predicate, str) or predicate not in self._predicates):
-                return f"Action '{action}' check '{name}' has no registered predicate; blocked."
+            for key in ("supported_if", "select_if"):
+                predicate = check.get(key)
+                if predicate is not None and (not isinstance(predicate, str) or predicate not in self._predicates):
+                    return f"Action '{action}' check '{name}' has no registered predicate; blocked."
         return None
 
     def _normalize_action(self, action: Any) -> str | None:
@@ -281,10 +284,9 @@ class TaxPreFlight:
             selected.append(check)
         return selected
 
-    @staticmethod
-    def _selected_by_intent(check: Dict[str, Any], intent: Dict[str, Any]) -> bool:
-        conditions = check.get("select_if_equals")
-        return bool(conditions) and all(intent.get(key) == value for key, value in conditions.items())
+    def _selected_by_intent(self, check: Dict[str, Any], intent: Dict[str, Any]) -> bool:
+        name = check.get("select_if")
+        return bool(name) and self._predicates[name](intent)
 
     def _format_missing_claim_message(self, action: str) -> str:
         options = []
@@ -315,8 +317,34 @@ class TaxPreFlight:
     def _blocked_report(self, message: str, action: Any = None) -> Dict[str, Any]:
         return {"allowed": False, "action": action, "blocks": [message], "checks_run": [], "checks_not_run": []}
 
+    @staticmethod
+    def _round_kind(intent: Dict[str, Any]) -> Optional[str]:
+        """Classify investment_round for the convertible-note check.
+
+        "convertible_note" for exactly that value. "ambiguous" for any other
+        value that mentions a convertible note in another spelling
+        ("Convertible Note", "convertible-note", " convertible_note") or is
+        not plain ASCII text: those must not skip the valuation check. None
+        for no round or another round (e.g. "series_a").
+        """
+        value = intent.get("investment_round")
+        if value is None or value == "":
+            return None
+        if value == "convertible_note":
+            return "convertible_note"
+        if not isinstance(value, str) or not value.isascii():
+            return "ambiguous"
+        if "CONVERTIBLE" in re.sub(r"[^A-Z]", "", value.upper()):
+            return "ambiguous"
+        return None
+
     def _supports_startup_valuation(self, intent: Dict[str, Any]) -> bool:
-        return intent.get("investment_round") == "convertible_note"
+        return self._round_kind(intent) == "convertible_note"
+
+    def _names_convertible_note(self, intent: Dict[str, Any]) -> bool:
+        # Selects the valuation check for the exact value and for ambiguous
+        # spellings alike; the handler then blocks the ambiguous ones.
+        return self._round_kind(intent) is not None
 
     def _check_worker_classification(self, intent: Dict[str, Any], report: Dict[str, Any]) -> None:
         class_check = self.classifier.verify_classification_claim(
@@ -372,6 +400,13 @@ class TaxPreFlight:
             report["blocks"].append(loan_check["message"])
 
     def _check_startup_valuation(self, intent: Dict[str, Any], report: Dict[str, Any]) -> None:
+        if not self._supports_startup_valuation(intent):
+            report["allowed"] = False
+            report["blocks"].append(
+                'investment_round must be exactly "convertible_note" for a convertible-note '
+                "conversion; other spellings are blocked."
+            )
+            return
         val_check = self.valuation.verify_conversion(
             intent["investment_amount"],
             intent["cap_price"],
@@ -382,9 +417,10 @@ class TaxPreFlight:
             claimed_price=intent.get("claimed_price"),
             claimed_shares=intent["claimed_shares"],
         )
-        if val_check["verified"] is not True:
+        refusal = self._admission_refusal(val_check, ValuationGuard.to_diagnostic, "Conversion")
+        if refusal is not None:
             report["allowed"] = False
-            report["blocks"].append(val_check["error"])
+            report["blocks"].append(refusal)
 
     def _check_international_remittance(self, intent: Dict[str, Any], report: Dict[str, Any]) -> None:
         remit_check = self.remittance.verify_lrs_limit(
@@ -407,24 +443,33 @@ class TaxPreFlight:
             report["blocks"].append(itc_check["reason"])
 
     @staticmethod
-    def _tds_admission_refusal(tds_check: Dict[str, Any]) -> Optional[str]:
-        """Why a TDS result cannot admit the payment, or None if it can.
+    def _admission_refusal(
+        result: Dict[str, Any],
+        to_diagnostic: Callable[[Dict[str, Any]], Any],
+        label: str,
+    ) -> Optional[str]:
+        """Why a guard result cannot admit the action, or None if it can.
 
         Follows qwed-verification's admission rule (core/attestation.py,
         _admission_refusal): only a result that is VERIFIED, verified=True and
         has a proof bound to it is admitted. Computed-only, UNVERIFIABLE,
         mismatched and proof-less results all block.
         """
-        if tds_check.get("verified") is not True:
-            return tds_check.get("error") or "TDS deduction was not verified."
+        if result.get("verified") is not True:
+            return result.get("error") or f"{label} was not verified."
         try:
-            diagnostic = TDSGuard.to_diagnostic(tds_check)
+            diagnostic = to_diagnostic(result)
         except (ValueError, TypeError, KeyError, AttributeError):
             # A malformed result cannot carry a proof: refuse, never raise.
-            return "TDS deduction was not verified: no proof could be bound to the result."
+            return f"{label} was not verified: no proof could be bound to the result."
         if diagnostic.status is not TaxDiagnosticStatus.VERIFIED or not diagnostic.proof_ref:
-            return "TDS deduction was not verified against a claim with a proof."
+            return f"{label} was not verified against a claim with a proof."
         return None
+
+    @classmethod
+    def _tds_admission_refusal(cls, tds_check: Dict[str, Any]) -> Optional[str]:
+        """The admission rule applied to a TDS result."""
+        return cls._admission_refusal(tds_check, TDSGuard.to_diagnostic, "TDS deduction")
 
     def _check_invoice_tds(self, intent: Dict[str, Any], report: Dict[str, Any]) -> None:
         tds_check = self.withholding.calculate_deduction(

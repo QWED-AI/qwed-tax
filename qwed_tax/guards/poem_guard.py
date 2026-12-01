@@ -80,9 +80,11 @@ class PoEMGuard:
         1. Numeric turnover, asset, and payroll fields are well-formed.
         2. Fails "Active Business Outside India" (ABOI) test.
            ABOI Criteria (ALL must be true):
-           - Assets Outside India >= 50%
-           - Employees Outside India >= 50%
-           - Payroll Outside India >= 50%
+           - Assets Outside India > 50% (less than 50% in India)
+           - Employees Outside India > 50%
+           - Payroll Outside India > 50%
+           (CBDT Circular 6 of 2017 requires less than 50% in India, so
+           exactly 50% outside does not satisfy ABOI.)
            
         AND
         3. Place of Effective Management is in India.
@@ -138,14 +140,14 @@ class PoEMGuard:
                 raw_assets_ratio, raw_emp_ratio, raw_payroll_ratio
             )
 
-        # The 50% tests compare exactly (outside * 2 >= total). The ratios
+        # The 50% tests compare exactly (outside * 2 > total). The ratios
         # above are rounded to 28 digits, so a ratio just under 50% could
         # round up to 0.5; they are kept for display only.
         try:
             is_aboi = (
-                self._at_least_half(parsed_values["assets_outside"], parsed_values["assets_total"])
-                and self._at_least_half(Decimal(employees_outside_india), Decimal(employees_total))
-                and self._at_least_half(parsed_values["payroll_outside"], parsed_values["payroll_total"])
+                self._more_than_half(parsed_values["assets_outside"], parsed_values["assets_total"])
+                and self._more_than_half(Decimal(employees_outside_india), Decimal(employees_total))
+                and self._more_than_half(parsed_values["payroll_outside"], parsed_values["payroll_total"])
             )
         except ValueError:
             return self._unverifiable(INEXACT_ARITHMETIC_MESSAGE)
@@ -241,11 +243,11 @@ class PoEMGuard:
         return result
 
     @staticmethod
-    def _at_least_half(part: Decimal, total: Decimal) -> bool:
+    def _more_than_half(part: Decimal, total: Decimal) -> bool:
         if total <= 0:
             return False
         with exact_arithmetic():
-            return part * 2 >= total
+            return part * 2 > total
 
     @staticmethod
     def _management_in_india(location: Any) -> Optional[bool]:

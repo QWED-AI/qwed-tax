@@ -137,7 +137,22 @@ If a feature requires live data sync, classification-corpus maintenance, or fili
 4.  **RemittanceGuard (FEMA)**:
     *   **LRS Limit**: Enforces $250,000 annual limit per PAN.
     *   **Prohibited**: Blocks gambling, betting, lottery, racing, sweepstakes, margin trading and similar purposes (FEMA Schedule I and LRS), matched as whole words or phrases.
-    *   **Purpose codes**: `verify_lrs_limit` verifies only a recognised purpose: `education`, `medical_treatment`, `travel`, `business_travel`, `tour_package`, `gift`, `donation`, `maintenance_of_relatives`, `emigration`, `employment`, `investment` or `property_purchase` (case, spaces, hyphens and a few listed aliases are accepted). After the amount checks (a malformed or negative amount or usage is BLOCKED first), the prohibited screen runs on any purpose text: a purpose that names a prohibited one (for example `lottery tickets`, or `education and lottery`) is `PROHIBITED` (BLOCKED). Any other unrecognised text, including a free-text description, fails closed as `UNKNOWN_PURPOSE` (UNVERIFIABLE).
+    *   **Purpose codes**: `verify_lrs_limit` verifies only a recognised purpose. Case, spaces and hyphens are ignored, and these aliases are accepted:
+        *   `education`: `study`, `studies`, `study_abroad`, `studies_abroad`, `tuition`
+        *   `medical_treatment`: `medical`, `medical_expenses`
+        *   `travel`: `private_visit`, `tourism`
+        *   `business_travel`: `business_trip`
+        *   `tour_package`: `overseas_tour_package`
+        *   `maintenance_of_relatives`: `family_maintenance`
+        *   `investment`: `overseas_investment`, `equity_investment`, `debt_investment`, `mutual_funds`
+        *   `property_purchase`: `purchase_of_property`, `immovable_property`
+        *   `gift`, `donation`, `emigration`, `employment`: no aliases
+    *   **Check order**: the first check that fails decides the result.
+        1.  A malformed amount or usage (`INVALID_INPUT`), or a negative one (`NEGATIVE_AMOUNT`, `NEGATIVE_USAGE`): BLOCKED.
+        2.  A purpose that names a prohibited one anywhere in the text (for example `lottery tickets` or `education and lottery`): `PROHIBITED`, BLOCKED.
+        3.  Any other purpose that is not a recognised code, including a free-text description: `UNKNOWN_PURPOSE`, UNVERIFIABLE.
+        4.  An amount or usage outside the supported numeric range: `OUT_OF_RANGE`, BLOCKED.
+        5.  The annual limit, in exact arithmetic: `INEXACT` or `LIMIT_EXCEEDED` (BLOCKED), otherwise `WITHIN_LIMIT` (verified).
     *   **TCS**: Applies 20% Tax Collected at Source on generic investments/tours.
 5.  **Accounts Payable Guards**:
     *   **InputCreditGuard**: Blocks ITC on 'Blocked List' (Sec 17(5)) like Food/Motor Vehicles.

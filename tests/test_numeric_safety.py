@@ -443,3 +443,49 @@ def test_calculate_tcs_is_exact_under_a_reduced_caller_precision():
         context.prec = 8
         tcs = RemittanceGuard().calculate_tcs("3700000.09", "education")
     assert tcs == Decimal("150000.0045")
+
+
+class TestInexactFallbacks:
+    """Results that cannot be computed exactly fail closed (Codecov gaps)."""
+
+    def test_transfer_pricing_range_beyond_the_exact_digits(self):
+        result = TransferPricingGuard().verify_arms_length_price("1", "9" * 999, tolerance_percent="1." + "0" * 998 + "1")
+        assert result["verified"] is False
+        assert result["message"] == "Inputs cannot be computed exactly: the result would be rounded or is out of range."
+
+    def test_crypto_tax_beyond_the_exact_digits(self):
+        result = CryptoTaxGuard().verify_flat_tax_rate("9" * 1000, Decimal("1"))
+        assert result.verified is False
+        assert result.audit_trace["outcome"] == "INEXACT"
+
+    def test_deposit_sum_beyond_the_exact_digits(self):
+        result = DepositRateGuard().verify_fd_rate(65, "9" * 999, "1", "0." + "0" * 999 + "1")
+        assert result.verified is False
+        assert "cannot be computed exactly" in result.message
+
+    def test_fica_tax_beyond_the_exact_digits(self):
+        small = "0." + "1" * 1000  # times 0.062 needs 1001 digits
+        result = PayrollGuard().verify_fica_tax(small, small, "0")
+        assert result.verified is False
+        assert "cannot be computed exactly" in result.message
+
+    def test_fica_already_capped_ytd_expects_zero(self):
+        result = PayrollGuard().verify_fica_tax("200000", "1000", "0")
+        assert result.verified is True
+        assert "Already hit YTD Limit" in result.message
+
+
+@pytest.mark.parametrize("call, field", [
+    (lambda: NexusGuard().check_nexus_liability("CA", "abc", 1, claimed_collects_tax=True), "ytd_sales"),
+    (lambda: SpeculationGuard().verify_setoff("intraday", "abc", "f&o"), "loss_amount"),
+    (lambda: TransferPricingGuard().verify_arms_length_price("100", "abc"), "benchmark_price"),
+    (lambda: GSTGuard().verify_gst_split("KA", "KA", "1000", "18", "-1", "90", "0"), "claimed_cgst"),
+], ids=["nexus", "speculation", "transfer pricing", "gst"])
+def test_invalid_input_reason_is_the_fixed_parser_message(call, field):
+    # QWED Security flagged str(exc) in these error paths; the message now
+    # comes from the parser's fixed reason and stays the same.
+    result = call()
+    message = result.get("error") or result.get("message")
+    assert message.startswith(field)
+    assert message.endswith(("must be a numeric value.", "must be non-negative."))
+

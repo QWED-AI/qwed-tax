@@ -1,7 +1,7 @@
 from decimal import Decimal
 from typing import Any, Dict
 
-from qwed_tax.numeric import INEXACT_ARITHMETIC_MESSAGE, decimal_text, exact_arithmetic, parse_bounded_decimal
+from qwed_tax.numeric import INEXACT_ARITHMETIC_MESSAGE, decimal_text, exact_arithmetic, parse_bounded_decimal_field
 
 class TransferPricingGuard:
     """
@@ -23,16 +23,21 @@ class TransferPricingGuard:
             method: Transfer Pricing Method used (e.g., CUP - Comparable Uncontrolled Price).
             tolerance_percent: Safe harbour tolerance (e.g., India allows 1% or 3%).
         """
-        try:
-            # Bounded, so no input can expand in the messages below (#68).
-            tx_price = parse_bounded_decimal(transaction_price, "transaction_price")
-            alp_price = parse_bounded_decimal(benchmark_price, "benchmark_price")
-            tolerance_value = parse_bounded_decimal(tolerance_percent, "tolerance_percent")
-        except ValueError as exc:
+        # Bounded, so no input can expand in the messages below (#68). Each
+        # reason is a fixed message built from the field name.
+        parsed = []
+        reason = None
+        for name, raw in (("transaction_price", transaction_price), ("benchmark_price", benchmark_price),
+                          ("tolerance_percent", tolerance_percent)):
+            value, reason = parse_bounded_decimal_field(raw, name)
+            if reason is not None:
+                break
+            parsed.append(value)
+        if reason is not None:
             return {
                 "verified": False,
                 "risk": "INVALID_NUMERIC_INPUT",
-                "message": str(exc),
+                "message": reason,
                 "safe_harbour_range": [],
                 "potential_adjustment": "0",
             }
@@ -40,6 +45,8 @@ class TransferPricingGuard:
         # Calculate Safe Harbour Range
         # Lower bound = ALP * (1 - tolerance)
         # Upper bound = ALP * (1 + tolerance)
+
+        tx_price, alp_price, tolerance_value = parsed
 
         # Exact arithmetic, so the range is not rounded silently; a range that
         # cannot be computed exactly fails closed (#69).

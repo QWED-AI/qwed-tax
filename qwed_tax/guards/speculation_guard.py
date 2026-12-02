@@ -2,7 +2,7 @@ from typing import Dict, Any
 
 from qwed_tax.audit import SPECULATIVE_43_5, SPECULATIVE_SETOFF_73, build_trace
 from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import decimal_text, parse_bounded_decimal, safe_text
+from qwed_tax.numeric import decimal_text, parse_bounded_decimal_field, safe_text
 
 class SpeculationGuard:
     """
@@ -25,14 +25,13 @@ class SpeculationGuard:
         # Normalize inputs
         loss_source = loss_source.lower()
         profit_source = profit_source.lower()
-        try:
-            # Bounded, so the loss amount echoed in the result cannot expand
-            # into megabytes of text (#68).
-            parsed_loss_amount = parse_bounded_decimal(loss_amount, "loss_amount")
-        except ValueError as exc:
+        # Bounded, so the loss amount echoed in the result cannot expand into
+        # megabytes of text (#68). The reason is a fixed message.
+        parsed_loss_amount, loss_reason = parse_bounded_decimal_field(loss_amount, "loss_amount")
+        if loss_reason is not None:
             return {
                 "verified": False,
-                "error": str(exc),
+                "error": loss_reason,
                 "fix": "Provide a finite numeric loss amount within the supported range.",
                 "audit_trace": build_trace(
                     SPECULATIVE_43_5, "INVALID_INPUT",

@@ -2,7 +2,7 @@ from decimal import Decimal
 import math
 from typing import Any, Dict, Optional, Union
 
-from qwed_tax.numeric import EXACT_DIGITS, decimal_text, parse_bounded_decimal
+from qwed_tax.numeric import EXACT_DIGITS, decimal_text, parse_bounded_decimal_field
 
 class NexusGuard:
     """
@@ -52,10 +52,9 @@ class NexusGuard:
                 "error": f"State {state_code} not in configured nexus threshold table. Cannot verify nexus liability — block pending rule configuration.",
             }
 
-        try:
-            parsed_sales = parse_bounded_decimal(ytd_sales, "ytd_sales")
-        except ValueError as exc:
-            return {"verified": False, "error": str(exc)}
+        parsed_sales, sales_reason = parse_bounded_decimal_field(ytd_sales, "ytd_sales")
+        if sales_reason is not None:
+            return {"verified": False, "error": sales_reason}
         if parsed_sales < 0:
             return {
                 "verified": False,

@@ -372,7 +372,6 @@ class RemittanceGuard:
         if amt <= threshold:
             return Decimal("0")
 
-        taxable_amount = amt - threshold
 
         p = purpose.upper()
         if "EDUCATION" in p:
@@ -382,5 +381,7 @@ class RemittanceGuard:
         else:
             rate = Decimal("0.20") # New 20% rule for tours/investments (Oct 1 2023)
 
+        # Both steps exact, whatever precision the caller's context has.
         with exact_arithmetic(allow_dropped_zeros=True):
+            taxable_amount = amt - threshold
             return taxable_amount * rate

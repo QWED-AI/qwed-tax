@@ -434,3 +434,12 @@ def test_calculate_tcs_raises_value_error_not_overflow(amount):
 
 def test_calculate_tcs_ordinary_amount_unchanged():
     assert RemittanceGuard().calculate_tcs("900000", "education") == Decimal("10000.00")
+
+
+def test_calculate_tcs_is_exact_under_a_reduced_caller_precision():
+    # Sentry, Devin, cubic: the threshold subtraction ran in the caller's
+    # context, so at 8 digits 3,000,000.09 became 3,000,000.1.
+    with localcontext() as context:
+        context.prec = 8
+        tcs = RemittanceGuard().calculate_tcs("3700000.09", "education")
+    assert tcs == Decimal("150000.0045")

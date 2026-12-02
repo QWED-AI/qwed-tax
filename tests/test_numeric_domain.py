@@ -99,6 +99,35 @@ class TestITCMaximumRate:
         assert res["verified"] is False
         assert res["reason"] == "tax_paid must be a numeric value."
 
+    def test_allowed_credit_records_the_cap_it_was_checked_against(self):
+        # Devin, cubic: a credit allowed only by paise rounding left no
+        # evidence of it, and got the same proof as a routine one.
+        rounded = self.guard.verify_itc_eligibility("OFFICE_SUPPLIES", "999.99", "400.00")
+        inputs = rounded["audit_trace"]["inputs"]
+        assert inputs["amount"] == "999.99"
+        assert inputs["tax_paid"] == "400"
+        assert inputs["tax_cap"] == {
+            "maximum_rate": "40%",
+            "exact_maximum_tax": "399.996",
+            "rounded_maximum_tax": "400",
+            "basis": "WITHIN_PAISE_ROUNDING",
+        }
+        routine = self.guard.verify_itc_eligibility("OFFICE_SUPPLIES", "1000", "180")
+        assert routine["audit_trace"]["inputs"]["tax_cap"]["basis"] == "WITHIN_EXACT_MAXIMUM"
+        rounded_proof = InputCreditGuard.to_diagnostic(rounded).proof_ref
+        assert rounded_proof != InputCreditGuard.to_diagnostic(routine).proof_ref
+
+    def test_allowed_gift_records_the_cap_too(self):
+        res = self.guard.verify_itc_eligibility("gift to employee", "30000", "5400")
+        assert res["verified"] is True
+        assert res["audit_trace"]["inputs"]["tax_paid"] == "5400"
+        assert res["audit_trace"]["inputs"]["tax_cap"]["basis"] == "WITHIN_EXACT_MAXIMUM"
+
+    def test_allowed_evidence_does_not_depend_on_number_spelling(self):
+        plain = self.guard.verify_itc_eligibility("OFFICE_SUPPLIES", "1000", "180")
+        spelled = self.guard.verify_itc_eligibility("OFFICE_SUPPLIES", "1E+3", "180.00")
+        assert InputCreditGuard.to_diagnostic(plain).proof_ref == InputCreditGuard.to_diagnostic(spelled).proof_ref
+
     def test_gift_category_is_capped_too(self):
         # A gift of at most INR 50,000 is eligible, but not with tax above 40%.
         res = self.guard.verify_itc_eligibility("gift to employee", "100", "1000000")
@@ -167,7 +196,8 @@ class TestExactProduct:
         with localcontext(Context(prec=5000)):
             expected = Decimal("9" * 1000) * Decimal("0.40")
         assert exact_product(Decimal("9" * 1000), Decimal("0.40")) == expected
-        assert str(expected).endswith("9.60") and len(str(expected)) == 1003
+        assert str(expected).endswith("9.60")
+        assert len(str(expected)) == 1003
 
     @pytest.mark.parametrize("left", ["1E+1000", "1E-1001", "Infinity", "NaN"])
     def test_input_outside_the_range_raises_value_error(self, left):
@@ -304,6 +334,22 @@ class TestGSTSplitPolicy:
         assert to_tn["place_of_supply"] == "TN"
         padded = guard.verify_gst_split(" ka ", "mh\t", "1000", "18", "0", "0", "180")["audit_trace"]["inputs"]
         assert padded == to_mh
+
+    @pytest.mark.parametrize("field", ["supplier", "place"])
+    def test_over_long_location_fails_closed(self, field):
+        # cubic: the locations are traced in full, so they are bounded.
+        long_name = "K" * 65
+        supplier, place = (long_name, "KA") if field == "supplier" else ("KA", long_name)
+        res = self.guard.verify_gst_split(supplier, place, "1000", "18", "0", "0", "180")
+        assert res["verified"] is False
+        assert "at most 64 characters" in res["error"]
+        assert "audit_trace" not in res
+
+    def test_longest_state_name_is_accepted(self):
+        name = "Dadra and Nagar Haveli and Daman and Diu"
+        res = self.guard.verify_gst_split(name, " " + name.lower() + " ", "1000", "18", "90", "90", "0")
+        assert res["verified"] is True
+        assert res["audit_trace"]["inputs"]["supplier_state"] == name.upper()
 
     def test_trace_does_not_depend_on_number_spelling(self):
         plain = self.guard.verify_gst_split("KA", "KA", "1000", "18", "90", "90", "0")["audit_trace"]

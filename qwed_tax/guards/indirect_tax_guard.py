@@ -148,7 +148,16 @@ class InputCreditGuard:
         amounts, amount_error = self._validated_amounts(amount, tax_paid)
         if amount_error is not None:
             return amount_error
-        parsed_amount, parsed_tax_paid = amounts
+        parsed_amount, parsed_tax_paid, tax_cap = amounts
+        # Evidence for an allowed credit: the amounts and the cap they were
+        # checked against, including whether paise rounding was needed, so
+        # the proof can be replayed (Devin, cubic on #102).
+        allowed_evidence = {
+            "expense_category": normalized_cat,
+            "amount": decimal_evidence(parsed_amount),
+            "tax_paid": decimal_evidence(parsed_tax_paid),
+            "tax_cap": tax_cap,
+        }
 
         # Gift threshold: gifts of 50,000 INR or less remain eligible; only amounts above that block.
         if normalized_cat == _GIFT:
@@ -157,11 +166,7 @@ class InputCreditGuard:
                     "verified": True,
                     "eligible_itc": decimal_text(parsed_tax_paid),
                     "note": "Gift of INR 50,000 or less; ITC allowed.",
-                    "audit_trace": build_trace(
-                        ITC_GIFT_THRESHOLD,
-                        "ALLOWED",
-                        {"expense_category": normalized_cat, "amount": decimal_text(parsed_amount)},
-                    ),
+                    "audit_trace": build_trace(ITC_GIFT_THRESHOLD, "ALLOWED", allowed_evidence),
                 }
             return {
                 "verified": False,
@@ -173,7 +178,7 @@ class InputCreditGuard:
                 "audit_trace": build_trace(
                     ITC_GIFT_THRESHOLD,
                     "BLOCKED",
-                    {"expense_category": normalized_cat, "amount": decimal_text(parsed_amount)},
+                    {"expense_category": normalized_cat, "amount": decimal_evidence(parsed_amount)},
                 ),
             }
 
@@ -188,7 +193,7 @@ class InputCreditGuard:
             "audit_trace": build_trace(
                 ITC_ELIGIBLE,
                 "ALLOWED",
-                {"expense_category": normalized_cat, "category_match": "eligible_category"},
+                {**allowed_evidence, "category_match": "eligible_category"},
             ),
         }
 
@@ -229,8 +234,8 @@ class InputCreditGuard:
     @staticmethod
     def _validated_amounts(
         amount: Any, tax_paid: Any
-    ) -> Tuple[Optional[Tuple[Decimal, Decimal]], Optional[Dict[str, Any]]]:
-        """((amount, tax_paid), None), or (None, a BLOCKED result).
+    ) -> Tuple[Optional[Tuple[Decimal, Decimal, Dict[str, str]]], Optional[Dict[str, Any]]]:
+        """((amount, tax_paid, tax cap evidence), None), or (None, a BLOCKED result).
 
         A negative amount would land in the gift "<= 50,000" branch, and a
         negative tax_paid would be echoed as eligible credit (#66). A value
@@ -252,17 +257,18 @@ class InputCreditGuard:
                 )
             parsed.append(value)
         parsed_amount, parsed_tax_paid = parsed
-        above_maximum = InputCreditGuard._tax_above_maximum(parsed_amount, parsed_tax_paid)
-        if above_maximum is not None:
-            return None, above_maximum
-        return (parsed_amount, parsed_tax_paid), None
+        tax_cap, within_cap = InputCreditGuard._tax_cap(parsed_amount, parsed_tax_paid)
+        if not within_cap:
+            return None, InputCreditGuard._tax_above_maximum(parsed_amount, parsed_tax_paid, tax_cap)
+        return (parsed_amount, parsed_tax_paid, tax_cap), None
 
     @staticmethod
-    def _tax_above_maximum(amount: Decimal, tax_paid: Decimal) -> Optional[Dict[str, Any]]:
-        """A BLOCKED result when tax_paid exceeds the statutory maximum GST on
-        amount, or None. Before #76, amount=100 with tax_paid=1000000 was
-        certified as 1000000 of eligible credit. Both values are already in
-        range, so every product here is exact.
+    def _tax_cap(amount: Decimal, tax_paid: Decimal) -> Tuple[Dict[str, str], bool]:
+        """(evidence, within): whether tax_paid is within the statutory
+        maximum GST on amount, with the caps it was checked against. Before
+        #76, amount=100 with tax_paid=1000000 was certified as 1000000 of
+        eligible credit. Both values are already in range, so every product
+        here is exact.
 
         An invoice shows each tax leg rounded to the paisa, so tax at the
         maximum rate can exceed the exact 40% by rounding: a value of 999.99
@@ -273,16 +279,26 @@ class InputCreditGuard:
         explained by rounding and is blocked.
         """
         exact_maximum = exact_product(amount, _MAX_GST_RATE)
-        if tax_paid <= exact_maximum:
-            return None
         half = quantize_decimal(exact_product(amount, _MAX_HALF_RATE), _PAISA, ROUND_HALF_UP)
         rounded_maximum = max(
             quantize_decimal(exact_maximum, _PAISA, ROUND_HALF_UP),
             exact_product(half, Decimal(2)),
         )
+        evidence = {
+            "maximum_rate": "40%",
+            "exact_maximum_tax": decimal_evidence(exact_maximum),
+            "rounded_maximum_tax": decimal_evidence(rounded_maximum),
+        }
+        if tax_paid <= exact_maximum:
+            return {**evidence, "basis": "WITHIN_EXACT_MAXIMUM"}, True
         in_paise = quantize_decimal(tax_paid, _PAISA, ROUND_DOWN) == tax_paid
         if in_paise and tax_paid <= rounded_maximum:
-            return None
+            return {**evidence, "basis": "WITHIN_PAISE_ROUNDING"}, True
+        return evidence, False
+
+    @staticmethod
+    def _tax_above_maximum(amount: Decimal, tax_paid: Decimal, tax_cap: Dict[str, str]) -> Dict[str, Any]:
+        """The BLOCKED result for tax_paid above the statutory maximum."""
         return {
             "verified": False,
             "eligible_itc": "0",
@@ -293,13 +309,7 @@ class InputCreditGuard:
             "audit_trace": build_trace(
                 ITC_TAX_ABOVE_MAXIMUM_RATE,
                 "TAX_ABOVE_MAXIMUM_RATE",
-                {
-                    "amount": decimal_evidence(amount),
-                    "tax_paid": decimal_evidence(tax_paid),
-                    "maximum_rate": "40%",
-                    "exact_maximum_tax": decimal_evidence(exact_maximum),
-                    "rounded_maximum_tax": decimal_evidence(rounded_maximum),
-                },
+                {"amount": decimal_evidence(amount), "tax_paid": decimal_evidence(tax_paid), **tax_cap},
             ),
         }
 

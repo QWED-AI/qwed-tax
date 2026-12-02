@@ -311,6 +311,7 @@ class GSTGuard:
     # is never rounded. The two-paise tolerance per leg this replaces let the
     # total be off by four paise.
     _PAISA = Decimal("0.01")
+    _MAX_LOCATION_LENGTH = 64
     SPLIT_ROUNDING_POLICY = (
         "Each leg is rounded to the nearest paisa, half up; claims must match exactly, no tolerance."
     )
@@ -381,6 +382,15 @@ class GSTGuard:
             return {"verified": False, "error": "supplier_state is required."}
         if not isinstance(place_of_supply, str) or not place_of_supply.strip():
             return {"verified": False, "error": "place_of_supply is required."}
+        # The compared locations go into the trace in full, so they are
+        # bounded rather than truncated there (cubic on #102). The longest
+        # state or union territory name is 40 characters.
+        for name, location in (("supplier_state", supplier_state), ("place_of_supply", place_of_supply)):
+            if len(location.strip()) > self._MAX_LOCATION_LENGTH:
+                return {
+                    "verified": False,
+                    "error": f"{name} must be a state code or name of at most {self._MAX_LOCATION_LENGTH} characters.",
+                }
 
         parsed, input_reason = self._parse_split_inputs(
             {

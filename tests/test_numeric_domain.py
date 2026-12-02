@@ -14,6 +14,8 @@ ValuationGuard accepting "Infinity", the issue's first item, was fixed by #95;
 the tests here cover every input and the TaxPreFlight route the issue named.
 """
 
+import subprocess
+import sys
 from decimal import Context, Decimal, localcontext
 
 import pytest
@@ -436,17 +438,48 @@ class TestGSTSplitPolicy:
         assert "gst_rate" in res["error"]
 
     def test_rate_bound_is_shared_with_the_itc_cap(self):
-        # cubic: one definition of the 40% bound for both guards.
-        assert gst_limits.MAX_GST_RATE == Decimal("0.40")
-        assert gst_limits.MAX_HALF_GST_RATE == Decimal("0.20")
-        assert gst_limits.MAX_GST_RATE_PERCENT == Decimal("40")
-        assert gst_limits.MAX_GST_RATE_TEXT == "40%"
+        # cubic: one definition of the 40% bound for both guards. The forms
+        # are literals (see gst_limits), so check here that they agree.
+        with localcontext(Context(prec=28)):
+            assert gst_limits.MAX_GST_RATE == Decimal("0.40")
+            assert gst_limits.MAX_HALF_GST_RATE * 2 == gst_limits.MAX_GST_RATE
+            assert gst_limits.MAX_GST_RATE * 100 == gst_limits.MAX_GST_RATE_PERCENT
+            assert gst_limits.MAX_GST_RATE_TEXT == f"{gst_limits.MAX_GST_RATE_PERCENT}%"
         assert GSTGuard.MAX_GST_RATE_MESSAGE == (
             "gst_rate must not exceed 40 (percent), the statutory maximum GST rate."
         )
         itc = InputCreditGuard().verify_itc_eligibility("OFFICE_SUPPLIES", "100", "40.01")
         assert itc["audit_trace"]["inputs"]["maximum_rate"] == gst_limits.MAX_GST_RATE_TEXT
         assert "(40% under IGST Act Section 5(1)" in itc["reason"]
+
+    @pytest.mark.parametrize("precision", [1, 3])
+    def test_package_imports_and_runs_under_a_strict_decimal_context(self, precision):
+        # Devin: deriving the limits with Decimal arithmetic at import time
+        # raised decimal.Rounded under a caller's strict context, so the
+        # package could not be imported. A fresh interpreter sets the
+        # context before the first import.
+        script = (
+            "import decimal\n"
+            "ctx = decimal.getcontext()\n"
+            f"ctx.prec = {precision}\n"
+            "ctx.traps[decimal.Rounded] = True\n"
+            "ctx.traps[decimal.Inexact] = True\n"
+            "import qwed_tax\n"
+            "from qwed_tax.jurisdictions.india.guards.gst_guard import GSTGuard\n"
+            "from qwed_tax.guards.indirect_tax_guard import InputCreditGuard\n"
+            "g = GSTGuard()\n"
+            "assert g.verify_gst_split('KA', 'KA', '1000', '18', '90', '90', '0')['verified'] is True\n"
+            "assert g.verify_gst_split('KA', 'KA', '1000', '500', '2500', '2500', '0')['verified'] is False\n"
+            "i = InputCreditGuard()\n"
+            "assert i.verify_itc_eligibility('OFFICE_SUPPLIES', '999.99', '400.00')['verified'] is True\n"
+            "assert i.verify_itc_eligibility('OFFICE_SUPPLIES', '100', '40.01')['verified'] is False\n"
+            "print('ok')\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, encoding="utf-8", timeout=120
+        )
+        assert done.returncode == 0, done.stderr[-2000:]
+        assert done.stdout.strip() == "ok"
 
     def test_malformed_claim_is_reported_before_the_rate(self):
         res = self.guard.verify_gst_split("KA", "KA", "1000", "500", "abc", "2500", "0")

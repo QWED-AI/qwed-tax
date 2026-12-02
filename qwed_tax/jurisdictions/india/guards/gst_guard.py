@@ -315,9 +315,10 @@ class GSTGuard:
     _MAX_LOCATION_LENGTH = 64
     # gst_rate is in percent. No GST rate can exceed MAX_GST_RATE_PERCENT
     # (40, gst_limits), the bound InputCreditGuard also caps tax paid at.
+    # str() of a Decimal does not depend on the Decimal context, unlike
+    # normalize(), so this is safe to build at import time (Devin on #102).
     MAX_GST_RATE_MESSAGE = (
-        f"gst_rate must not exceed {MAX_GST_RATE_PERCENT.normalize():f} (percent), "
-        "the statutory maximum GST rate."
+        f"gst_rate must not exceed {MAX_GST_RATE_PERCENT} (percent), the statutory maximum GST rate."
     )
     SPLIT_ROUNDING_POLICY = (
         "Each leg is rounded to the nearest paisa, half up; claims must match exactly, no tolerance."

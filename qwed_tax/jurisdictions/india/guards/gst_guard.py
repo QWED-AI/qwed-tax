@@ -15,7 +15,12 @@ from qwed_tax.audit import (
     build_trace,
 )
 from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import decimal_text, parse_decimal_input
+from qwed_tax.numeric import (
+    INEXACT_ARITHMETIC_MESSAGE,
+    decimal_text,
+    exact_arithmetic,
+    parse_bounded_decimal,
+)
 
 class EntityType(str, Enum):
     INDIVIDUAL = "INDIVIDUAL"
@@ -310,10 +315,11 @@ class GSTGuard:
 
     @staticmethod
     def _parse_split_inputs(values: Dict[str, Any]) -> Dict[str, Decimal]:
-        """Parse all numeric inputs to Decimal, rejecting negatives. Raises ValueError."""
+        """Parse all numeric inputs to Decimal, rejecting negatives and values
+        outside the exact range (#68, #69). Raises ValueError."""
         parsed: Dict[str, Decimal] = {}
         for field in GSTGuard._NUMERIC_FIELDS:
-            amount = parse_decimal_input(values[field], field)
+            amount = parse_bounded_decimal(values[field], field)
             if amount < 0:
                 raise ValueError(f"{field} must be non-negative.")
             parsed[field] = amount
@@ -388,22 +394,28 @@ class GSTGuard:
         except ValueError as exc:
             return {"verified": False, "error": str(exc)}
 
-        total_tax = parsed["taxable_value"] * parsed["gst_rate"] / Decimal("100")
         is_interstate = (
             supplier_state.strip().upper() != place_of_supply.strip().upper()
         )
-
-        expected = self._expected_split(total_tax, is_interstate)
         claimed = {
             "cgst": parsed["claimed_cgst"],
             "sgst": parsed["claimed_sgst"],
             "igst": parsed["claimed_igst"],
         }
-        mismatches = [
-            leg
-            for leg in ("cgst", "sgst", "igst")
-            if self._leg_mismatch(claimed[leg], expected[leg])
-        ]
+        # Exact arithmetic: in the default 28-digit context a large value
+        # rounds silently, and an extreme one raised decimal.Overflow out of
+        # this method (#69). A result that cannot be exact fails closed.
+        try:
+            with exact_arithmetic():
+                total_tax = parsed["taxable_value"] * parsed["gst_rate"] / Decimal("100")
+                expected = self._expected_split(total_tax, is_interstate)
+                mismatches = [
+                    leg
+                    for leg in ("cgst", "sgst", "igst")
+                    if self._leg_mismatch(claimed[leg], expected[leg])
+                ]
+        except ValueError:
+            return {"verified": False, "error": INEXACT_ARITHMETIC_MESSAGE}
 
         result = {
             "supply_type": "INTER_STATE" if is_interstate else "INTRA_STATE",

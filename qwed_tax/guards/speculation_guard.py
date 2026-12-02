@@ -2,7 +2,7 @@ from typing import Dict, Any
 
 from qwed_tax.audit import SPECULATIVE_43_5, SPECULATIVE_SETOFF_73, build_trace
 from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import decimal_text, parse_decimal_input
+from qwed_tax.numeric import decimal_text, parse_bounded_decimal
 
 class SpeculationGuard:
     """
@@ -16,7 +16,7 @@ class SpeculationGuard:
 
     def verify_setoff(self, loss_source: str, loss_amount: Any, profit_source: str) -> Dict[str, Any]:
         """
-        Deterministic Rule: Speculative losses (Intraday) cannot be set off against 
+        Deterministic Rule: Speculative losses (Intraday) cannot be set off against
         Non-Speculative income (F&O, Delivery).
         Intraday == Speculative.
         F&O == Non-Speculative (Business).
@@ -26,7 +26,9 @@ class SpeculationGuard:
         loss_source = loss_source.lower()
         profit_source = profit_source.lower()
         try:
-            parsed_loss_amount = parse_decimal_input(loss_amount, "loss_amount")
+            # Bounded, so the loss amount echoed in the result cannot expand
+            # into megabytes of text (#68).
+            parsed_loss_amount = parse_bounded_decimal(loss_amount, "loss_amount")
         except ValueError as exc:
             return {
                 "verified": False,

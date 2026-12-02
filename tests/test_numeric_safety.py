@@ -1,0 +1,298 @@
+"""Numeric intake and arithmetic safety (#68, #69).
+
+Every guard must return its own fail-closed result for an extreme, non-finite
+or out-of-range number: no decimal.Overflow / InvalidOperation escaping a
+public API, no output that expands a short input into megabytes, and no
+multi-second solver call.
+"""
+
+import json
+import time
+from decimal import Decimal, ROUND_HALF_UP
+
+import pytest
+
+from qwed_tax import TaxPreFlight
+from qwed_tax.guards.nexus_guard import NexusGuard
+from qwed_tax.guards.speculation_guard import SpeculationGuard
+from qwed_tax.guards.transfer_pricing_guard import TransferPricingGuard
+from qwed_tax.jurisdictions.india.guards.crypto_guard import CryptoTaxGuard
+from qwed_tax.jurisdictions.india.guards.deposit_guard import DepositRateGuard
+from qwed_tax.jurisdictions.india.guards.gst_guard import GSTGuard
+from qwed_tax.jurisdictions.us.payroll_guard import PayrollGuard
+from qwed_tax.jurisdictions.us.withholding_guard import W4Form, WithholdingGuard
+from qwed_tax.middleware.gusto_interceptor import QWEDTaxMiddleware
+from qwed_tax.models import PayrollEntry
+from qwed_tax.numeric import (
+    decimal_text,
+    parse_bounded_decimal,
+    parse_bounded_decimal_field,
+    quantize_decimal,
+)
+
+# Out of range (more than 1000 digits either side of the point) or not finite.
+EXTREME_TEXT = ["1E+999999", "-1E+999999", "1E-999999", "5E+999999", "1E+1000", "0." + "0" * 1000 + "1",
+                "NaN", "Infinity", "-Infinity", "sNaN"]
+EXTREME_VALUES = EXTREME_TEXT + [Decimal("1E+999999"), Decimal("5E+999999"), Decimal("1E-999999"),
+                                 Decimal("NaN"), Decimal("sNaN"), Decimal("Infinity"), float("nan"), float("inf")]
+
+
+def _ids(value):
+    return repr(value)[:24]
+
+
+def _size(result):
+    if hasattr(result, "model_dump_json"):
+        return len(result.model_dump_json())
+    return len(json.dumps(result, default=str))
+
+
+# ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
+
+
+class TestDecimalText:
+    @pytest.mark.parametrize("value, text", [
+        (Decimal("1000.50"), "1000.50"), (Decimal("1E+3"), "1000"), (Decimal("-0"), "-0"),
+        (Decimal("0.001"), "0.001"), (Decimal("9" * 1000), "9" * 1000),
+    ], ids=_ids)
+    def test_in_range_values_stay_fixed_point(self, value, text):
+        assert decimal_text(value) == text
+
+    @pytest.mark.parametrize("value, text", [
+        (Decimal("1E+999999"), "1E+999999"), (Decimal("1E-999999"), "1E-999999"), (Decimal("1E+1000"), "1E+1000"),
+        (Decimal("NaN"), "NaN"), (Decimal("Infinity"), "Infinity"), (Decimal("-Infinity"), "-Infinity"),
+    ], ids=_ids)
+    def test_out_of_range_values_stay_compact(self, value, text):
+        # Before, format(value, "f") turned "1E+999999" into a million characters.
+        assert decimal_text(value) == text
+
+
+class TestParseBounded:
+    @pytest.mark.parametrize("value", ["9" * 1000, "0." + "0" * 999 + "1", "-1E+999", "1E-1000", 0, 7, "1000.50"],
+                             ids=_ids)
+    def test_values_inside_the_range_parse(self, value):
+        assert parse_bounded_decimal(value, "amount") == Decimal(str(value))
+
+    @pytest.mark.parametrize("value", ["1" + "0" * 1000, "1E+1000", "0." + "0" * 1000 + "1", "1E-1001", "1E+999999"],
+                             ids=_ids)
+    def test_values_just_outside_the_range_are_refused(self, value):
+        parsed, reason = parse_bounded_decimal_field(value, "amount")
+        assert parsed is None
+        assert reason == "amount is outside the supported numeric range."
+
+    @pytest.mark.parametrize("value", ["", "abc", True, None, "NaN", "Infinity", float("nan")], ids=_ids)
+    def test_malformed_values_keep_their_reason(self, value):
+        _, reason = parse_bounded_decimal_field(value, "amount")
+        assert reason in ("amount must be a numeric value.", "amount must be a finite numeric value.")
+
+    def test_quantize_works_past_the_default_precision(self):
+        # The default 28-digit context raised InvalidOperation at about 1E+26.
+        assert quantize_decimal(Decimal("1E+30") * Decimal("0.3"), Decimal("0.01"), ROUND_HALF_UP) == Decimal("3E+29")
+
+    @pytest.mark.parametrize("value", [Decimal("Infinity"), Decimal("sNaN")], ids=_ids)
+    def test_quantize_turns_decimal_errors_into_value_error(self, value):
+        with pytest.raises(ValueError):
+            quantize_decimal(value, Decimal("0.01"), ROUND_HALF_UP)
+
+
+# ---------------------------------------------------------------------------
+# Guards: each extreme input fails closed with a compact result
+# ---------------------------------------------------------------------------
+
+
+GUARD_CALLS = {
+    "gst.value": lambda v: GSTGuard().verify_gst_split("KA", "KA", v, "18", "90", "90", "0"),
+    "gst.rate": lambda v: GSTGuard().verify_gst_split("KA", "KA", "1000", v, "90", "90", "0"),
+    "gst.cgst": lambda v: GSTGuard().verify_gst_split("KA", "KA", "1000", "18", v, "90", "0"),
+    "gst.igst": lambda v: GSTGuard().verify_gst_split("KA", "MH", "1000", "18", "0", "0", v),
+    "speculation.loss": lambda v: SpeculationGuard().verify_setoff("intraday", v, "f&o"),
+    "tp.price": lambda v: TransferPricingGuard().verify_arms_length_price(v, "100", tolerance_percent="3"),
+    "tp.benchmark": lambda v: TransferPricingGuard().verify_arms_length_price("100", v, tolerance_percent="3"),
+    "tp.tolerance": lambda v: TransferPricingGuard().verify_arms_length_price("100", "100", tolerance_percent=v),
+    "nexus.sales": lambda v: NexusGuard().check_nexus_liability("CA", v, 1, claimed_collects_tax=True),
+    "crypto.income": lambda v: CryptoTaxGuard().verify_flat_tax_rate(v, Decimal("300")),
+    "crypto.claim": lambda v: CryptoTaxGuard().verify_flat_tax_rate(Decimal("1000"), v),
+    "crypto.setoff": lambda v: CryptoTaxGuard().verify_set_off({"VDA": v}),
+    "deposit.age": lambda v: DepositRateGuard().verify_fd_rate(v, Decimal("7"), Decimal("7.5")),
+    "deposit.base": lambda v: DepositRateGuard().verify_fd_rate(65, v, Decimal("7.5")),
+    "deposit.claim": lambda v: DepositRateGuard().verify_fd_rate(65, Decimal("7"), v),
+    "deposit.premium": lambda v: DepositRateGuard().verify_fd_rate(65, Decimal("7"), Decimal("7.5"), v),
+    "fica.ytd": lambda v: PayrollGuard().verify_fica_tax(v, Decimal("1000"), Decimal("62")),
+    "fica.current": lambda v: PayrollGuard().verify_fica_tax(Decimal("1000"), v, Decimal("62")),
+    "fica.claim": lambda v: PayrollGuard().verify_fica_tax(Decimal("1000"), Decimal("1000"), v),
+}
+
+
+def _verified(result):
+    return result.verified if hasattr(result, "verified") else result.get("verified")
+
+
+@pytest.mark.parametrize("value", EXTREME_VALUES, ids=_ids)
+@pytest.mark.parametrize("call", sorted(GUARD_CALLS))
+def test_extreme_input_fails_closed_compactly(call, value):
+    started = time.perf_counter()
+    result = GUARD_CALLS[call](value)
+    assert time.perf_counter() - started < 2
+    assert _verified(result) is False
+    assert _size(result) < 5000
+
+
+@pytest.mark.parametrize("count", [10 ** 5000, 10 ** 1000, -(10 ** 400)], ids=["1e5000", "1e1000", "-1e400"])
+def test_nexus_huge_integer_count_fails_closed(count):
+    # math.isfinite() raised OverflowError for an int too large for a float.
+    result = NexusGuard().check_nexus_liability("NY", "600000", count, claimed_collects_tax=True)
+    assert result["verified"] is False
+
+
+def test_nexus_large_in_range_integer_count_is_compared():
+    # 10**400 is inside the bound; it used to raise OverflowError and is now
+    # simply a count above the threshold.
+    result = NexusGuard().check_nexus_liability("NY", "1", 10 ** 400, claimed_collects_tax=True)
+    assert result["verified"] is True
+    assert result["has_nexus"] is True
+
+
+class TestGstSplitExactness:
+    def test_large_in_range_value_is_computed_exactly(self):
+        value = "1" + "0" * 40 + ".01"
+        expected_half = Decimal(value) * Decimal("18") / Decimal("200")
+        result = GSTGuard().verify_gst_split("KA", "KA", value, "18", str(expected_half), str(expected_half), "0")
+        assert result["verified"] is True
+
+    def test_product_that_needs_more_than_the_exact_digits_fails_closed(self):
+        result = GSTGuard().verify_gst_split("KA", "KA", "9" * 999, "1." + "0" * 998 + "1", "0", "0", "0")
+        assert result["verified"] is False
+        assert "cannot be computed exactly" in result["error"]
+
+
+class TestCryptoSetOff:
+    @pytest.mark.parametrize("losses", [{"vda": Decimal("-100")}, {" Vda ": -5000}, {"VDA": "-1"},
+                                        {"EQUITY": Decimal("-200"), "vda": Decimal("-1")}], ids=_ids)
+    def test_any_spelling_of_the_vda_key_is_blocked(self, losses):
+        # A lower-case "vda" key used to skip the Section 115BBH prohibition.
+        result = CryptoTaxGuard().verify_set_off(losses)
+        assert result.verified is False
+        assert result.audit_trace["outcome"] == "VDA_LOSS_SETOFF_BLOCKED"
+
+    @pytest.mark.parametrize("losses", [{"VDA": float("nan")}, {"VDA": Decimal("NaN")}, {"VDA": "abc"},
+                                        {"VDA": True}, {1: Decimal("-1")}, {"": Decimal("-1")}, None, ["VDA"]],
+                             ids=_ids)
+    def test_unusable_losses_fail_closed(self, losses):
+        # float("nan") < 0 is False, so a NaN VDA loss used to verify.
+        result = CryptoTaxGuard().verify_set_off(losses)
+        assert result.verified is False
+        assert result.audit_trace["outcome"] == "INVALID_INPUT"
+
+    def test_ordinary_losses_still_verify(self):
+        result = CryptoTaxGuard().verify_set_off({"EQUITY": Decimal("-200"), "VDA": Decimal("0")})
+        assert result.verified is True
+
+
+class TestPayrollExactness:
+    def _entry(self, **over):
+        data = {"employee_id": "E1", "gross_pay": "5000.00",
+                "taxes": [{"name": "FIT", "amount": "800.00"}],
+                "deductions": [{"name": "401k", "amount": "500.00", "type": "PRE_TAX"}],
+                "net_pay_claimed": "3700.00", "currency": "USD"}
+        data.update(over)
+        return PayrollEntry.model_validate(data)
+
+    def test_ordinary_entry_still_verifies(self):
+        assert PayrollGuard().verify_gross_to_net(self._entry()).verified is True
+
+    def test_a_cent_beyond_28_digits_is_not_rounded_away(self):
+        # In the default 28-digit context 1E+28 + 0.01 rounded to 1E+28, so a
+        # one-cent discrepancy verified.
+        entry = self._entry(gross_pay="1" + "0" * 28 + ".01", taxes=[], deductions=[],
+                            net_pay_claimed="1" + "0" * 28 + ".00")
+        result = PayrollGuard().verify_gross_to_net(entry)
+        assert result.verified is False
+        assert result.discrepancy == Decimal("0.01")
+
+    @pytest.mark.parametrize("field, value", [("gross_pay", "1E+999999"), ("net_pay_claimed", "1E-999999"),
+                                              ("tax", "5E+999999"), ("deduction", "1E+1000")], ids=_ids)
+    def test_out_of_range_amount_fails_closed(self, field, value):
+        over = {"gross_pay": value} if field == "gross_pay" else {}
+        if field == "net_pay_claimed":
+            over = {"net_pay_claimed": value}
+        if field == "tax":
+            over = {"taxes": [{"name": "A", "amount": value}, {"name": "B", "amount": value}]}
+        if field == "deduction":
+            over = {"deductions": [{"name": "D", "amount": value, "type": "PRE_TAX"}]}
+        result = PayrollGuard().verify_gross_to_net(self._entry(**over))
+        assert result.verified is False
+        assert "outside the supported numeric range" in result.message
+
+    def test_sum_that_cannot_be_exact_fails_closed(self):
+        entry = self._entry(taxes=[{"name": "A", "amount": "1E+999"}, {"name": "B", "amount": "1E-999"}])
+        result = PayrollGuard().verify_gross_to_net(entry)
+        assert result.verified is False
+        assert "cannot be computed exactly" in result.message
+
+    def test_fica_beyond_the_default_precision_is_computed(self):
+        # quantize raised InvalidOperation at about 1E+26 in the default context.
+        result = PayrollGuard().verify_fica_tax(Decimal("1000"), Decimal("1E+30"), Decimal("6.2E+28"))
+        assert result.verified is True
+
+    def test_fica_capped_large_ytd_is_unchanged(self):
+        result = PayrollGuard().verify_fica_tax(Decimal("1E+30"), Decimal("1E+30"), Decimal("10918.20"))
+        assert result.verified is True
+
+
+class TestDepositInputs:
+    def test_text_rates_compare_numerically(self):
+        # A text "7.5" was compared with Decimal("7.50") and never matched.
+        assert DepositRateGuard().verify_fd_rate(65, "7", "7.5").verified is True
+
+    def test_decimal_rates_unchanged(self):
+        assert DepositRateGuard().verify_fd_rate(65, Decimal("7"), Decimal("7.5")).verified is True
+        assert DepositRateGuard().verify_fd_rate(30, Decimal("7"), Decimal("7.5")).verified is False
+
+
+class TestWithholdingBounds:
+    @pytest.mark.parametrize("value", ["1E+999999", "1E-999999", "1E+1000"], ids=_ids)
+    def test_validated_form_refuses_extreme_liability(self, value):
+        with pytest.raises(ValueError):
+            W4Form(employee_id="E1", claim_exempt=True, tax_liability_last_year=value, expect_refund_this_year=True)
+
+    @pytest.mark.parametrize("value", [Decimal("1E+999999"), Decimal("NaN"), Decimal("Infinity"), "0", True],
+                             ids=_ids)
+    def test_unvalidated_form_fails_closed_quickly(self, value):
+        # z3 took seconds on RealVal("1E+999999").
+        form = W4Form.model_construct(employee_id="E1", claim_exempt=True, tax_liability_last_year=value,
+                                      expect_refund_this_year=True)
+        started = time.perf_counter()
+        result = WithholdingGuard().verify_exempt_status(form)
+        assert time.perf_counter() - started < 1
+        assert result["verified"] is False
+        assert result["audit_trace"]["outcome"] == "INVALID_INPUT"
+
+
+# ---------------------------------------------------------------------------
+# Entry points: preflight and middleware never raise on extreme numbers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", EXTREME_TEXT, ids=_ids)
+@pytest.mark.parametrize("intent", [
+    {"action": "pay_invoice", "service_type": "194J", "amount": None, "ytd_paid": "0", "claimed_deduction": "0"},
+    {"action": "remit_money", "remittance_amount_usd": None, "purpose": "education", "fy_usage": "0"},
+    {"action": "trade_tax", "loss_source": "intraday", "loss_amount": None, "profit_source": "f&o"},
+], ids=["pay_invoice", "remit_money", "trade_tax"])
+def test_preflight_extreme_amount_blocks(intent, value):
+    filled = {key: (value if item is None else item) for key, item in intent.items()}
+    report = TaxPreFlight().audit_transaction(filled)
+    assert report["allowed"] is False
+    assert len(json.dumps(report, default=str)) < 5000
+
+
+@pytest.mark.parametrize("value", ["5E+999999", "1E+1000"], ids=_ids)
+def test_middleware_extreme_tax_amount_blocks(value):
+    payload = {"payroll_entry": {"employee_id": "E1", "gross_pay": "5000.00",
+                                 "taxes": [{"name": "A", "amount": value}, {"name": "B", "amount": value}],
+                                 "deductions": [], "net_pay_claimed": "0", "currency": "USD"}}
+    result = QWEDTaxMiddleware().process_ai_payroll_request(payload)
+    assert result["execution_permitted"] is False
+    assert result["status"] != "ARITHMETIC_VERIFIED"

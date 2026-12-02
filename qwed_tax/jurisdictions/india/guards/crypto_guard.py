@@ -5,6 +5,12 @@ from pydantic import BaseModel
 
 from qwed_tax.audit import VDA_115BBH, VDA_SETOFF_PROHIBITION, build_trace
 from qwed_tax.diagnostics import TaxDiagnosticResult
+from qwed_tax.numeric import (
+    INEXACT_ARITHMETIC_MESSAGE,
+    exact_arithmetic,
+    parse_bounded_decimal_field,
+    quantize_decimal,
+)
 
 class AssetClass(str, Enum):
     VDA = "VDA" # Virtual Digital Asset (Crypto/NFT)
@@ -22,7 +28,7 @@ class CryptoTaxGuard:
     Verifies Section 115BBH compliance for Indian Taxation.
     Key Rule: Loss from transfer of VDA cannot be set off against any other income.
     """
-    
+
     def verify_set_off(self, losses: Dict[str, Decimal], gains: Optional[Dict[str, Decimal]] = None) -> TaxResult:
         """
         Verifies if the proposed set-off of losses is legal.
@@ -40,27 +46,78 @@ class CryptoTaxGuard:
                 audit_trace=build_trace(VDA_115BBH, "GAIN_SIDE_NOT_IMPLEMENTED", {"has_gains": True}),
             )
 
-        # Rule 1: Check for VDA Losses being used
-        if "VDA" in losses and losses["VDA"] < 0:
+        parsed_losses, invalid = self._parse_losses(losses)
+        if invalid is not None:
+            return invalid
+
+        # Rule 1: Check for VDA Losses being used. Keys are matched without
+        # regard to case or padding, and every value is a finite, in-range
+        # number, so a lower-case "vda" key or a float NaN loss cannot skip
+        # the prohibition (#69).
+        vda_losses = [value for key, value in parsed_losses if key == "VDA"]
+        if any(value < 0 for value in vda_losses):
             return TaxResult(
                 verified=False,
                 message="⚠️ Section 115BBH Alert: Loss from VDA (Crypto/NFT) cannot be set off against any other income. It must lapse.",
                 allowed_set_off=Decimal(0),
-                audit_trace=build_trace(VDA_SETOFF_PROHIBITION, "VDA_LOSS_SETOFF_BLOCKED", {"vda_loss": str(losses["VDA"])}),
+                audit_trace=build_trace(
+                    VDA_SETOFF_PROHIBITION, "VDA_LOSS_SETOFF_BLOCKED", {"vda_loss": str(min(vda_losses))}
+                ),
             )
-            
+
         return TaxResult(
             verified=True,
             message="✅ No restricted VDA loss set-off detected.",
             allowed_set_off=Decimal(0),
-            audit_trace=build_trace(VDA_115BBH, "NO_VDA_LOSS_SETOFF", {"losses": {k: str(v) for k, v in losses.items()}}),
+            audit_trace=build_trace(
+                VDA_115BBH, "NO_VDA_LOSS_SETOFF", {"losses": {key: str(value) for key, value in parsed_losses}}
+            ),
         )
-            
+
+    @staticmethod
+    def _parse_losses(losses: Any):
+        """([(KEY, value)], None), or (None, a fail-closed TaxResult)."""
+        def invalid(reason: str) -> TaxResult:
+            return TaxResult(
+                verified=False,
+                message=reason,
+                allowed_set_off=Decimal(0),
+                audit_trace=build_trace(VDA_SETOFF_PROHIBITION, "INVALID_INPUT", {"reason": reason}),
+            )
+
+        if not isinstance(losses, dict):
+            return None, invalid("losses must be a mapping of income head to amount.")
+        parsed = []
+        for key, value in losses.items():
+            if not isinstance(key, str) or not key.strip():
+                return None, invalid("Each losses key must be a non-empty income head name.")
+            amount, reason = parse_bounded_decimal_field(value, f"losses[{key.strip().upper()!r}]")
+            if reason is not None:
+                return None, invalid(reason)
+            parsed.append((key.strip().upper(), amount))
+        return parsed, None
+
     def verify_flat_tax_rate(self, vda_income: Decimal, claimed_tax: Decimal) -> TaxResult:
         """
         Verifies strict 30% tax on positive VDA income (plus cess usually, simplified here).
         """
         EXPECTED_RATE = Decimal("0.30")
+
+        # Finite, in-range inputs only: NaN or an extreme value used to raise
+        # InvalidOperation out of the comparisons or the rounding below (#69).
+        for name, value in (("vda_income", vda_income), ("claimed_tax", claimed_tax)):
+            parsed, reason = parse_bounded_decimal_field(value, name)
+            if reason is not None:
+                return TaxResult(
+                    verified=False,
+                    message=reason,
+                    allowed_set_off=Decimal(0),
+                    audit_trace=build_trace(VDA_115BBH, "INVALID_INPUT", {"field": name}),
+                )
+            if name == "vda_income":
+                vda_income = parsed
+            else:
+                claimed_tax = parsed
 
         if vda_income == 0:
             if claimed_tax == 0:
@@ -85,8 +142,18 @@ class CryptoTaxGuard:
                 audit_trace=build_trace(VDA_115BBH, "NEGATIVE_INCOME", {"vda_income": str(vda_income)}),
             )
 
-        expected_tax = (vda_income * EXPECTED_RATE).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        claimed_quantized = claimed_tax.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        try:
+            with exact_arithmetic():
+                expected_exact = vda_income * EXPECTED_RATE
+            expected_tax = quantize_decimal(expected_exact, Decimal("0.01"), ROUND_HALF_UP)
+            claimed_quantized = quantize_decimal(claimed_tax, Decimal("0.01"), ROUND_HALF_UP)
+        except ValueError:
+            return TaxResult(
+                verified=False,
+                message=INEXACT_ARITHMETIC_MESSAGE,
+                allowed_set_off=Decimal(0),
+                audit_trace=build_trace(VDA_115BBH, "INEXACT", {"vda_income": str(vda_income)}),
+            )
 
         if claimed_quantized == expected_tax:
              return TaxResult(

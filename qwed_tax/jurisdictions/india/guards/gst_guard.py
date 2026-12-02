@@ -312,6 +312,11 @@ class GSTGuard:
     # total be off by four paise.
     _PAISA = Decimal("0.01")
     _MAX_LOCATION_LENGTH = 64
+    # gst_rate is in percent. No GST rate can exceed 40%: IGST Act s.5(1)
+    # caps IGST at 40%, and CGST Act s.9(1) and the SGST Acts cap each half
+    # at 20%. InputCreditGuard caps tax paid at the same 40%.
+    _MAX_GST_RATE_PERCENT = Decimal("40")
+    MAX_GST_RATE_MESSAGE = "gst_rate must not exceed 40 (percent), the statutory maximum GST rate."
     SPLIT_ROUNDING_POLICY = (
         "Each leg is rounded to the nearest paisa, half up; claims must match exactly, no tolerance."
     )
@@ -326,9 +331,10 @@ class GSTGuard:
 
     @staticmethod
     def _parse_split_inputs(values: Dict[str, Any]) -> Tuple[Dict[str, Decimal], Optional[str]]:
-        """Parse all numeric inputs to Decimal, rejecting negatives and values
-        outside the exact range (#68, #69): (parsed, None) or ({}, reason),
-        where reason is a fixed message built from the field name."""
+        """Parse all numeric inputs to Decimal, rejecting negatives, values
+        outside the exact range (#68, #69) and a gst_rate above the statutory
+        maximum (#76): (parsed, None) or ({}, reason), where reason is a
+        fixed message that never echoes the value."""
         parsed: Dict[str, Decimal] = {}
         for field in GSTGuard._NUMERIC_FIELDS:
             amount, reason = parse_bounded_decimal_field(values[field], field)
@@ -337,6 +343,10 @@ class GSTGuard:
             if amount < 0:
                 return {}, f"{field} must be non-negative."
             parsed[field] = amount
+        # Before this check a split at 500% or 1E+6% verified: the arithmetic
+        # was right for the rate given, but no supply can carry that rate.
+        if parsed["gst_rate"] > GSTGuard._MAX_GST_RATE_PERCENT:
+            return {}, GSTGuard.MAX_GST_RATE_MESSAGE
         return parsed, None
 
     @staticmethod
@@ -373,10 +383,13 @@ class GSTGuard:
           - Inter-state (supplier_state != place_of_supply):
                 IGST = taxable_value * rate, and CGST/SGST must be 0.
 
-        This verifies the *split*, not the rate itself (rate is an input).
+        This verifies the *split*, not the rate itself: the rate is an input,
+        and is only checked against the statutory maximum of 40%, not against
+        the rate notified for the goods or services.
         Each leg is rounded to the nearest paisa, half up, and the claim must
         match it exactly (SPLIT_ROUNDING_POLICY, recorded in audit_trace).
-        Fails closed on missing states or non-finite/negative numeric inputs.
+        Fails closed on missing states, non-finite/negative numeric inputs,
+        and a gst_rate above 40.
         """
         if not isinstance(supplier_state, str) or not supplier_state.strip():
             return {"verified": False, "error": "supplier_state is required."}

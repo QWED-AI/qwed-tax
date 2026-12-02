@@ -5,9 +5,13 @@ is out of its domain:
 
 * InputCreditGuard certified a credit larger than the invoice could carry.
 * CryptoTaxGuard rounded the claim before comparing, so 300.004 verified.
-* GSTGuard allowed two paise per leg, so the total could be off by four.
+* GSTGuard allowed two paise per leg, so the total could be off by four, and
+  verified a split at any rate, such as 500%.
 * CapitalGainsGuard compared rates as text, so a correct "12.50" was refused.
 * NexusGuard accepted a fractional transaction count.
+
+ValuationGuard accepting "Infinity", the issue's first item, was fixed by #95;
+the tests here cover every input and the TaxPreFlight route the issue named.
 """
 
 from decimal import Context, Decimal, localcontext
@@ -19,6 +23,7 @@ from qwed_tax.diagnostics import TaxDiagnosticStatus
 from qwed_tax.guards.capital_gains_guard import CapitalGainsGuard
 from qwed_tax.guards.indirect_tax_guard import InputCreditGuard
 from qwed_tax.guards.nexus_guard import NexusGuard
+from qwed_tax.guards.valuation_guard import ValuationGuard
 from qwed_tax.jurisdictions.india.guards.crypto_guard import CryptoTaxGuard
 from qwed_tax.jurisdictions.india.guards.gst_guard import GSTGuard
 from qwed_tax.numeric import INEXACT_ARITHMETIC_MESSAGE, exact_product
@@ -371,6 +376,69 @@ class TestGSTSplitPolicy:
         assert res["verified"] is False
         assert "IGST claimed on an intra-state supply" in res["error"]
 
+    @pytest.mark.parametrize(
+        "rate",
+        [
+            "40.01",
+            "40.0000000001",
+            "41",
+            "100",
+            "500",  # verified on main with 2500 per leg
+            "1E+6",
+            "4.0001E+1",
+            " 41 ",
+            "41\n",
+            41,
+            40.5,
+            Decimal("40.000001"),
+            _digits("41", 0x0660),  # Arabic-Indic digits
+            _digits("41", 0xFF10),  # fullwidth digits
+            "9" * 1000,
+        ],
+        ids=_short_id,
+    )
+    def test_rate_above_the_statutory_maximum_fails_closed(self, rate):
+        # A claim computed correctly for the rate given used to verify.
+        res = self.guard.verify_gst_split("KA", "KA", "1000", rate, "250", "250", "0")
+        assert res["verified"] is False
+        assert res["error"] == GSTGuard.MAX_GST_RATE_MESSAGE
+        assert "audit_trace" not in res
+
+    @pytest.mark.parametrize("supplier, place", [("KA", "KA"), ("KA", "MH")])
+    def test_rate_above_maximum_blocks_both_supply_types(self, supplier, place):
+        legs = ("2500", "2500", "0") if supplier == place else ("0", "0", "5000")
+        res = self.guard.verify_gst_split(supplier, place, "1000", "500", *legs)
+        assert res["verified"] is False
+        assert res["error"] == GSTGuard.MAX_GST_RATE_MESSAGE
+
+    @pytest.mark.parametrize(
+        "rate, legs",
+        [
+            ("40", ("200", "200", "0")),
+            ("40.00", ("200", "200", "0")),
+            ("4E+1", ("200", "200", "0")),
+            (_digits("40", 0xFF10), ("200", "200", "0")),
+            ("28", ("140", "140", "0")),  # the top rate before 22.09.2025
+            ("0", ("0", "0", "0")),
+            ("0.25", ("1.25", "1.25", "0")),
+        ],
+        ids=repr,
+    )
+    def test_rate_at_or_below_the_maximum_still_verifies(self, rate, legs):
+        res = self.guard.verify_gst_split("KA", "KA", "1000", rate, *legs)
+        assert res["verified"] is True
+
+    @pytest.mark.parametrize("rate", ["NaN", "Infinity", "40%", "4" + chr(0x200B) + "1", "", None, True])
+    def test_malformed_rate_still_fails_closed(self, rate):
+        res = self.guard.verify_gst_split("KA", "KA", "1000", rate, "200", "200", "0")
+        assert res["verified"] is False
+        assert "gst_rate" in res["error"]
+
+    def test_malformed_claim_is_reported_before_the_rate(self):
+        res = self.guard.verify_gst_split("KA", "KA", "1000", "500", "abc", "2500", "0")
+        assert res["verified"] is False
+        assert "claimed_cgst" in res["error"]
+
 
 # --- CapitalGainsGuard: rates compared as numbers ---------------------------------
 
@@ -482,6 +550,68 @@ class TestCapitalGainsRate:
         assert TaxPreFlight().audit_transaction(intent)["allowed"] is True
         intent["claimed_rate"] = "12.51"
         assert TaxPreFlight().audit_transaction(intent)["allowed"] is False
+
+
+# --- ValuationGuard: non-finite inputs (issue item 1, fixed by #95) -------------
+
+_CONVERSION = {"investment": "100000", "cap_price": "10", "discount": "0.2", "next_round_price": "5"}
+_PREFLIGHT_FIELDS = {
+    "investment": "investment_amount",
+    "cap_price": "cap_price",
+    "discount": "discount",
+    "next_round_price": "next_round_price",
+}
+_NON_FINITE = ["Infinity", "-Infinity", "inf", "NaN", "sNaN", " Infinity "]
+
+
+class TestValuationNonFinite:
+    def setup_method(self):
+        self.guard = ValuationGuard()
+
+    def test_baseline_conversion_verifies(self):
+        # The cap gives 10, the discount gives 4, so 100000 converts at 4.
+        res = self.guard.verify_conversion(*_CONVERSION.values(), claimed_shares="25000")
+        assert res["verified"] is True
+        assert ValuationGuard.to_diagnostic(res).status is TaxDiagnosticStatus.VERIFIED
+
+    @pytest.mark.parametrize("value", _NON_FINITE)
+    @pytest.mark.parametrize("field", list(_CONVERSION))
+    def test_non_finite_input_fails_closed(self, field, value):
+        args = {**_CONVERSION, field: value}
+        res = self.guard.verify_conversion(*args.values(), claimed_shares="25000")
+        assert res["verified"] is False
+        assert res["error"] == "Invalid numerical input for valuation."
+        assert ValuationGuard.to_diagnostic(res).status is not TaxDiagnosticStatus.VERIFIED
+
+    @pytest.mark.parametrize("value", ["Infinity", "NaN"])
+    @pytest.mark.parametrize("claim", ["claimed_shares", "claimed_price"])
+    def test_non_finite_claim_does_not_verify(self, claim, value):
+        res = self.guard.verify_conversion(*_CONVERSION.values(), **{claim: value})
+        assert res["verified"] is False
+
+
+class TestPreflightCorporateActionNonFinite:
+    def _intent(self, **overrides):
+        intent = {
+            "action": "corporate_action",
+            "investment_round": "convertible_note",
+            **{_PREFLIGHT_FIELDS[field]: value for field, value in _CONVERSION.items()},
+            "claimed_shares": "25000",
+        }
+        intent.update(overrides)
+        return intent
+
+    def test_baseline_is_allowed(self):
+        report = TaxPreFlight().audit_transaction(self._intent())
+        assert report["allowed"] is True
+
+    @pytest.mark.parametrize("value", _NON_FINITE)
+    @pytest.mark.parametrize("field", list(_PREFLIGHT_FIELDS.values()))
+    def test_non_finite_input_blocks(self, field, value):
+        # The issue's reproduction: an "Infinity" investment was allowed.
+        report = TaxPreFlight().audit_transaction(self._intent(**{field: value}))
+        assert report["allowed"] is False
+        assert report["blocks"] == ["Invalid numerical input for valuation."]
 
 
 # --- NexusGuard: whole-number transaction counts ------------------------------

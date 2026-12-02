@@ -13,6 +13,11 @@ from qwed_tax.numeric import (
     quantize_decimal,
 )
 
+# Income head names are short; a longer key is refused before it is folded
+# or echoed in a trace.
+_MAX_HEAD_LENGTH = 256
+
+
 class AssetClass(str, Enum):
     VDA = "VDA" # Virtual Digital Asset (Crypto/NFT)
     EQUITY = "EQUITY"
@@ -71,7 +76,9 @@ class CryptoTaxGuard:
             message="✅ No restricted VDA loss set-off detected.",
             allowed_set_off=Decimal(0),
             audit_trace=build_trace(
-                VDA_115BBH, "NO_VDA_LOSS_SETOFF", {"losses": [[key, str(value)] for key, value in parsed_losses]}
+                VDA_115BBH, "NO_VDA_LOSS_SETOFF",
+                # Sorted, so the same losses in another order give the same proof.
+                {"losses": sorted([key, str(value)] for key, value in parsed_losses)},
             ),
         )
 
@@ -92,7 +99,9 @@ class CryptoTaxGuard:
         for key, value in losses.items():
             head = CryptoTaxGuard._income_head(key)
             if head is None:
-                return None, invalid("Each losses key must be a non-empty income head name.")
+                return None, invalid(
+                    f"Each losses key must be a non-empty income head name of at most {_MAX_HEAD_LENGTH} characters."
+                )
             amount, reason = parse_bounded_decimal_field(value, f"losses[{head!r}]")
             if reason is not None:
                 return None, invalid(reason)
@@ -107,7 +116,7 @@ class CryptoTaxGuard:
         compatibility forms folded (full-width VDA), so neither can make a
         VDA loss look like another head.
         """
-        if not isinstance(key, str):
+        if not isinstance(key, str) or len(key) > _MAX_HEAD_LENGTH:
             return None
         visible = "".join(ch for ch in key if unicodedata.category(ch) != "Cf")
         head = unicodedata.normalize("NFKC", visible).strip().upper()

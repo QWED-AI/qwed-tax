@@ -12,6 +12,7 @@ from qwed_tax.numeric import (
     decimal_text,
     exact_arithmetic,
     minimal_decimal,
+    parse_bounded_decimal,
     parse_decimal_input,
     safe_text,
     within_exact_range,
@@ -361,9 +362,11 @@ class RemittanceGuard:
         """
         Deterministically calculates Tax Collected at Source (TCS).
         Rule: Education (Loan) = 0.5%, Education (Self) = 5%, Other = 20%
-        Returns a Decimal and raises ValueError on invalid numeric input.
+        Returns a Decimal and raises ValueError on invalid numeric input,
+        including an amount outside the exact range: an exponent past the
+        decimal limit (1E+1000000) raised decimal.Overflow (#69).
         """
-        amt = parse_decimal_input(amount_inr, "amount_inr")
+        amt = parse_bounded_decimal(amount_inr, "amount_inr")
         threshold = Decimal("700000") # 7 Lakhs exemption
 
         if amt <= threshold:
@@ -379,4 +382,5 @@ class RemittanceGuard:
         else:
             rate = Decimal("0.20") # New 20% rule for tours/investments (Oct 1 2023)
 
-        return taxable_amount * rate
+        with exact_arithmetic(allow_dropped_zeros=True):
+            return taxable_amount * rate

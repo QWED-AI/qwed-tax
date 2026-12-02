@@ -386,6 +386,20 @@ class TestCryptoKeyForms:
         assert result.verified is False
         assert result.audit_trace["outcome"] == "VDA_LOSS_SETOFF_BLOCKED"
 
+    def test_proof_does_not_depend_on_the_order_of_losses(self):
+        # Devin, cubic: the same losses in another order gave another proof.
+        first = CryptoTaxGuard().verify_set_off({"EQUITY": Decimal("-1"), "BUSINESS": Decimal("-2")})
+        second = CryptoTaxGuard().verify_set_off({"BUSINESS": Decimal("-2"), "EQUITY": Decimal("-1")})
+        assert CryptoTaxGuard.to_diagnostic(first).proof_ref == CryptoTaxGuard.to_diagnostic(second).proof_ref
+
+    @pytest.mark.parametrize("key", ["E" * 257, "VDA" + " " * 300], ids=["257 chars", "padded VDA"])
+    def test_over_long_key_fails_closed(self, key):
+        # cubic: a key of any length was folded and echoed in the trace.
+        result = CryptoTaxGuard().verify_set_off({key: Decimal("-1")})
+        assert result.verified is False
+        assert result.audit_trace["outcome"] == "INVALID_INPUT"
+        assert _size(result) < 2000
+
     def test_trace_keeps_every_loss_when_keys_collide(self):
         # cubic: "EQUITY" and " equity " used to collapse into one trace entry.
         result = CryptoTaxGuard().verify_set_off({"EQUITY": Decimal("-1"), " equity ": Decimal("-2")})
@@ -407,3 +421,16 @@ class TestPaddedZeros:
 
     def test_transfer_pricing_padded_price_verifies(self):
         assert TransferPricingGuard().verify_arms_length_price("100." + "0" * 997, "100." + "0" * 997)["verified"] is True
+
+
+@pytest.mark.parametrize("amount", ["1E+1000000", "-1E+1000000", "9E+999999999", "1E+1000", 10 ** 5000],
+                         ids=_ids)
+def test_calculate_tcs_raises_value_error_not_overflow(amount):
+    # Sentry: an exponent past the decimal limit raised decimal.Overflow; the
+    # documented contract is ValueError.
+    with pytest.raises(ValueError):
+        RemittanceGuard().calculate_tcs(amount, "education")
+
+
+def test_calculate_tcs_ordinary_amount_unchanged():
+    assert RemittanceGuard().calculate_tcs("900000", "education") == Decimal("10000.00")

@@ -38,7 +38,7 @@ class DepositRateGuard:
         is_senior = age >= 60
         if is_senior:
             try:
-                with exact_arithmetic():
+                with exact_arithmetic(allow_dropped_zeros=True):
                     expected_rate = base_rate + senior_premium
             except ValueError:
                 return self._invalid(INEXACT_ARITHMETIC_MESSAGE)

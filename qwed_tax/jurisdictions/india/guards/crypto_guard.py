@@ -1,3 +1,4 @@
+import unicodedata
 from decimal import Decimal, ROUND_HALF_UP
 from enum import Enum
 from typing import Any, Dict, Optional
@@ -70,7 +71,7 @@ class CryptoTaxGuard:
             message="✅ No restricted VDA loss set-off detected.",
             allowed_set_off=Decimal(0),
             audit_trace=build_trace(
-                VDA_115BBH, "NO_VDA_LOSS_SETOFF", {"losses": {key: str(value) for key, value in parsed_losses}}
+                VDA_115BBH, "NO_VDA_LOSS_SETOFF", {"losses": [[key, str(value)] for key, value in parsed_losses]}
             ),
         )
 
@@ -89,13 +90,28 @@ class CryptoTaxGuard:
             return None, invalid("losses must be a mapping of income head to amount.")
         parsed = []
         for key, value in losses.items():
-            if not isinstance(key, str) or not key.strip():
+            head = CryptoTaxGuard._income_head(key)
+            if head is None:
                 return None, invalid("Each losses key must be a non-empty income head name.")
-            amount, reason = parse_bounded_decimal_field(value, f"losses[{key.strip().upper()!r}]")
+            amount, reason = parse_bounded_decimal_field(value, f"losses[{head!r}]")
             if reason is not None:
                 return None, invalid(reason)
-            parsed.append((key.strip().upper(), amount))
+            parsed.append((head, amount))
         return parsed, None
+
+    @staticmethod
+    def _income_head(key: Any):
+        """The canonical income head for a losses key, or None.
+
+        Format characters (zero-width space, joiners) are dropped and
+        compatibility forms folded (full-width VDA), so neither can make a
+        VDA loss look like another head.
+        """
+        if not isinstance(key, str):
+            return None
+        visible = "".join(ch for ch in key if unicodedata.category(ch) != "Cf")
+        head = unicodedata.normalize("NFKC", visible).strip().upper()
+        return head or None
 
     def verify_flat_tax_rate(self, vda_income: Decimal, claimed_tax: Decimal) -> TaxResult:
         """
@@ -143,7 +159,7 @@ class CryptoTaxGuard:
             )
 
         try:
-            with exact_arithmetic():
+            with exact_arithmetic(allow_dropped_zeros=True):
                 expected_exact = vda_income * EXPECTED_RATE
             expected_tax = quantize_decimal(expected_exact, Decimal("0.01"), ROUND_HALF_UP)
             claimed_quantized = quantize_decimal(claimed_tax, Decimal("0.01"), ROUND_HALF_UP)

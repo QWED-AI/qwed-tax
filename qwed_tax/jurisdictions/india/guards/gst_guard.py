@@ -406,7 +406,7 @@ class GSTGuard:
         # rounds silently, and an extreme one raised decimal.Overflow out of
         # this method (#69). A result that cannot be exact fails closed.
         try:
-            with exact_arithmetic():
+            with exact_arithmetic(allow_dropped_zeros=True):
                 total_tax = parsed["taxable_value"] * parsed["gst_rate"] / Decimal("100")
                 expected = self._expected_split(total_tax, is_interstate)
                 mismatches = [

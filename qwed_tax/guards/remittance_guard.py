@@ -13,6 +13,7 @@ from qwed_tax.numeric import (
     exact_arithmetic,
     minimal_decimal,
     parse_decimal_input,
+    safe_text,
     within_exact_range,
 )
 
@@ -218,7 +219,7 @@ class RemittanceGuard:
             return {
                 "verified": False,
                 "error": f"BLOCKED: {exc}",
-                "audit_trace": build_trace(LRS_LIMIT, "INVALID_INPUT", {"amount_usd": str(amount_usd), "financial_year_usage": str(financial_year_usage)}),
+                "audit_trace": build_trace(LRS_LIMIT, "INVALID_INPUT", {"amount_usd": safe_text(amount_usd), "financial_year_usage": safe_text(financial_year_usage)}),
             }
 
         if current_txn < 0:

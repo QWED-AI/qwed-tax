@@ -2,7 +2,7 @@ from typing import Dict, Any
 
 from qwed_tax.audit import SPECULATIVE_43_5, SPECULATIVE_SETOFF_73, build_trace
 from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import decimal_text, parse_bounded_decimal
+from qwed_tax.numeric import decimal_text, parse_bounded_decimal, safe_text
 
 class SpeculationGuard:
     """
@@ -33,9 +33,10 @@ class SpeculationGuard:
             return {
                 "verified": False,
                 "error": str(exc),
-                "fix": "Provide a finite numeric loss amount.",
+                "fix": "Provide a finite numeric loss amount within the supported range.",
                 "audit_trace": build_trace(
-                    SPECULATIVE_43_5, "INVALID_INPUT", {"loss_source": loss_source, "loss_amount": str(loss_amount)}
+                    SPECULATIVE_43_5, "INVALID_INPUT",
+                    {"loss_source": loss_source, "loss_amount": safe_text(loss_amount)},
                 ),
             }
 

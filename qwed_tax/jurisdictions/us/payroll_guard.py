@@ -35,7 +35,7 @@ class PayrollGuard:
         # 28-digit context must not round a large sum silently. A total that
         # cannot be computed exactly fails closed.
         try:
-            with exact_arithmetic():
+            with exact_arithmetic(allow_dropped_zeros=True):
                 total_tax = sum((t.amount for t in entry.taxes), Decimal("0.00"))
                 total_deductions = sum((d.amount for d in entry.deductions), Decimal("0.00"))
                 calculated_net = gross - total_tax - total_deductions
@@ -77,7 +77,7 @@ class PayrollGuard:
         gross_ytd, current_gross, claimed_ss_tax = parsed
 
         try:
-            with exact_arithmetic():
+            with exact_arithmetic(allow_dropped_zeros=True):
                 # Calculate taxable amount for this period
                 previous_ytd = gross_ytd - current_gross
 
@@ -100,7 +100,7 @@ class PayrollGuard:
             # Round to 2 decimals, in a context wide enough not to fail at
             # the default 28-digit precision.
             expected_tax = quantize_decimal(expected_tax, Decimal("0.01"), ROUND_HALF_EVEN)
-            with exact_arithmetic():
+            with exact_arithmetic(allow_dropped_zeros=True):
                 diff = claimed_ss_tax - expected_tax
         except ValueError:
             return self._invalid(INEXACT_ARITHMETIC_MESSAGE)

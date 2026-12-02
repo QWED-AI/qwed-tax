@@ -44,7 +44,7 @@ class TransferPricingGuard:
         # Exact arithmetic, so the range is not rounded silently; a range that
         # cannot be computed exactly fails closed (#69).
         try:
-            with exact_arithmetic():
+            with exact_arithmetic(allow_dropped_zeros=True):
                 tolerance = tolerance_value / Decimal("100")
                 lower_bound = alp_price * (Decimal("1") - tolerance)
                 upper_bound = alp_price * (Decimal("1") + tolerance)

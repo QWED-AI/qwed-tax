@@ -75,17 +75,36 @@ def within_exact_range(value: Decimal) -> bool:
     return value.adjusted() < EXACT_DIGITS and value.as_tuple().exponent >= -EXACT_DIGITS
 
 
+# The longest text an in-range number needs: 2 * EXACT_DIGITS digits, plus a
+# sign, a point, an exponent and some padding. Longer text is refused before
+# it is parsed.
+_MAX_NUMBER_TEXT = 2 * EXACT_DIGITS + 64
+# An int with more bits than this has more than EXACT_DIGITS digits.
+_MAX_INT_BITS = int(EXACT_DIGITS * 3.33) + 8
+
+
 def parse_bounded_decimal_field(value: Any, field_name: str) -> Tuple[Optional[Decimal], Optional[str]]:
     """parse_decimal_field, plus the exact range: (value, None) or (None, reason).
 
     A value with more than EXACT_DIGITS digits either side of the point
     ("1E+999999", "1E-999999") is refused before any arithmetic or
     formatting can overflow, run out of precision or expand it (#68, #69).
-    The reason is a fixed message built from the field name only.
+    Over-long text and huge ints are refused before they are parsed, so
+    rejecting them costs little; an int is converted without str(), which
+    raises past the interpreter's 4300-digit limit. The reason is a fixed
+    message built from the field name only.
     """
-    parsed, reason = parse_decimal_field(value, field_name)
+    out_of_range = f"{field_name} is outside the supported numeric range."
+    if isinstance(value, str) and len(value) > _MAX_NUMBER_TEXT:
+        return None, out_of_range
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value.bit_length() > _MAX_INT_BITS:
+            return None, out_of_range
+        parsed, reason = Decimal(value), None
+    else:
+        parsed, reason = parse_decimal_field(value, field_name)
     if reason is None and not within_exact_range(parsed):
-        return None, f"{field_name} is outside the supported numeric range."
+        return None, out_of_range
     return parsed, reason
 
 
@@ -148,6 +167,20 @@ def same_decimal_values(values: Iterable[Any]) -> bool:
             return False
         parsed.append(candidate)
     return bool(parsed) and all(item == parsed[0] for item in parsed)
+
+
+def safe_text(value: Any, limit: int = 100) -> str:
+    """A short text form of a caller-supplied value, for traces and messages.
+
+    str() of an int past the interpreter's digit limit raises ValueError, so
+    an error path that echoes the raw input could raise again; this never
+    raises and never returns more than `limit` characters.
+    """
+    try:
+        text = str(value)
+    except ValueError:
+        return f"<{type(value).__name__} too large to display>"
+    return text if len(text) <= limit else text[:limit] + "..."
 
 
 def decimal_text(value: Decimal) -> str:

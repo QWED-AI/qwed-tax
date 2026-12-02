@@ -8,12 +8,13 @@ multi-second solver call.
 
 import json
 import time
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Context, Decimal, ROUND_HALF_UP, localcontext
 
 import pytest
 
 from qwed_tax import TaxPreFlight
 from qwed_tax.guards.nexus_guard import NexusGuard
+from qwed_tax.guards.remittance_guard import RemittanceGuard
 from qwed_tax.guards.speculation_guard import SpeculationGuard
 from qwed_tax.guards.transfer_pricing_guard import TransferPricingGuard
 from qwed_tax.jurisdictions.india.guards.crypto_guard import CryptoTaxGuard
@@ -28,6 +29,7 @@ from qwed_tax.numeric import (
     parse_bounded_decimal,
     parse_bounded_decimal_field,
     quantize_decimal,
+    safe_text,
 )
 
 # Out of range (more than 1000 digits either side of the point) or not finite.
@@ -38,7 +40,10 @@ EXTREME_VALUES = EXTREME_TEXT + [Decimal("1E+999999"), Decimal("5E+999999"), Dec
 
 
 def _ids(value):
-    return repr(value)[:24]
+    try:
+        return repr(value)[:24]
+    except ValueError:  # an int past the interpreter's str-conversion digit limit
+        return f"<huge {type(value).__name__}>"
 
 
 def _size(result):
@@ -156,9 +161,20 @@ def test_nexus_large_in_range_integer_count_is_compared():
 
 class TestGstSplitExactness:
     def test_large_in_range_value_is_computed_exactly(self):
-        value = "1" + "0" * 40 + ".01"
-        expected_half = Decimal(value) * Decimal("18") / Decimal("200")
-        result = GSTGuard().verify_gst_split("KA", "KA", value, "18", str(expected_half), str(expected_half), "0")
+        # The default 28-digit rounding error here (0.045) is above the split
+        # tolerance, so a guard that rounds would accept the rounded claim.
+        value = "1" + "0" * 40 + ".50"
+        with localcontext(Context(prec=2000)):
+            exact_half = Decimal(value) * Decimal("18") / Decimal("200")
+        rounded_half = Decimal(value) * Decimal("18") / Decimal("200")
+        guard = GSTGuard()
+        assert guard.verify_gst_split("KA", "KA", value, "18", str(exact_half), str(exact_half), "0")["verified"] is True
+        assert guard.verify_gst_split("KA", "KA", value, "18", str(rounded_half), str(rounded_half), "0")["verified"] is False
+
+    def test_padded_zeros_do_not_make_a_product_inexact(self):
+        # cubic: a product that drops only trailing zeros past 1000 digits is exact.
+        value = "1000." + "0" * 996
+        result = GSTGuard().verify_gst_split("KA", "KA", value, "18", "90", "90", "0")
         assert result["verified"] is True
 
     def test_product_that_needs_more_than_the_exact_digits_fails_closed(self):
@@ -277,14 +293,18 @@ class TestWithholdingBounds:
 
 @pytest.mark.parametrize("value", EXTREME_TEXT, ids=_ids)
 @pytest.mark.parametrize("intent", [
-    {"action": "pay_invoice", "service_type": "194J", "amount": None, "ytd_paid": "0", "claimed_deduction": "0"},
+    {"action": "pay_invoice", "service_type": "194J", "amount": None, "ytd_payment": "0", "claimed_deduction": "0"},
     {"action": "remit_money", "remittance_amount_usd": None, "purpose": "education", "fy_usage": "0"},
-    {"action": "trade_tax", "loss_source": "intraday", "loss_amount": None, "profit_source": "f&o"},
+    {"action": "trade_tax", "loss_head": "intraday", "loss_amount": None, "offset_head": "f&o"},
 ], ids=["pay_invoice", "remit_money", "trade_tax"])
 def test_preflight_extreme_amount_blocks(intent, value):
     filled = {key: (value if item is None else item) for key, item in intent.items()}
     report = TaxPreFlight().audit_transaction(filled)
     assert report["allowed"] is False
+    # The block must come from the guard, not from a missing-field path.
+    assert report["checks_run"]
+    assert not any("complete verifiable claim" in block or "missing required fields" in block
+                   for block in report["blocks"])
     assert len(json.dumps(report, default=str)) < 5000
 
 
@@ -296,3 +316,94 @@ def test_middleware_extreme_tax_amount_blocks(value):
     result = QWEDTaxMiddleware().process_ai_payroll_request(payload)
     assert result["execution_permitted"] is False
     assert result["status"] != "ARITHMETIC_VERIFIED"
+
+
+# ---------------------------------------------------------------------------
+# Review round 1 on #101
+# ---------------------------------------------------------------------------
+
+
+class TestIntakeEdges:
+    @pytest.mark.parametrize("value", [10 ** 5000, -(10 ** 5000), 10 ** 1000], ids=["1e5000", "-1e5000", "1e1000"])
+    def test_huge_ints_are_refused_without_str(self, value):
+        # str() of an int past 4300 digits raises; the bound must not need it.
+        parsed, reason = parse_bounded_decimal_field(value, "amount")
+        assert parsed is None
+        assert reason == "amount is outside the supported numeric range."
+
+    def test_largest_in_range_int_parses(self):
+        assert parse_bounded_decimal(9 * 10 ** 999, "amount") == Decimal(9 * 10 ** 999)
+
+    @pytest.mark.parametrize("value", ["1" * 3000, "0" * 5000 + "1", " " * 3000 + "5"], ids=["digits", "zeros", "spaces"])
+    def test_over_long_text_is_refused_before_parsing(self, value):
+        assert parse_bounded_decimal_field(value, "amount")[1] == "amount is outside the supported numeric range."
+
+    @pytest.mark.parametrize("value", ["0E+999999999", "0E-999999999", Decimal("0E+999999999")], ids=_ids)
+    def test_zero_with_an_extreme_exponent_is_out_of_range(self, value):
+        # CodeAnt asked whether a zero passes the range check; its adjusted
+        # exponent equals its exponent, so it does not.
+        assert parse_bounded_decimal_field(value, "amount")[0] is None
+        assert decimal_text(Decimal(str(value))) == str(Decimal(str(value)))
+
+    def test_w4_zero_with_an_extreme_exponent_fails_closed_quickly(self):
+        form = W4Form.model_construct(employee_id="E1", claim_exempt=True,
+                                      tax_liability_last_year=Decimal("0E+999999999"), expect_refund_this_year=True)
+        started = time.perf_counter()
+        result = WithholdingGuard().verify_exempt_status(form)
+        assert time.perf_counter() - started < 1
+        assert result["verified"] is False
+
+    @pytest.mark.parametrize("value, text", [
+        (10 ** 5000, "<int too large to display>"), ("abc", "abc"), ("x" * 500, "x" * 100 + "..."), (None, "None"),
+    ], ids=_ids)
+    def test_safe_text_never_raises(self, value, text):
+        assert safe_text(value) == text
+
+
+@pytest.mark.parametrize("call", [
+    lambda v: SpeculationGuard().verify_setoff("intraday", v, "f&o"),
+    lambda v: RemittanceGuard().verify_lrs_limit(v, "education", "0"),
+    lambda v: RemittanceGuard().verify_lrs_limit("1000", "education", v),
+    lambda v: GSTGuard().verify_gst_split("KA", "KA", v, "18", "90", "90", "0"),
+    lambda v: TransferPricingGuard().verify_arms_length_price(v, "100"),
+    lambda v: NexusGuard().check_nexus_liability("CA", v, 1, claimed_collects_tax=True),
+    lambda v: CryptoTaxGuard().verify_flat_tax_rate(v, Decimal("1")),
+    lambda v: DepositRateGuard().verify_fd_rate(65, v, Decimal("7.5")),
+    lambda v: PayrollGuard().verify_fica_tax(v, Decimal("1"), Decimal("1")),
+], ids=["speculation", "lrs.amount", "lrs.usage", "gst", "tp", "nexus", "crypto", "deposit", "fica"])
+def test_int_past_the_str_digit_limit_fails_closed(call):
+    # cubic, CodeAnt, CodeRabbit: the error path echoed str(value) and raised again.
+    result = call(10 ** 5000)
+    assert _verified(result) is False
+    assert _size(result) < 5000
+
+
+class TestCryptoKeyForms:
+    @pytest.mark.parametrize("key", ["\u200bVDA", "V\u200dDA", "\uff36\uff24\uff21", "vda\u2060", "\ufeffVda"], ids=_ids)
+    def test_hidden_or_full_width_vda_key_is_blocked(self, key):
+        # cubic: a zero-width or full-width key skipped Section 115BBH.
+        result = CryptoTaxGuard().verify_set_off({key: Decimal("-100")})
+        assert result.verified is False
+        assert result.audit_trace["outcome"] == "VDA_LOSS_SETOFF_BLOCKED"
+
+    def test_trace_keeps_every_loss_when_keys_collide(self):
+        # cubic: "EQUITY" and " equity " used to collapse into one trace entry.
+        result = CryptoTaxGuard().verify_set_off({"EQUITY": Decimal("-1"), " equity ": Decimal("-2")})
+        assert result.verified is True
+        assert result.audit_trace["inputs"]["losses"] == [["EQUITY", "-1"], ["EQUITY", "-2"]]
+
+
+class TestPaddedZeros:
+    # cubic: exact_arithmetic trapped Rounded when only trailing zeros were dropped.
+    def test_payroll_padded_amounts_verify(self):
+        entry = PayrollEntry.model_validate({
+            "employee_id": "E1", "gross_pay": "5000." + "0" * 999, "taxes": [{"name": "A", "amount": "800"}],
+            "deductions": [{"name": "D", "amount": "500." + "0" * 999, "type": "PRE_TAX"}],
+            "net_pay_claimed": "3700", "currency": "USD"})
+        assert PayrollGuard().verify_gross_to_net(entry).verified is True
+
+    def test_deposit_padded_rate_verifies(self):
+        assert DepositRateGuard().verify_fd_rate(65, "7." + "0" * 999, "7.5").verified is True
+
+    def test_transfer_pricing_padded_price_verifies(self):
+        assert TransferPricingGuard().verify_arms_length_price("100." + "0" * 997, "100." + "0" * 997)["verified"] is True

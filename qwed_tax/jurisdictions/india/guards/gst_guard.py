@@ -18,6 +18,7 @@ from qwed_tax.audit import (
 from qwed_tax.diagnostics import TaxDiagnosticResult
 from qwed_tax.numeric import (
     INEXACT_ARITHMETIC_MESSAGE,
+    decimal_evidence,
     decimal_text,
     exact_arithmetic,
     parse_bounded_decimal_field,
@@ -393,9 +394,9 @@ class GSTGuard:
         if input_reason is not None:
             return {"verified": False, "error": input_reason}
 
-        is_interstate = (
-            supplier_state.strip().upper() != place_of_supply.strip().upper()
-        )
+        supplier_code = supplier_state.strip().upper()
+        supply_code = place_of_supply.strip().upper()
+        is_interstate = supplier_code != supply_code
         claimed = {
             "cgst": parsed["claimed_cgst"],
             "sgst": parsed["claimed_sgst"],
@@ -426,13 +427,18 @@ class GSTGuard:
             "audit_trace": build_trace(
                 GST_SPLIT,
                 "SPLIT_MISMATCH" if mismatches else "SPLIT_VERIFIED",
+                # Canonical values, so the trace does not depend on how a
+                # number was spelled; the compared locations are recorded so
+                # the supply type can be checked.
                 {
+                    "supplier_state": supplier_code,
+                    "place_of_supply": supply_code,
                     "supply_type": supply_type,
-                    "taxable_value": decimal_text(parsed["taxable_value"]),
-                    "gst_rate": decimal_text(parsed["gst_rate"]),
-                    "exact": {leg: decimal_text(amount) for leg, amount in exact.items()},
-                    "expected": {leg: decimal_text(amount) for leg, amount in expected.items()},
-                    "claimed": {leg: decimal_text(amount) for leg, amount in claimed.items()},
+                    "taxable_value": decimal_evidence(parsed["taxable_value"]),
+                    "gst_rate": decimal_evidence(parsed["gst_rate"]),
+                    "exact": {leg: decimal_evidence(amount) for leg, amount in exact.items()},
+                    "expected": {leg: decimal_evidence(amount) for leg, amount in expected.items()},
+                    "claimed": {leg: decimal_evidence(amount) for leg, amount in claimed.items()},
                     "rounding": self.SPLIT_ROUNDING_POLICY,
                 },
             ),

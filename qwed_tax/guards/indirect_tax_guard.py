@@ -1,4 +1,4 @@
-from decimal import Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -18,6 +18,7 @@ from qwed_tax.numeric import (
     decimal_text,
     exact_product,
     parse_decimal_field,
+    quantize_decimal,
     within_exact_range,
 )
 
@@ -72,12 +73,13 @@ _CATEGORY_ALIASES: Dict[str, str] = {
     "OFFICE_RENT": "OFFICE_RENT",
 }
 # The highest GST any supply can carry: CGST and SGST/UTGST are each capped
-# at 20% (CGST Act, Section 9(1)) and IGST at 40% (IGST Act, Section 5(1)).
-# Input tax (Section 2(62)) is only these taxes, so tax paid above 40% of the
-# amount cannot all be creditable GST (#76). The cap holds whether amount is
-# the taxable value or the tax-inclusive total. Compensation cess is not
-# input tax and is outside this check.
+# at 20% (CGST Act, Section 9(1) and the SGST/UTGST Acts) and IGST at 40%
+# (IGST Act, Section 5(1)). Input tax (Section 2(62)) is only these taxes, so
+# tax paid above 40% of the taxable value cannot all be creditable GST (#76).
+# Compensation cess is not input tax and is outside this check.
 _MAX_GST_RATE = Decimal("0.40")
+_MAX_HALF_RATE = Decimal("0.20")
+_PAISA = Decimal("0.01")
 _ELIGIBLE_CATEGORIES = frozenset({"OFFICE_SUPPLIES", "RAW_MATERIALS", "PROFESSIONAL_SERVICES", "SOFTWARE", "ADVERTISING", "OFFICE_RENT"})
 _SEPARATORS = re.compile(r"[\s_-]+")
 _CATEGORY_CHARS = re.compile(r"[A-Z0-9_]+")
@@ -121,6 +123,10 @@ class InputCreditGuard:
     ) -> Dict[str, Any]:
         """
         Determines if the tax paid on an expense can be claimed as ITC.
+
+        amount is the taxable value of the expense, excluding GST, and
+        tax_paid is the GST charged on it. tax_paid above the statutory
+        maximum GST on amount (40%, plus paise rounding) is blocked (#76).
         """
         canonical = _canonical_category(expense_category)
         # The heuristic personal-consumption block still applies to any text
@@ -256,25 +262,43 @@ class InputCreditGuard:
         """A BLOCKED result when tax_paid exceeds the statutory maximum GST on
         amount, or None. Before #76, amount=100 with tax_paid=1000000 was
         certified as 1000000 of eligible credit. Both values are already in
-        range, so the product is exact."""
-        maximum = exact_product(amount, _MAX_GST_RATE)
-        if tax_paid <= maximum:
+        range, so every product here is exact.
+
+        An invoice shows each tax leg rounded to the paisa, so tax at the
+        maximum rate can exceed the exact 40% by rounding: a value of 999.99
+        carries CGST and SGST of 200.00 each (199.998 exact), 400.00 in all.
+        Above the exact cap, a paise amount up to the larger of IGST and
+        CGST + SGST, each rounded half up as GSTGuard.verify_gst_split rounds
+        them, is still allowed. A sub-paise amount above the exact cap is not
+        explained by rounding and is blocked.
+        """
+        exact_maximum = exact_product(amount, _MAX_GST_RATE)
+        if tax_paid <= exact_maximum:
+            return None
+        half = quantize_decimal(exact_product(amount, _MAX_HALF_RATE), _PAISA, ROUND_HALF_UP)
+        rounded_maximum = max(
+            quantize_decimal(exact_maximum, _PAISA, ROUND_HALF_UP),
+            exact_product(half, Decimal(2)),
+        )
+        in_paise = quantize_decimal(tax_paid, _PAISA, ROUND_DOWN) == tax_paid
+        if in_paise and tax_paid <= rounded_maximum:
             return None
         return {
             "verified": False,
             "eligible_itc": "0",
             "reason": (
-                "tax_paid exceeds the maximum GST on amount (40%, CGST Act Section 9(1) "
-                "and IGST Act Section 5(1)), so it cannot all be input tax credit."
+                "tax_paid exceeds the maximum GST on amount (40% under IGST Act Section 5(1); "
+                "20% each for CGST and SGST), so it cannot all be input tax credit."
             ),
             "audit_trace": build_trace(
                 ITC_TAX_ABOVE_MAXIMUM_RATE,
                 "TAX_ABOVE_MAXIMUM_RATE",
                 {
-                    "amount": decimal_text(amount),
-                    "tax_paid": decimal_text(tax_paid),
+                    "amount": decimal_evidence(amount),
+                    "tax_paid": decimal_evidence(tax_paid),
                     "maximum_rate": "40%",
-                    "maximum_tax": decimal_text(maximum),
+                    "exact_maximum_tax": decimal_evidence(exact_maximum),
+                    "rounded_maximum_tax": decimal_evidence(rounded_maximum),
                 },
             ),
         }

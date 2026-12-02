@@ -116,8 +116,43 @@ class TestITCMaximumRate:
             "amount": "100",
             "tax_paid": "1000000",
             "maximum_rate": "40%",
-            "maximum_tax": "40.00",
+            "exact_maximum_tax": "40",
+            "rounded_maximum_tax": "40",
         }
+
+    @pytest.mark.parametrize(
+        "amount, tax_paid",
+        [
+            ("999.99", "400.00"),  # CGST and SGST 199.998 each, rounded to 200.00
+            ("999.99", "400"),
+            ("1000.0125", "400.01"),  # IGST 400.005, rounded to 400.01
+            ("0.0125", "0.01"),  # IGST 0.005, rounded to 0.01
+            ("999.99", "399.996"),  # the exact 40%
+            ("999.99", "399.99"),
+        ],
+    )
+    def test_tax_rounded_to_the_paisa_at_the_maximum_rate_is_allowed(self, amount, tax_paid):
+        # Devin, cubic: an invoice at 40% shows each leg rounded to the paisa,
+        # which can exceed the exact 40% of the value.
+        res = self.guard.verify_itc_eligibility("OFFICE_SUPPLIES", amount, tax_paid)
+        assert res["verified"] is True
+
+    @pytest.mark.parametrize(
+        "amount, tax_paid, rounded_maximum",
+        [
+            ("999.99", "400.01", "400"),  # one paisa beyond the rounded legs
+            ("999.99", "399.997", "400"),  # sub-paise above the exact cap: not rounding
+            ("999.99", "399.9999", "400"),
+            ("1000.0125", "400.02", "400.01"),
+            ("1000.0125", "400.006", "400.01"),
+            ("0.0125", "0.02", "0.01"),
+        ],
+    )
+    def test_tax_beyond_the_rounding_allowance_blocks(self, amount, tax_paid, rounded_maximum):
+        res = self.guard.verify_itc_eligibility("OFFICE_SUPPLIES", amount, tax_paid)
+        assert res["verified"] is False
+        assert res["audit_trace"]["outcome"] == "TAX_ABOVE_MAXIMUM_RATE"
+        assert res["audit_trace"]["inputs"]["rounded_maximum_tax"] == rounded_maximum
 
     def test_preflight_expense_claim_blocks(self):
         report = TaxPreFlight().audit_transaction(
@@ -163,6 +198,14 @@ class TestCryptoClaimPrecision:
         res = self.guard.verify_flat_tax_rate(Decimal("1000"), Decimal(claim))
         assert res.verified is True
         assert res.audit_trace["outcome"] == "FLAT_TAX_VERIFIED"
+
+    @pytest.mark.parametrize("claim", ["300.00", "300.000", "3E+2", "3.0E+2"])
+    def test_proof_does_not_depend_on_how_the_claim_is_spelled(self, claim):
+        # CodeRabbit (same point as capital gains): equal values, same proof.
+        first = self.guard.verify_flat_tax_rate(Decimal("1000"), Decimal("300"))
+        second = self.guard.verify_flat_tax_rate(Decimal("1E+3"), Decimal(claim))
+        assert CryptoTaxGuard.to_diagnostic(first).proof_ref == CryptoTaxGuard.to_diagnostic(second).proof_ref
+        assert second.audit_trace["inputs"] == {"vda_income": "1000", "expected_tax": "300", "claimed_tax": "300"}
 
     def test_sub_paise_claim_is_explained(self):
         res = self.guard.verify_flat_tax_rate(Decimal("1000"), Decimal("300.004"))
@@ -248,8 +291,24 @@ class TestGSTSplitPolicy:
         assert inputs["rounding"] == GSTGuard.SPLIT_ROUNDING_POLICY
         assert "no tolerance" in inputs["rounding"]
         assert inputs["exact"] == {"cgst": "24.975", "sgst": "24.975", "igst": "0"}
-        assert inputs["expected"] == {"cgst": "24.98", "sgst": "24.98", "igst": "0.00"}
+        assert inputs["expected"] == {"cgst": "24.98", "sgst": "24.98", "igst": "0"}
         assert inputs["supply_type"] == "INTRA_STATE"
+        assert (inputs["supplier_state"], inputs["place_of_supply"]) == ("KA", "KA")
+
+    def test_trace_records_the_compared_locations(self):
+        # Devin, cubic: KA->MH and KA->TN gave the same trace.
+        guard = self.guard
+        to_mh = guard.verify_gst_split("KA", "MH", "1000", "18", "0", "0", "180")["audit_trace"]["inputs"]
+        to_tn = guard.verify_gst_split("KA", "TN", "1000", "18", "0", "0", "180")["audit_trace"]["inputs"]
+        assert (to_mh["supplier_state"], to_mh["place_of_supply"]) == ("KA", "MH")
+        assert to_tn["place_of_supply"] == "TN"
+        padded = guard.verify_gst_split(" ka ", "mh\t", "1000", "18", "0", "0", "180")["audit_trace"]["inputs"]
+        assert padded == to_mh
+
+    def test_trace_does_not_depend_on_number_spelling(self):
+        plain = self.guard.verify_gst_split("KA", "KA", "1000", "18", "90", "90", "0")["audit_trace"]
+        spelled = self.guard.verify_gst_split("KA", "KA", "1E+3", "18.0", "90.000", "9E+1", "0.00")["audit_trace"]
+        assert plain == spelled
 
     @pytest.mark.parametrize(
         "claim, verified",
@@ -301,7 +360,7 @@ class TestCapitalGainsRate:
         "claim",
         ["%12.5", "12.5%%", "12%.5", "12.5 percent", "12.5 pct", "", "%", "   ", "NaN", "Infinity", "-Infinity",
          "1E+999999", None, True, False, [12.5], 10 ** 5000, "9" * 3000],
-        ids=lambda v: _short_id(v),
+        ids=_short_id,
     )
     def test_malformed_rate_blocks_without_raising(self, claim):
         res = self.guard.verify_tax_rate("equity", "LTCG", claim)
@@ -334,10 +393,24 @@ class TestCapitalGainsRate:
         assert res["verified"] is False
         assert res["audit_trace"]["outcome"] == "INVALID_RATE"
 
-    def test_trace_records_the_claim_as_given(self):
+    def test_trace_records_the_claim_canonically(self):
         res = self.guard.verify_tax_rate("equity", "LTCG", "12.50%")
-        assert res["audit_trace"]["inputs"]["claimed"] == "12.50"
+        assert res["audit_trace"]["inputs"]["claimed"] == "12.5"
         assert res["audit_trace"]["inputs"]["expected"] == "12.5"
+
+    @pytest.mark.parametrize("claim", ["12.50", "12.5%", "1.25E+1", Decimal("12.500")], ids=repr)
+    def test_proof_does_not_depend_on_how_the_rate_is_spelled(self, claim):
+        # CodeRabbit: "12.5%" and "12.50%" both verified with different proof_refs.
+        first = CapitalGainsGuard.to_diagnostic(self.guard.verify_tax_rate("equity", "LTCG", "12.5"))
+        second = CapitalGainsGuard.to_diagnostic(self.guard.verify_tax_rate("equity", "LTCG", claim))
+        assert first.proof_ref == second.proof_ref
+
+    def test_no_rate_trace_is_bounded(self):
+        # cubic: the NO_RATE trace copied unbounded text.
+        res = self.guard.verify_tax_rate("x" * 100000, "LTCG" * 10000, "12.5")
+        assert res["audit_trace"]["outcome"] == "NO_RATE"
+        assert len(res["audit_trace"]["inputs"]["asset_type"]) <= 103  # 100 plus "..."
+        assert len(res["audit_trace"]["inputs"]["term"]) <= 103
 
     @pytest.mark.parametrize("asset_type, term", [(None, "LTCG"), (5, "LTCG"), ("equity", None), ("equity", 1)])
     def test_non_text_asset_type_or_term_is_unverifiable_not_a_crash(self, asset_type, term):

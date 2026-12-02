@@ -51,7 +51,7 @@ ITC_INVALID_AMOUNT = RuleRef(
 )
 ITC_TAX_ABOVE_MAXIMUM_RATE = RuleRef(
     "ITC_TAX_ABOVE_MAXIMUM_RATE",
-    "CGST Act, Section 9(1); IGST Act, Section 5(1) (GST capped at 40% of value)",
+    "IGST Act, Section 5(1) (GST capped at 40%); CGST Act, Section 9(1) and SGST Acts (20% each)",
 )
 
 

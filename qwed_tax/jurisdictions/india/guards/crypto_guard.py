@@ -8,6 +8,7 @@ from qwed_tax.audit import VDA_115BBH, VDA_SETOFF_PROHIBITION, build_trace
 from qwed_tax.diagnostics import TaxDiagnosticResult
 from qwed_tax.numeric import (
     INEXACT_ARITHMETIC_MESSAGE,
+    decimal_evidence,
     exact_arithmetic,
     parse_bounded_decimal_field,
     quantize_decimal,
@@ -185,12 +186,18 @@ class CryptoTaxGuard:
                 audit_trace=build_trace(VDA_115BBH, "INEXACT", {"vda_income": str(vda_income)}),
             )
 
+        # Canonical evidence, so "300", "300.00" and "3E+2" give the same proof_ref.
+        flat_tax_evidence = {
+            "vda_income": decimal_evidence(vda_income),
+            "expected_tax": decimal_evidence(expected_tax),
+            "claimed_tax": decimal_evidence(claimed_tax),
+        }
         if claimed_tax == expected_tax:
              return TaxResult(
                 verified=True,
                 message=f"✅ VDA Tax correct (30% of {vda_income})",
                 allowed_set_off=Decimal(0),
-                audit_trace=build_trace(VDA_115BBH, "FLAT_TAX_VERIFIED", {"vda_income": str(vda_income), "expected_tax": str(expected_tax), "claimed_tax": str(claimed_tax)}),
+                audit_trace=build_trace(VDA_115BBH, "FLAT_TAX_VERIFIED", flat_tax_evidence),
             )
         else:
              precision_note = "" if claim_in_paise else (
@@ -200,7 +207,7 @@ class CryptoTaxGuard:
                 verified=False,
                 message=f"❌ Section 115BBH Violation: VDA Income taxed at 30% flat. Expected {expected_tax}, Claimed {claimed_tax}.{precision_note}",
                 allowed_set_off=Decimal(0),
-                audit_trace=build_trace(VDA_115BBH, "FLAT_TAX_MISMATCH", {"vda_income": str(vda_income), "expected_tax": str(expected_tax), "claimed_tax": str(claimed_tax)}),
+                audit_trace=build_trace(VDA_115BBH, "FLAT_TAX_MISMATCH", flat_tax_evidence),
             )
 
     _UNVERIFIABLE_OUTCOMES: frozenset[str] = frozenset({"GAIN_SIDE_NOT_IMPLEMENTED"})

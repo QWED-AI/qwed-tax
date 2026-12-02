@@ -10,7 +10,7 @@ from qwed_tax.audit import (
     build_trace,
 )
 from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import parse_bounded_decimal_field, safe_text
+from qwed_tax.numeric import decimal_evidence, parse_bounded_decimal_field, safe_text
 
 class CapitalGainsGuard:
     """
@@ -100,7 +100,11 @@ class CapitalGainsGuard:
                  "audit_trace": build_trace(
                      CG_NO_RATE_CONFIGURED,
                      "NO_RATE",
-                     {"asset_type": asset_type, "term": term},
+                     # Bounded: this text matched no configured rate.
+                     {
+                         "asset_type": safe_text(asset_type) if asset_type is not None else None,
+                         "term": safe_text(term) if term is not None else None,
+                     },
                  ),
              }
 
@@ -133,14 +137,17 @@ class CapitalGainsGuard:
                 "verified": False,
                 "error": f"Rate Mismatch for {key}: Statutory Rate is {expected}%, LLM claimed {safe_text(claimed_rate)}.",
                 "audit_trace": build_trace(
-                    rule_ref, "RATE_MISMATCH", {"asset_type": asset_type, "term": term, "expected": expected, "claimed": str(claimed)}
+                    rule_ref, "RATE_MISMATCH",
+                    {"asset_type": asset_type, "term": term, "expected": expected, "claimed": decimal_evidence(claimed)},
                 ),
             }
 
         return {
             "verified": True,
             "audit_trace": build_trace(
-                rule_ref, "RATE_VERIFIED", {"asset_type": asset_type, "term": term, "expected": expected, "claimed": str(claimed)}
+                # Canonical, so "12.5%" and "12.50" give the same proof_ref.
+                rule_ref, "RATE_VERIFIED",
+                {"asset_type": asset_type, "term": term, "expected": expected, "claimed": decimal_evidence(claimed)},
             ),
         }
 

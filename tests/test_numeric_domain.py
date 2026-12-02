@@ -14,12 +14,22 @@ ValuationGuard accepting "Infinity", the issue's first item, was fixed by #95;
 the tests here cover every input and the TaxPreFlight route the issue named.
 """
 
-import subprocess
-import sys
-from decimal import Context, Decimal, localcontext
+import pathlib
+import runpy
+from decimal import (
+    Context,
+    Decimal,
+    DivisionByZero,
+    Inexact,
+    InvalidOperation,
+    Overflow,
+    Rounded,
+    localcontext,
+)
 
 import pytest
 
+import qwed_tax
 from qwed_tax import TaxPreFlight
 from qwed_tax.diagnostics import TaxDiagnosticStatus
 from qwed_tax.guards.capital_gains_guard import CapitalGainsGuard
@@ -453,33 +463,29 @@ class TestGSTSplitPolicy:
         assert "(40% under IGST Act Section 5(1)" in itc["reason"]
 
     @pytest.mark.parametrize("precision", [1, 3])
-    def test_package_imports_and_runs_under_a_strict_decimal_context(self, precision):
+    def test_import_time_code_and_guards_work_under_a_strict_decimal_context(self, precision):
         # Devin: deriving the limits with Decimal arithmetic at import time
-        # raised decimal.Rounded under a caller's strict context, so the
-        # package could not be imported. A fresh interpreter sets the
-        # context before the first import.
-        script = (
-            "import decimal\n"
-            "ctx = decimal.getcontext()\n"
-            f"ctx.prec = {precision}\n"
-            "ctx.traps[decimal.Rounded] = True\n"
-            "ctx.traps[decimal.Inexact] = True\n"
-            "import qwed_tax\n"
-            "from qwed_tax.jurisdictions.india.guards.gst_guard import GSTGuard\n"
-            "from qwed_tax.guards.indirect_tax_guard import InputCreditGuard\n"
-            "g = GSTGuard()\n"
-            "assert g.verify_gst_split('KA', 'KA', '1000', '18', '90', '90', '0')['verified'] is True\n"
-            "assert g.verify_gst_split('KA', 'KA', '1000', '500', '2500', '2500', '0')['verified'] is False\n"
-            "i = InputCreditGuard()\n"
-            "assert i.verify_itc_eligibility('OFFICE_SUPPLIES', '999.99', '400.00')['verified'] is True\n"
-            "assert i.verify_itc_eligibility('OFFICE_SUPPLIES', '100', '40.01')['verified'] is False\n"
-            "print('ok')\n"
+        # raised decimal.Rounded under a caller's strict context, so
+        # `import qwed_tax` failed. The top-level code of the modules this
+        # change touches is run again here under such a context (runpy, in
+        # a fresh namespace, without touching sys.modules), and the guards
+        # are then called under it.
+        strict = Context(prec=precision, traps=[Rounded, Inexact, InvalidOperation, DivisionByZero, Overflow])
+        root = pathlib.Path(qwed_tax.__file__).parent
+        paths = (
+            "jurisdictions/india/gst_limits.py",
+            "jurisdictions/india/guards/gst_guard.py",
+            "guards/indirect_tax_guard.py",
         )
-        done = subprocess.run(
-            [sys.executable, "-c", script], capture_output=True, text=True, encoding="utf-8", timeout=120
-        )
-        assert done.returncode == 0, done.stderr[-2000:]
-        assert done.stdout.strip() == "ok"
+        with localcontext(strict):
+            namespaces = {path: runpy.run_path(str(root / path), run_name="__strict_decimal_check__") for path in paths}
+            assert namespaces[paths[0]]["MAX_GST_RATE_TEXT"] == "40%"
+            for split_guard in (GSTGuard(), namespaces[paths[1]]["GSTGuard"]()):
+                assert split_guard.verify_gst_split("KA", "KA", "1000", "18", "90", "90", "0")["verified"] is True
+                assert split_guard.verify_gst_split("KA", "KA", "1000", "500", "2500", "2500", "0")["verified"] is False
+            for itc_guard in (InputCreditGuard(), namespaces[paths[2]]["InputCreditGuard"]()):
+                assert itc_guard.verify_itc_eligibility("OFFICE_SUPPLIES", "999.99", "400.00")["verified"] is True
+                assert itc_guard.verify_itc_eligibility("OFFICE_SUPPLIES", "100", "40.01")["verified"] is False
 
     def test_malformed_claim_is_reported_before_the_rate(self):
         res = self.guard.verify_gst_split("KA", "KA", "1000", "500", "abc", "2500", "0")

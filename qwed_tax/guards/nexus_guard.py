@@ -2,7 +2,7 @@ from decimal import Decimal
 import math
 from typing import Any, Dict, Optional, Union
 
-from qwed_tax.numeric import decimal_text, parse_decimal_input
+from qwed_tax.numeric import EXACT_DIGITS, decimal_text, parse_bounded_decimal_field
 
 class NexusGuard:
     """
@@ -52,10 +52,9 @@ class NexusGuard:
                 "error": f"State {state_code} not in configured nexus threshold table. Cannot verify nexus liability — block pending rule configuration.",
             }
 
-        try:
-            parsed_sales = parse_decimal_input(ytd_sales, "ytd_sales")
-        except ValueError as exc:
-            return {"verified": False, "error": str(exc)}
+        parsed_sales, sales_reason = parse_bounded_decimal_field(ytd_sales, "ytd_sales")
+        if sales_reason is not None:
+            return {"verified": False, "error": sales_reason}
         if parsed_sales < 0:
             return {
                 "verified": False,
@@ -70,10 +69,18 @@ class NexusGuard:
                 "verified": False,
                 "error": "transaction_count must be a numeric value.",
             }
-        if not math.isfinite(transaction_count):
+        # math.isfinite() raises OverflowError for an int too large for a
+        # float, and a huge int cannot be echoed as text (#69), so ints are
+        # bounded instead.
+        if isinstance(transaction_count, float) and not math.isfinite(transaction_count):
             return {
                 "verified": False,
                 "error": "transaction_count must be a finite numeric value.",
+            }
+        if isinstance(transaction_count, int) and abs(transaction_count) >= 10 ** EXACT_DIGITS:
+            return {
+                "verified": False,
+                "error": "transaction_count is outside the supported numeric range.",
             }
         if transaction_count < 0:
             return {
@@ -81,11 +88,11 @@ class NexusGuard:
                 "error": "transaction_count must be a non-negative numeric value.",
             }
         threshold = self.state_thresholds[state_code]
-        
+
         # Check if threshold crossed
         amount_crossed = parsed_sales >= threshold["amount"]
         tx_crossed = transaction_count >= threshold["transactions"] if threshold["transactions"] > 0 else False
-        
+
         has_nexus = amount_crossed or tx_crossed
 
         reason = []

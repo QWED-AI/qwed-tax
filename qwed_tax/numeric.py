@@ -67,10 +67,53 @@ def within_exact_range(value: Decimal) -> bool:
     """True when value has at most EXACT_DIGITS digits either side of the point.
 
     Values outside this range cannot take part in exact arithmetic, and
-    formatting them in fixed-point notation (decimal_text) could expand a
-    short input such as "1E-999999999" into gigabytes.
+    formatting them in fixed-point notation could expand a short input such
+    as "1E-999999999" into gigabytes. A non-finite value is never in range.
     """
+    if not value.is_finite():
+        return False
     return value.adjusted() < EXACT_DIGITS and value.as_tuple().exponent >= -EXACT_DIGITS
+
+
+# The longest text an in-range number needs: 2 * EXACT_DIGITS digits, plus a
+# sign, a point, an exponent and some padding. Longer text is refused before
+# it is parsed.
+_MAX_NUMBER_TEXT = 2 * EXACT_DIGITS + 64
+# An int with more bits than this has more than EXACT_DIGITS digits.
+_MAX_INT_BITS = int(EXACT_DIGITS * 3.33) + 8
+
+
+def parse_bounded_decimal_field(value: Any, field_name: str) -> Tuple[Optional[Decimal], Optional[str]]:
+    """parse_decimal_field, plus the exact range: (value, None) or (None, reason).
+
+    A value with more than EXACT_DIGITS digits either side of the point
+    ("1E+999999", "1E-999999") is refused before any arithmetic or
+    formatting can overflow, run out of precision or expand it (#68, #69).
+    Over-long text and huge ints are refused before they are parsed, so
+    rejecting them costs little; an int is converted without str(), which
+    raises past the interpreter's 4300-digit limit. The reason is a fixed
+    message built from the field name only.
+    """
+    out_of_range = f"{field_name} is outside the supported numeric range."
+    if isinstance(value, str) and len(value) > _MAX_NUMBER_TEXT:
+        return None, out_of_range
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value.bit_length() > _MAX_INT_BITS:
+            return None, out_of_range
+        parsed, reason = Decimal(value), None
+    else:
+        parsed, reason = parse_decimal_field(value, field_name)
+    if reason is None and not within_exact_range(parsed):
+        return None, out_of_range
+    return parsed, reason
+
+
+def parse_bounded_decimal(value: Any, field_name: str) -> Decimal:
+    """parse_bounded_decimal_field, raising ValueError with the fixed reason."""
+    parsed, reason = parse_bounded_decimal_field(value, field_name)
+    if reason is not None:
+        raise ValueError(reason)
+    return parsed
 
 
 def minimal_decimal(value: Decimal) -> Decimal:
@@ -126,9 +169,31 @@ def same_decimal_values(values: Iterable[Any]) -> bool:
     return bool(parsed) and all(item == parsed[0] for item in parsed)
 
 
+def safe_text(value: Any, limit: int = 100) -> str:
+    """A short text form of a caller-supplied value, for traces and messages.
+
+    str() of an int past the interpreter's digit limit raises ValueError, so
+    an error path that echoes the raw input could raise again; this never
+    raises and never returns more than `limit` characters.
+    """
+    try:
+        text = str(value)
+    except ValueError:
+        return f"<{type(value).__name__} too large to display>"
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
 def decimal_text(value: Decimal) -> str:
-    """Return a stable plain-string representation for Decimal outputs."""
-    return format(value, "f")
+    """Return a stable plain-string representation for Decimal outputs.
+
+    Within the exact range this is plain fixed-point. Outside it, and for a
+    non-finite value, it is the compact scientific form str() gives, so no
+    caller can turn a short input such as "1E+999999" into a megabyte string
+    (#68). Guards also refuse such inputs; this is the safety net.
+    """
+    if within_exact_range(value):
+        return format(value, "f")
+    return str(value)
 
 
 # Fixed, caller-safe reason for a computation that exact_arithmetic() or
@@ -150,6 +215,29 @@ def exact_arithmetic(allow_dropped_zeros: bool = False) -> Iterator[None]:
     try:
         with localcontext(context):
             yield
+    except DecimalException as exc:
+        raise ValueError(INEXACT_ARITHMETIC_MESSAGE) from exc
+
+
+# Wide enough that rounding any product of two in-range values to a fixed
+# exponent never runs out of precision.
+_ROUNDING_CONTEXT = Context(
+    prec=4 * EXACT_DIGITS + 10,
+    rounding=ROUND_HALF_EVEN,
+    traps=[InvalidOperation, DivisionByZero, Overflow],
+)
+
+
+def quantize_decimal(value: Decimal, exponent: Decimal, rounding: str) -> Decimal:
+    """value rounded to exponent's places with the given rounding mode.
+
+    Done in a context wide enough for any in-range value, so it does not hit
+    the default 28-digit precision (InvalidOperation at about 1E+26). Any
+    Decimal error still raises ValueError with the fixed inexact message.
+    """
+    try:
+        with localcontext(_ROUNDING_CONTEXT):
+            return value.quantize(exponent, rounding=rounding)
     except DecimalException as exc:
         raise ValueError(INEXACT_ARITHMETIC_MESSAGE) from exc
 

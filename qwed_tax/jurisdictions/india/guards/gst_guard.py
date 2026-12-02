@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import Any, Callable, Dict, NamedTuple, Optional
+from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 from decimal import Decimal
 
 from qwed_tax.audit import (
@@ -15,7 +15,12 @@ from qwed_tax.audit import (
     build_trace,
 )
 from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import decimal_text, parse_decimal_input
+from qwed_tax.numeric import (
+    INEXACT_ARITHMETIC_MESSAGE,
+    decimal_text,
+    exact_arithmetic,
+    parse_bounded_decimal_field,
+)
 
 class EntityType(str, Enum):
     INDIVIDUAL = "INDIVIDUAL"
@@ -309,15 +314,19 @@ class GSTGuard:
     )
 
     @staticmethod
-    def _parse_split_inputs(values: Dict[str, Any]) -> Dict[str, Decimal]:
-        """Parse all numeric inputs to Decimal, rejecting negatives. Raises ValueError."""
+    def _parse_split_inputs(values: Dict[str, Any]) -> Tuple[Dict[str, Decimal], Optional[str]]:
+        """Parse all numeric inputs to Decimal, rejecting negatives and values
+        outside the exact range (#68, #69): (parsed, None) or ({}, reason),
+        where reason is a fixed message built from the field name."""
         parsed: Dict[str, Decimal] = {}
         for field in GSTGuard._NUMERIC_FIELDS:
-            amount = parse_decimal_input(values[field], field)
+            amount, reason = parse_bounded_decimal_field(values[field], field)
+            if reason is not None:
+                return {}, reason
             if amount < 0:
-                raise ValueError(f"{field} must be non-negative.")
+                return {}, f"{field} must be non-negative."
             parsed[field] = amount
-        return parsed
+        return parsed, None
 
     @staticmethod
     def _expected_split(total_tax: Decimal, is_interstate: bool) -> Dict[str, Decimal]:
@@ -375,35 +384,40 @@ class GSTGuard:
         if not isinstance(place_of_supply, str) or not place_of_supply.strip():
             return {"verified": False, "error": "place_of_supply is required."}
 
-        try:
-            parsed = self._parse_split_inputs(
-                {
-                    "taxable_value": taxable_value,
-                    "gst_rate": gst_rate,
-                    "claimed_cgst": claimed_cgst,
-                    "claimed_sgst": claimed_sgst,
-                    "claimed_igst": claimed_igst,
-                }
-            )
-        except ValueError as exc:
-            return {"verified": False, "error": str(exc)}
+        parsed, input_reason = self._parse_split_inputs(
+            {
+                "taxable_value": taxable_value,
+                "gst_rate": gst_rate,
+                "claimed_cgst": claimed_cgst,
+                "claimed_sgst": claimed_sgst,
+                "claimed_igst": claimed_igst,
+            }
+        )
+        if input_reason is not None:
+            return {"verified": False, "error": input_reason}
 
-        total_tax = parsed["taxable_value"] * parsed["gst_rate"] / Decimal("100")
         is_interstate = (
             supplier_state.strip().upper() != place_of_supply.strip().upper()
         )
-
-        expected = self._expected_split(total_tax, is_interstate)
         claimed = {
             "cgst": parsed["claimed_cgst"],
             "sgst": parsed["claimed_sgst"],
             "igst": parsed["claimed_igst"],
         }
-        mismatches = [
-            leg
-            for leg in ("cgst", "sgst", "igst")
-            if self._leg_mismatch(claimed[leg], expected[leg])
-        ]
+        # Exact arithmetic: in the default 28-digit context a large value
+        # rounds silently, and an extreme one raised decimal.Overflow out of
+        # this method (#69). A result that cannot be exact fails closed.
+        try:
+            with exact_arithmetic(allow_dropped_zeros=True):
+                total_tax = parsed["taxable_value"] * parsed["gst_rate"] / Decimal("100")
+                expected = self._expected_split(total_tax, is_interstate)
+                mismatches = [
+                    leg
+                    for leg in ("cgst", "sgst", "igst")
+                    if self._leg_mismatch(claimed[leg], expected[leg])
+                ]
+        except ValueError:
+            return {"verified": False, "error": INEXACT_ARITHMETIC_MESSAGE}
 
         result = {
             "supply_type": "INTER_STATE" if is_interstate else "INTRA_STATE",

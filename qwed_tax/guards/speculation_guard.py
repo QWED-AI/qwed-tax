@@ -2,7 +2,7 @@ from typing import Dict, Any
 
 from qwed_tax.audit import SPECULATIVE_43_5, SPECULATIVE_SETOFF_73, build_trace
 from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import decimal_text, parse_decimal_input
+from qwed_tax.numeric import decimal_text, parse_bounded_decimal_field, safe_text
 
 class SpeculationGuard:
     """
@@ -16,7 +16,7 @@ class SpeculationGuard:
 
     def verify_setoff(self, loss_source: str, loss_amount: Any, profit_source: str) -> Dict[str, Any]:
         """
-        Deterministic Rule: Speculative losses (Intraday) cannot be set off against 
+        Deterministic Rule: Speculative losses (Intraday) cannot be set off against
         Non-Speculative income (F&O, Delivery).
         Intraday == Speculative.
         F&O == Non-Speculative (Business).
@@ -25,15 +25,17 @@ class SpeculationGuard:
         # Normalize inputs
         loss_source = loss_source.lower()
         profit_source = profit_source.lower()
-        try:
-            parsed_loss_amount = parse_decimal_input(loss_amount, "loss_amount")
-        except ValueError as exc:
+        # Bounded, so the loss amount echoed in the result cannot expand into
+        # megabytes of text (#68). The reason is a fixed message.
+        parsed_loss_amount, loss_reason = parse_bounded_decimal_field(loss_amount, "loss_amount")
+        if loss_reason is not None:
             return {
                 "verified": False,
-                "error": str(exc),
-                "fix": "Provide a finite numeric loss amount.",
+                "error": loss_reason,
+                "fix": "Provide a finite numeric loss amount within the supported range.",
                 "audit_trace": build_trace(
-                    SPECULATIVE_43_5, "INVALID_INPUT", {"loss_source": loss_source, "loss_amount": str(loss_amount)}
+                    SPECULATIVE_43_5, "INVALID_INPUT",
+                    {"loss_source": loss_source, "loss_amount": safe_text(loss_amount)},
                 ),
             }
 

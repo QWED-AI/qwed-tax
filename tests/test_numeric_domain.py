@@ -14,7 +14,7 @@ ValuationGuard accepting "Infinity", the issue's first item, was fixed by #95;
 the tests here cover every input and the TaxPreFlight route the issue named.
 """
 
-import pathlib
+import inspect
 import runpy
 from decimal import (
     Context,
@@ -29,15 +29,14 @@ from decimal import (
 
 import pytest
 
-import qwed_tax
 from qwed_tax import TaxPreFlight
 from qwed_tax.diagnostics import TaxDiagnosticStatus
 from qwed_tax.guards.capital_gains_guard import CapitalGainsGuard
 from qwed_tax.guards.indirect_tax_guard import InputCreditGuard
 from qwed_tax.guards.nexus_guard import NexusGuard
 from qwed_tax.guards.valuation_guard import ValuationGuard
-from qwed_tax.jurisdictions.india.guards.crypto_guard import CryptoTaxGuard
 from qwed_tax.jurisdictions.india import gst_limits
+from qwed_tax.jurisdictions.india.guards.crypto_guard import CryptoTaxGuard
 from qwed_tax.jurisdictions.india.guards.gst_guard import GSTGuard
 from qwed_tax.numeric import INEXACT_ARITHMETIC_MESSAGE, exact_product
 
@@ -471,14 +470,9 @@ class TestGSTSplitPolicy:
         # a fresh namespace, without touching sys.modules), and the guards
         # are then called under it.
         strict = Context(prec=precision, traps=[Rounded, Inexact, InvalidOperation, DivisionByZero, Overflow])
-        root = pathlib.Path(qwed_tax.__file__).parent
-        paths = (
-            "jurisdictions/india/gst_limits.py",
-            "jurisdictions/india/guards/gst_guard.py",
-            "guards/indirect_tax_guard.py",
-        )
+        paths = (inspect.getfile(gst_limits), inspect.getfile(GSTGuard), inspect.getfile(InputCreditGuard))
         with localcontext(strict):
-            namespaces = {path: runpy.run_path(str(root / path), run_name="__strict_decimal_check__") for path in paths}
+            namespaces = {path: runpy.run_path(path, run_name="__strict_decimal_check__") for path in paths}
             assert namespaces[paths[0]]["MAX_GST_RATE_TEXT"] == "40%"
             for split_guard in (GSTGuard(), namespaces[paths[1]]["GSTGuard"]()):
                 assert split_guard.verify_gst_split("KA", "KA", "1000", "18", "90", "90", "0")["verified"] is True

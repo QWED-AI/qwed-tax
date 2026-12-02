@@ -482,8 +482,9 @@ class TestInexactFallbacks:
     (lambda: GSTGuard().verify_gst_split("KA", "KA", "1000", "18", "-1", "90", "0"), "claimed_cgst"),
 ], ids=["nexus", "speculation", "transfer pricing", "gst"])
 def test_invalid_input_reason_is_the_fixed_parser_message(call, field):
-    # QWED Security flagged str(exc) in these error paths; the message now
-    # comes from the parser's fixed reason and stays the same.
+    # QWED Security flagged these error paths for echoing the exception
+    # text; the message now comes from the parser's fixed reason and stays
+    # the same.
     result = call()
     message = result.get("error") or result.get("message")
     assert message.startswith(field)

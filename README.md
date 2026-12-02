@@ -155,7 +155,7 @@ If a feature requires live data sync, classification-corpus maintenance, or fili
         5.  The annual limit, in exact arithmetic: `INEXACT` or `LIMIT_EXCEEDED` (BLOCKED), otherwise `WITHIN_LIMIT` (verified).
     *   **TCS**: Applies 20% Tax Collected at Source on generic investments/tours.
 5.  **Accounts Payable Guards**:
-    *   **InputCreditGuard**: Blocks ITC on 'Blocked List' (Sec 17(5)) like Food/Motor Vehicles. `amount` is the taxable value, excluding GST. A `tax_paid` above 40% of it, the statutory maximum GST rate, is blocked; above the exact 40%, a paise amount is allowed up to that maximum with each leg rounded to the paisa, half up.
+    *   **InputCreditGuard**: Blocks ITC on 'Blocked List' (Sec 17(5)) like Food/Motor Vehicles. `amount` is the taxable value, excluding GST, and `tax_paid` is capped at 40% of it, the statutory maximum GST rate. The one allowance is for invoice rounding: a `tax_paid` above the exact 40% verifies only if it is in whole paise and no more than the larger of IGST and CGST + SGST, each rounded to the paisa, half up (so `400.00` on `999.99` verifies). A sub-paise amount above the exact 40%, or any amount above that rounded cap, is blocked.
     *   **TDSGuard**: Verifies a `claimed_deduction` against the TDS due on contractor (194C), professional-fee (194J) and commission (194H) payments, using the FY 2025-26 rates and thresholds. 194C applies both its tests: a single payment above ₹30,000, or a yearly aggregate above ₹1,00,000. When an aggregate threshold is first crossed with earlier payments (a catch-up deduction is due), and for rent under 194I (a monthly test), the result is unverifiable rather than a partial deduction.
 
 ## 🔒 Zero-Data Leakage

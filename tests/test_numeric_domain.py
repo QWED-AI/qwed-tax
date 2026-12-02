@@ -25,6 +25,7 @@ from qwed_tax.guards.indirect_tax_guard import InputCreditGuard
 from qwed_tax.guards.nexus_guard import NexusGuard
 from qwed_tax.guards.valuation_guard import ValuationGuard
 from qwed_tax.jurisdictions.india.guards.crypto_guard import CryptoTaxGuard
+from qwed_tax.jurisdictions.india import gst_limits
 from qwed_tax.jurisdictions.india.guards.gst_guard import GSTGuard
 from qwed_tax.numeric import INEXACT_ARITHMETIC_MESSAGE, exact_product
 
@@ -433,6 +434,19 @@ class TestGSTSplitPolicy:
         res = self.guard.verify_gst_split("KA", "KA", "1000", rate, "200", "200", "0")
         assert res["verified"] is False
         assert "gst_rate" in res["error"]
+
+    def test_rate_bound_is_shared_with_the_itc_cap(self):
+        # cubic: one definition of the 40% bound for both guards.
+        assert gst_limits.MAX_GST_RATE == Decimal("0.40")
+        assert gst_limits.MAX_HALF_GST_RATE == Decimal("0.20")
+        assert gst_limits.MAX_GST_RATE_PERCENT == Decimal("40")
+        assert gst_limits.MAX_GST_RATE_TEXT == "40%"
+        assert GSTGuard.MAX_GST_RATE_MESSAGE == (
+            "gst_rate must not exceed 40 (percent), the statutory maximum GST rate."
+        )
+        itc = InputCreditGuard().verify_itc_eligibility("OFFICE_SUPPLIES", "100", "40.01")
+        assert itc["audit_trace"]["inputs"]["maximum_rate"] == gst_limits.MAX_GST_RATE_TEXT
+        assert "(40% under IGST Act Section 5(1)" in itc["reason"]
 
     def test_malformed_claim_is_reported_before_the_rate(self):
         res = self.guard.verify_gst_split("KA", "KA", "1000", "500", "abc", "2500", "0")

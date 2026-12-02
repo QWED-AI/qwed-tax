@@ -16,6 +16,7 @@ from qwed_tax.audit import (
     build_trace,
 )
 from qwed_tax.diagnostics import TaxDiagnosticResult
+from qwed_tax.jurisdictions.india.gst_limits import MAX_GST_RATE_PERCENT
 from qwed_tax.numeric import (
     INEXACT_ARITHMETIC_MESSAGE,
     decimal_evidence,
@@ -312,11 +313,12 @@ class GSTGuard:
     # total be off by four paise.
     _PAISA = Decimal("0.01")
     _MAX_LOCATION_LENGTH = 64
-    # gst_rate is in percent. No GST rate can exceed 40%: IGST Act s.5(1)
-    # caps IGST at 40%, and CGST Act s.9(1) and the SGST Acts cap each half
-    # at 20%. InputCreditGuard caps tax paid at the same 40%.
-    _MAX_GST_RATE_PERCENT = Decimal("40")
-    MAX_GST_RATE_MESSAGE = "gst_rate must not exceed 40 (percent), the statutory maximum GST rate."
+    # gst_rate is in percent. No GST rate can exceed MAX_GST_RATE_PERCENT
+    # (40, gst_limits), the bound InputCreditGuard also caps tax paid at.
+    MAX_GST_RATE_MESSAGE = (
+        f"gst_rate must not exceed {MAX_GST_RATE_PERCENT.normalize():f} (percent), "
+        "the statutory maximum GST rate."
+    )
     SPLIT_ROUNDING_POLICY = (
         "Each leg is rounded to the nearest paisa, half up; claims must match exactly, no tolerance."
     )
@@ -345,7 +347,7 @@ class GSTGuard:
             parsed[field] = amount
         # Before this check a split at 500% or 1E+6% verified: the arithmetic
         # was right for the rate given, but no supply can carry that rate.
-        if parsed["gst_rate"] > GSTGuard._MAX_GST_RATE_PERCENT:
+        if parsed["gst_rate"] > MAX_GST_RATE_PERCENT:
             return {}, GSTGuard.MAX_GST_RATE_MESSAGE
         return parsed, None
 

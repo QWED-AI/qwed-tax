@@ -13,6 +13,11 @@ from qwed_tax.audit import (
     build_trace,
 )
 from qwed_tax.diagnostics import TaxDiagnosticResult
+from qwed_tax.jurisdictions.india.gst_limits import (
+    MAX_GST_RATE,
+    MAX_GST_RATE_TEXT,
+    MAX_HALF_GST_RATE,
+)
 from qwed_tax.numeric import (
     decimal_evidence,
     decimal_text,
@@ -72,13 +77,10 @@ _CATEGORY_ALIASES: Dict[str, str] = {
     "ADVERTISEMENTS": "ADVERTISING",
     "OFFICE_RENT": "OFFICE_RENT",
 }
-# The highest GST any supply can carry: CGST and SGST/UTGST are each capped
-# at 20% (CGST Act, Section 9(1) and the SGST/UTGST Acts) and IGST at 40%
-# (IGST Act, Section 5(1)). Input tax (Section 2(62)) is only these taxes, so
-# tax paid above 40% of the taxable value cannot all be creditable GST (#76).
-# Compensation cess is not input tax and is outside this check.
-_MAX_GST_RATE = Decimal("0.40")
-_MAX_HALF_RATE = Decimal("0.20")
+# Input tax (Section 2(62)) is only CGST, SGST/UTGST and IGST, so tax paid
+# above MAX_GST_RATE (40%, gst_limits) of the taxable value cannot all be
+# creditable GST (#76). Compensation cess is not input tax and is outside
+# this check.
 _PAISA = Decimal("0.01")
 _ELIGIBLE_CATEGORIES = frozenset({"OFFICE_SUPPLIES", "RAW_MATERIALS", "PROFESSIONAL_SERVICES", "SOFTWARE", "ADVERTISING", "OFFICE_RENT"})
 _SEPARATORS = re.compile(r"[\s_-]+")
@@ -278,14 +280,14 @@ class InputCreditGuard:
         them, is still allowed. A sub-paise amount above the exact cap is not
         explained by rounding and is blocked.
         """
-        exact_maximum = exact_product(amount, _MAX_GST_RATE)
-        half = quantize_decimal(exact_product(amount, _MAX_HALF_RATE), _PAISA, ROUND_HALF_UP)
+        exact_maximum = exact_product(amount, MAX_GST_RATE)
+        half = quantize_decimal(exact_product(amount, MAX_HALF_GST_RATE), _PAISA, ROUND_HALF_UP)
         rounded_maximum = max(
             quantize_decimal(exact_maximum, _PAISA, ROUND_HALF_UP),
             exact_product(half, Decimal(2)),
         )
         evidence = {
-            "maximum_rate": "40%",
+            "maximum_rate": MAX_GST_RATE_TEXT,
             "exact_maximum_tax": decimal_evidence(exact_maximum),
             "rounded_maximum_tax": decimal_evidence(rounded_maximum),
         }
@@ -303,8 +305,8 @@ class InputCreditGuard:
             "verified": False,
             "eligible_itc": "0",
             "reason": (
-                "tax_paid exceeds the maximum GST on amount (40% under IGST Act Section 5(1); "
-                "20% each for CGST and SGST), so it cannot all be input tax credit."
+                f"tax_paid exceeds the maximum GST on amount ({MAX_GST_RATE_TEXT} under IGST Act "
+                "Section 5(1); half of it each for CGST and SGST), so it cannot all be input tax credit."
             ),
             "audit_trace": build_trace(
                 ITC_TAX_ABOVE_MAXIMUM_RATE,

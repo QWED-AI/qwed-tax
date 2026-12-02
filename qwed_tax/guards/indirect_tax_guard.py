@@ -8,11 +8,18 @@ from qwed_tax.audit import (
     ITC_GIFT_THRESHOLD,
     ITC_INVALID_AMOUNT,
     ITC_PERSONAL_CONSUMPTION,
+    ITC_TAX_ABOVE_MAXIMUM_RATE,
     ITC_UNKNOWN_CATEGORY,
     build_trace,
 )
 from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import decimal_evidence, decimal_text, parse_decimal_field, within_exact_range
+from qwed_tax.numeric import (
+    decimal_evidence,
+    decimal_text,
+    exact_product,
+    parse_decimal_field,
+    within_exact_range,
+)
 
 
 # Closed vocabulary for expense_category (#66). A category is normalised
@@ -64,6 +71,13 @@ _CATEGORY_ALIASES: Dict[str, str] = {
     "ADVERTISEMENTS": "ADVERTISING",
     "OFFICE_RENT": "OFFICE_RENT",
 }
+# The highest GST any supply can carry: CGST and SGST/UTGST are each capped
+# at 20% (CGST Act, Section 9(1)) and IGST at 40% (IGST Act, Section 5(1)).
+# Input tax (Section 2(62)) is only these taxes, so tax paid above 40% of the
+# amount cannot all be creditable GST (#76). The cap holds whether amount is
+# the taxable value or the tax-inclusive total. Compensation cess is not
+# input tax and is outside this check.
+_MAX_GST_RATE = Decimal("0.40")
 _ELIGIBLE_CATEGORIES = frozenset({"OFFICE_SUPPLIES", "RAW_MATERIALS", "PROFESSIONAL_SERVICES", "SOFTWARE", "ADVERTISING", "OFFICE_RENT"})
 _SEPARATORS = re.compile(r"[\s_-]+")
 _CATEGORY_CHARS = re.compile(r"[A-Z0-9_]+")
@@ -231,7 +245,39 @@ class InputCreditGuard:
                     name, value, "OUT_OF_RANGE", "is outside the supported numeric range."
                 )
             parsed.append(value)
-        return (parsed[0], parsed[1]), None
+        parsed_amount, parsed_tax_paid = parsed
+        above_maximum = InputCreditGuard._tax_above_maximum(parsed_amount, parsed_tax_paid)
+        if above_maximum is not None:
+            return None, above_maximum
+        return (parsed_amount, parsed_tax_paid), None
+
+    @staticmethod
+    def _tax_above_maximum(amount: Decimal, tax_paid: Decimal) -> Optional[Dict[str, Any]]:
+        """A BLOCKED result when tax_paid exceeds the statutory maximum GST on
+        amount, or None. Before #76, amount=100 with tax_paid=1000000 was
+        certified as 1000000 of eligible credit. Both values are already in
+        range, so the product is exact."""
+        maximum = exact_product(amount, _MAX_GST_RATE)
+        if tax_paid <= maximum:
+            return None
+        return {
+            "verified": False,
+            "eligible_itc": "0",
+            "reason": (
+                "tax_paid exceeds the maximum GST on amount (40%, CGST Act Section 9(1) "
+                "and IGST Act Section 5(1)), so it cannot all be input tax credit."
+            ),
+            "audit_trace": build_trace(
+                ITC_TAX_ABOVE_MAXIMUM_RATE,
+                "TAX_ABOVE_MAXIMUM_RATE",
+                {
+                    "amount": decimal_text(amount),
+                    "tax_paid": decimal_text(tax_paid),
+                    "maximum_rate": "40%",
+                    "maximum_tax": decimal_text(maximum),
+                },
+            ),
+        }
 
     @staticmethod
     def _invalid_amount(name: str, value: Decimal, outcome: str, problem: str) -> Dict[str, Any]:

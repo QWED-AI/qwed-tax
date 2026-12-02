@@ -70,6 +70,14 @@ export class NexusGuard {
                 error: "transactions must be a non-negative numeric value."
             };
         }
+        // A count of transactions is a whole number: 2.5 is a malformed fact,
+        // not a count below the threshold (#76), matching the Python guard.
+        if (!Number.isInteger(transactions)) {
+            return {
+                verified: false,
+                error: "transactions must be a whole number."
+            };
+        }
 
         const hit = ytdSales >= t.amount || (t.transactions > 0 && transactions >= t.transactions);
         if (typeof claimedCollectsTax !== 'boolean') {

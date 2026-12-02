@@ -1,8 +1,9 @@
 from enum import Enum
 from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 
 from qwed_tax.audit import (
+    GST_SPLIT,
     RCM_DIRECTOR,
     RCM_GTA,
     RCM_IMPORT_SERVICE,
@@ -20,6 +21,7 @@ from qwed_tax.numeric import (
     decimal_text,
     exact_arithmetic,
     parse_bounded_decimal_field,
+    quantize_decimal,
 )
 
 class EntityType(str, Enum):
@@ -301,9 +303,16 @@ class GSTGuard:
         except ValueError:
             return default
 
-    # Two paise of tolerance absorbs benign half-rate rounding on the CGST/SGST
-    # legs without letting a materially wrong split slip through.
-    _SPLIT_TOLERANCE = Decimal("0.02")
+    # Split rounding policy (#76). CGST and SGST are each levied at half the
+    # rate on the same taxable value, so each leg is computed on its own and
+    # rounded to the nearest paisa, half up; IGST is rounded the same way. A
+    # claim must equal that amount exactly: there is no tolerance, and a claim
+    # is never rounded. The two-paise tolerance per leg this replaces let the
+    # total be off by four paise.
+    _PAISA = Decimal("0.01")
+    SPLIT_ROUNDING_POLICY = (
+        "Each leg is rounded to the nearest paisa, half up; claims must match exactly, no tolerance."
+    )
 
     _NUMERIC_FIELDS = (
         "taxable_value",
@@ -343,20 +352,6 @@ class GSTGuard:
             return "IGST claimed on an intra-state supply"
         return ""
 
-    @classmethod
-    def _leg_mismatch(cls, claimed: Decimal, expected: Decimal) -> bool:
-        """
-        A leg mismatches when it deviates from the expected amount.
-
-        The rounding tolerance applies only to legs that carry tax (expected > 0),
-        where half-rate division can leave a sub-paise remainder. Legs that must
-        be exactly zero (the wrong tax type for the supply) get no tolerance, so
-        even a tiny wrong-type amount is rejected.
-        """
-        if expected == 0:
-            return claimed != 0
-        return abs(claimed - expected) > cls._SPLIT_TOLERANCE
-
     def verify_gst_split(
         self,
         supplier_state: str,
@@ -377,6 +372,8 @@ class GSTGuard:
                 IGST = taxable_value * rate, and CGST/SGST must be 0.
 
         This verifies the *split*, not the rate itself (rate is an input).
+        Each leg is rounded to the nearest paisa, half up, and the claim must
+        match it exactly (SPLIT_ROUNDING_POLICY, recorded in audit_trace).
         Fails closed on missing states or non-finite/negative numeric inputs.
         """
         if not isinstance(supplier_state, str) or not supplier_state.strip():
@@ -410,19 +407,35 @@ class GSTGuard:
         try:
             with exact_arithmetic(allow_dropped_zeros=True):
                 total_tax = parsed["taxable_value"] * parsed["gst_rate"] / Decimal("100")
-                expected = self._expected_split(total_tax, is_interstate)
-                mismatches = [
-                    leg
-                    for leg in ("cgst", "sgst", "igst")
-                    if self._leg_mismatch(claimed[leg], expected[leg])
-                ]
+                exact = self._expected_split(total_tax, is_interstate)
+            expected = {
+                leg: quantize_decimal(amount, self._PAISA, ROUND_HALF_UP)
+                for leg, amount in exact.items()
+            }
         except ValueError:
             return {"verified": False, "error": INEXACT_ARITHMETIC_MESSAGE}
+        # Decimal comparison is exact in any context: 90.000 equals 90.00,
+        # and 90.004 does not.
+        mismatches = [leg for leg in ("cgst", "sgst", "igst") if claimed[leg] != expected[leg]]
 
+        supply_type = "INTER_STATE" if is_interstate else "INTRA_STATE"
         result = {
-            "supply_type": "INTER_STATE" if is_interstate else "INTRA_STATE",
+            "supply_type": supply_type,
             "expected": {leg: decimal_text(amount) for leg, amount in expected.items()},
             "claimed": {leg: decimal_text(amount) for leg, amount in claimed.items()},
+            "audit_trace": build_trace(
+                GST_SPLIT,
+                "SPLIT_MISMATCH" if mismatches else "SPLIT_VERIFIED",
+                {
+                    "supply_type": supply_type,
+                    "taxable_value": decimal_text(parsed["taxable_value"]),
+                    "gst_rate": decimal_text(parsed["gst_rate"]),
+                    "exact": {leg: decimal_text(amount) for leg, amount in exact.items()},
+                    "expected": {leg: decimal_text(amount) for leg, amount in expected.items()},
+                    "claimed": {leg: decimal_text(amount) for leg, amount in claimed.items()},
+                    "rounding": self.SPLIT_ROUNDING_POLICY,
+                },
+            ),
         }
 
         if mismatches:

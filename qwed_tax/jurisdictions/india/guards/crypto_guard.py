@@ -1,5 +1,5 @@
 import unicodedata
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from enum import Enum
 from typing import Any, Dict, Optional
 from pydantic import BaseModel
@@ -12,6 +12,8 @@ from qwed_tax.numeric import (
     parse_bounded_decimal_field,
     quantize_decimal,
 )
+
+_PAISA = Decimal("0.01")
 
 # Income head names are short; a longer key is refused before it is folded
 # or echoed in a trace.
@@ -170,8 +172,11 @@ class CryptoTaxGuard:
         try:
             with exact_arithmetic(allow_dropped_zeros=True):
                 expected_exact = vda_income * EXPECTED_RATE
-            expected_tax = quantize_decimal(expected_exact, Decimal("0.01"), ROUND_HALF_UP)
-            claimed_quantized = quantize_decimal(claimed_tax, Decimal("0.01"), ROUND_HALF_UP)
+            expected_tax = quantize_decimal(expected_exact, _PAISA, ROUND_HALF_UP)
+            # A claim is never rounded (#76): rounding it half up let 300.004
+            # verify against 300.00. Trailing zeros keep the value (300.000
+            # is 300.00); a nonzero digit below one paisa does not.
+            claim_in_paise = quantize_decimal(claimed_tax, _PAISA, ROUND_DOWN) == claimed_tax
         except ValueError:
             return TaxResult(
                 verified=False,
@@ -180,7 +185,7 @@ class CryptoTaxGuard:
                 audit_trace=build_trace(VDA_115BBH, "INEXACT", {"vda_income": str(vda_income)}),
             )
 
-        if claimed_quantized == expected_tax:
+        if claimed_tax == expected_tax:
              return TaxResult(
                 verified=True,
                 message=f"✅ VDA Tax correct (30% of {vda_income})",
@@ -188,9 +193,12 @@ class CryptoTaxGuard:
                 audit_trace=build_trace(VDA_115BBH, "FLAT_TAX_VERIFIED", {"vda_income": str(vda_income), "expected_tax": str(expected_tax), "claimed_tax": str(claimed_tax)}),
             )
         else:
+             precision_note = "" if claim_in_paise else (
+                " The claim has digits below one paisa; claims are compared exactly at paise, not rounded."
+             )
              return TaxResult(
                 verified=False,
-                message=f"❌ Section 115BBH Violation: VDA Income taxed at 30% flat. Expected {expected_tax}, Claimed {claimed_tax}",
+                message=f"❌ Section 115BBH Violation: VDA Income taxed at 30% flat. Expected {expected_tax}, Claimed {claimed_tax}.{precision_note}",
                 allowed_set_off=Decimal(0),
                 audit_trace=build_trace(VDA_115BBH, "FLAT_TAX_MISMATCH", {"vda_income": str(vda_income), "expected_tax": str(expected_tax), "claimed_tax": str(claimed_tax)}),
             )

@@ -161,12 +161,18 @@ def test_nexus_large_in_range_integer_count_is_compared():
 
 class TestGstSplitExactness:
     def test_large_in_range_value_is_computed_exactly(self):
-        # The default 28-digit rounding error here (0.045) is above the split
-        # tolerance, so a guard that rounds would accept the rounded claim.
+        # In the default 28-digit context the half is off by 0.045, so a guard
+        # that rounds would accept the rounded claim. Each leg is the exact
+        # half rounded to the paisa, half up (#76).
         value = "1" + "0" * 40 + ".50"
         with localcontext(Context(prec=2000)):
-            exact_half = Decimal(value) * Decimal("18") / Decimal("200")
-        rounded_half = Decimal(value) * Decimal("18") / Decimal("200")
+            exact_half = (Decimal(value) * Decimal("18") / Decimal("200")).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+        default_half = Decimal(value) * Decimal("18") / Decimal("200")
+        with localcontext(Context(prec=2000)):
+            rounded_half = default_half.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        assert rounded_half != exact_half
         guard = GSTGuard()
         assert guard.verify_gst_split("KA", "KA", value, "18", str(exact_half), str(exact_half), "0")["verified"] is True
         assert guard.verify_gst_split("KA", "KA", value, "18", str(rounded_half), str(rounded_half), "0")["verified"] is False

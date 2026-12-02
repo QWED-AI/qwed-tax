@@ -56,14 +56,24 @@ class TestGSTSplit:
         assert res["verified"] is True
         assert res["supply_type"] == "INTRA_STATE"
 
-    # ---- tolerance ----
+    # ---- rounding (#76: each leg to the paisa, half up, no tolerance) ----
 
-    def test_half_rate_rounding_within_tolerance_passes(self):
-        # 5% of 999 = 49.95 -> each leg 24.975; claiming 24.98/24.97 is within 2 paise.
+    def test_each_half_rate_leg_rounded_half_up_passes(self):
+        # 5% of 999 = 49.95 -> each leg 24.975, rounded half up to 24.98.
+        res = self.guard.verify_gst_split(
+            "KA", "KA", 999, 5, claimed_cgst="24.98", claimed_sgst="24.98", claimed_igst=0
+        )
+        assert res["verified"] is True
+        assert res["expected"] == {"cgst": "24.98", "sgst": "24.98", "igst": "0.00"}
+
+    def test_unequal_legs_block(self):
+        # CGST and SGST are the same rate on the same value, so they are equal.
+        # The two-paise tolerance used to accept 24.98/24.97.
         res = self.guard.verify_gst_split(
             "KA", "KA", 999, 5, claimed_cgst="24.98", claimed_sgst="24.97", claimed_igst=0
         )
-        assert res["verified"] is True
+        assert res["verified"] is False
+        assert "sgst" in res["error"]
 
     def test_tiny_wrong_type_amount_blocks_no_tolerance_on_zero_leg(self):
         # IGST must be exactly 0 on an intra-state supply. A small amount under the

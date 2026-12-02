@@ -832,7 +832,7 @@ class TestPoEMClaim:
 
     @pytest.mark.parametrize("location", ["Singapore", "Indonesia", "United Arab Emirates", "Saudi Arabia"])
     def test_management_outside_india_is_non_resident(self, location):
-        res, _ = _shell(key_management_location=location, claimed_residency="NON_RESIDENT")
+        res, _ = _shell(key_management_location=location, key_management_in_india=False, claimed_residency="NON_RESIDENT")
         assert res["verified"] is True
 
     @pytest.mark.parametrize("value", ["False", "True", 0, 1, None])
@@ -1530,3 +1530,422 @@ class TestTDSRulesFY2025_26:
         })
         assert report["allowed"] is False
         assert report["checks_run"] == ["invoice_tds"]
+
+
+# ---------------------------------------------------------------------------
+# PoEM key-management location: a structured fact, not free text (#66)
+# ---------------------------------------------------------------------------
+
+
+class TestPoEMKeyManagementInIndia:
+    """A company that fails ABOI is RESIDENT if key management is in India.
+    The guard reads only exactly "India" from free text; anything else needs
+    key_management_in_india, or fails closed."""
+
+    @pytest.mark.parametrize(
+        "location",
+        ["Mumbai", "New Delhi", "Bombay", "Bengaluru", "Hindustan", "Maharashtra",
+         "Singapore", "USA", "OUTSIDE", "Côte d'Ivoire", "Delhi NCR"],
+    )
+    def test_free_text_other_than_india_fails_closed(self, location):
+        # On main, "Mumbai" gave NON_RESIDENT and a matching claim VERIFIED.
+        res, diag = _shell(key_management_location=location, claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert res["residency"] == "UNVERIFIABLE"
+        assert "key_management_in_india" in res["reason"]
+        assert diag.status is BLOCKED
+
+    @pytest.mark.parametrize("location", ["Mumbai", "New Delhi", None, "", "India", "Côte d'Ivoire"])
+    def test_flag_true_is_resident(self, location):
+        res, diag = _shell(key_management_location=location, key_management_in_india=True, claimed_residency="RESIDENT")
+        assert res["residency"] == "RESIDENT"
+        assert diag.status is VERIFIED
+
+    @pytest.mark.parametrize("location", ["Singapore", None, "", "Côte d'Ivoire", "London, UK"])
+    def test_flag_false_is_non_resident(self, location):
+        res, diag = _shell(key_management_location=location, key_management_in_india=False, claimed_residency="NON_RESIDENT")
+        assert res["residency"] == "NON_RESIDENT"
+        assert diag.status is VERIFIED
+
+    @pytest.mark.parametrize("location", ["India", " india ", "Mumbai, India", "I.N.D.I.A", "IN", "IND", "Bharat"])
+    def test_flag_false_conflicting_with_india_text_fails_closed(self, location):
+        res, _ = _shell(key_management_location=location, key_management_in_india=False, claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    @pytest.mark.parametrize("flag", ["true", "false", 1, 0, "yes", [True]])
+    def test_flag_must_be_bool(self, flag):
+        res, _ = _shell(key_management_location="Mumbai", key_management_in_india=flag, claimed_residency="RESIDENT")
+        assert res["verified"] is False
+        assert "key_management_in_india must be a boolean" in res["reason"]
+
+    def test_non_bool_flag_fails_closed_even_on_the_aboi_path(self):
+        res, _ = _poem(key_management_in_india="no", claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+
+    @pytest.mark.parametrize("location", [123, ["India"], object()])
+    def test_non_text_location_fails_closed(self, location):
+        res, _ = _shell(key_management_location=location, key_management_in_india=True, claimed_residency="RESIDENT")
+        assert res["verified"] is False
+        assert "must be text" in res["reason"]
+
+    def test_exactly_india_text_alone_still_works(self):
+        res, diag = _shell(key_management_location="India", claimed_residency="RESIDENT")
+        assert diag.status is VERIFIED
+
+    def test_flag_is_bound_into_the_proof(self):
+        res, _ = _shell(key_management_location="Mumbai", key_management_in_india=True, claimed_residency="RESIDENT")
+        assert res["audit_trace"]["inputs"]["key_management_in_india"] is True
+        assert res["audit_trace"]["inputs"]["key_management_location"] == "Mumbai"
+
+    def test_aboi_company_needs_no_location(self):
+        res, diag = _poem(key_management_location=None, claimed_residency="NON_RESIDENT")
+        assert res["is_aboi"] is True
+        assert diag.status is VERIFIED
+
+    def test_non_text_company_name_or_location_does_not_break_the_proof(self):
+        # Before, an object here made to_diagnostic raise while hashing. A
+        # non-text name now fails closed (Devin): it would be recorded as
+        # null, so every such domestic company would share one proof.
+        res, diag = _poem(is_foreign_incorp=False, company_name=object(), claimed_residency="RESIDENT")
+        assert res["verified"] is False
+        assert "company_name must be text" in res["reason"]
+        assert diag.status is BLOCKED
+        # A non-text location fails closed on the ABOI path too (CodeAnt),
+        # and still does not break the diagnostic.
+        res, diag = _poem(key_management_location=object(), claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "must be text" in res["reason"]
+        assert diag.status is BLOCKED
+
+    @pytest.mark.parametrize("location", [123, ["India"], object()])
+    def test_aboi_path_rejects_non_text_location(self, location):
+        res, _ = _poem(key_management_location=location, claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "must be text" in res["reason"]
+
+    @pytest.mark.parametrize("location", ["India", "Mumbai, India", "IN", "Bharat"])
+    def test_aboi_path_rejects_india_text_with_flag_false(self, location):
+        res, _ = _poem(key_management_location=location, key_management_in_india=False,
+                       claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    @pytest.mark.parametrize(
+        "location, flag",
+        [(None, None), ("Singapore", None), ("Mumbai", None), ("Singapore", False), ("India", True),
+         ("Mumbai", True)],
+    )
+    def test_aboi_path_needs_no_location_when_inputs_are_consistent(self, location, flag):
+        # Free text without the flag is fine on the ABOI path: where key
+        # management sits does not change the ABOI outcome.
+        res, diag = _poem(key_management_location=location, key_management_in_india=flag,
+                          claimed_residency="NON_RESIDENT")
+        assert res["is_aboi"] is True
+        assert diag.status is VERIFIED
+
+
+class TestPoEMLocationVariants:
+    """Adversarial variants of the location text (global CLAUDE.md list)."""
+
+    @pytest.mark.parametrize("location", ["India", "INDIA", "india", "  India  ", "India\t", "\nIndia\n"])
+    def test_exact_india_forms_read_as_india(self, location):
+        res, diag = _shell(key_management_location=location, claimed_residency="RESIDENT")
+        assert diag.status is VERIFIED
+
+    @pytest.mark.parametrize(
+        "location",
+        [
+            "India\u00a0",            # no-break space
+            "\u0406ndia",             # Cyrillic I
+            "Indi\u0430",             # Cyrillic a
+            "In\u200bdia",            # zero-width space
+            "\uff29\uff4e\uff44\uff49\uff41",  # full-width (NFKC folds to India)
+            "in", "IN ", "IND", "356",
+            "Republic of India", "India.", "india-in", "Indiaa", "Indai",
+            "Chennai", "Madras", "Kolkata", "Calcutta", "Mumbai", "Bombay",
+            "", "   ", "x" * 100000, "India" * 20000,
+        ],
+        ids=lambda v: v[:20].encode("unicode_escape").decode() or "empty",
+    )
+    def test_everything_else_without_the_flag_fails_closed(self, location):
+        res, diag = _shell(key_management_location=location, claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert diag.status is BLOCKED
+
+    @pytest.mark.parametrize("location", ["356", "in", "IN ", "India.", "india-in", "Republic of India", "IN-MH"])
+    def test_readable_india_forms_conflict_with_flag_false(self, location):
+        res, _ = _shell(key_management_location=location, key_management_in_india=False, claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    @pytest.mark.parametrize("location", ["\u0406ndia", "In\u200bdia", "India\u00a0"])
+    def test_unreadable_text_defers_to_the_flag(self, location):
+        # Non-ASCII text cannot be read safely, so the structured flag
+        # decides; the text alone can never verify.
+        assert _shell(key_management_location=location, key_management_in_india=True, claimed_residency="RESIDENT")[1].status is VERIFIED
+        assert _shell(key_management_location=location, claimed_residency="RESIDENT")[1].status is BLOCKED
+
+
+class TestPoEMReviewRound4:
+    """Devin on #96: word joins, domestic-path validation, company names."""
+
+    @pytest.mark.parametrize(
+        "location",
+        ["Board meets in DIA, Denver", "board meets in dia", "Key managers in Diamond Bay", "Main IN DIA office",
+         # Unicode spaces are spaces (Devin)
+         "Board meets in\u00a0DIA, Denver", "board meets in\u3000dia", "Main IN\u2009DIA office",
+         # a part that is more than a split name stays prose
+         "Board meets in DIA", "Unit 356, Singapore", "Indianapolis, IN DIANA",
+         # a code inside a part is a state or street number, not India (Devin)
+         "Indianapolis, IN, USA", "356, Orchard Road, Singapore", "Fort Wayne (IN), USA", "Gary; IN; 46402",
+         # a full-width letter stays in its word (CodeRabbit)
+         "India\uff4e\uff41\uff50\uff4f\uff4c\uff49\uff53, IN, USA", "\uff29ndianapolis",
+         # US state pairs are not Indian subdivision codes (Devin)
+         "South Bend\u2013Mishawaka, IN-MI", "Louisville, KY-IN", "Cincinnati, OH-KY-IN", "IN-MI", "Chicago, IL-IN-WI"],
+    )
+    def test_spaced_multi_letter_words_do_not_name_india(self, location):
+        res, diag = _shell(key_management_location=location, key_management_in_india=False,
+                           claimed_residency="NON_RESIDENT")
+        assert res["residency"] == "NON_RESIDENT"
+        assert diag.status is VERIFIED
+
+    @pytest.mark.parametrize(
+        "location",
+        ["I N D I A", "I.N.D.I.A", "I. N. D. I. A.", "IN-DIA", "IN.DIA", "Mumbai,India", "B H A R A T",
+         "Pune - I N D I A",
+         # a two-letter chunk next to a single letter still joins (Devin)
+         "Pune, I N D IA", "IN D I A", "I ND I A", "INDI A", "B HARAT",
+         # compatibility forms fold first (Sentry)
+         "\uff29\uff2e\uff24\uff29\uff21", "Mumbai, \uff29ndia"],
+        ids=lambda v: v.encode("unicode_escape").decode()[:20],
+    )
+    def test_split_spellings_of_india_still_conflict(self, location):
+        res, _ = _shell(key_management_location=location, key_management_in_india=False,
+                        claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [{"key_management_location": 123}, {"key_management_location": ["India"]},
+         {"key_management_location": "India", "key_management_in_india": False},
+         {"key_management_location": "Mumbai, India", "key_management_in_india": False}],
+        ids=["int location", "list location", "India and false", "Mumbai India and false"],
+    )
+    def test_domestic_company_rejects_malformed_location_inputs(self, overrides):
+        res, diag = _poem(is_foreign_incorp=False, claimed_residency="RESIDENT", **overrides)
+        assert res["verified"] is False
+        assert diag.status is BLOCKED
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [{}, {"key_management_location": "Singapore", "key_management_in_india": False},
+         {"key_management_location": "India", "key_management_in_india": True},
+         {"key_management_location": None}],
+    )
+    def test_domestic_company_with_consistent_inputs_still_verifies(self, overrides):
+        res, diag = _poem(is_foreign_incorp=False, claimed_residency="RESIDENT", **overrides)
+        assert diag.status is VERIFIED
+
+    @pytest.mark.parametrize("name", [123, None, 1.5, ["X"], object()], ids=lambda v: type(v).__name__)
+    @pytest.mark.parametrize("foreign", [False, True])
+    def test_non_text_company_name_fails_closed(self, name, foreign):
+        res, _ = _poem(is_foreign_incorp=foreign, company_name=name, claimed_residency="RESIDENT")
+        assert res["verified"] is False
+        assert "company_name must be text" in res["reason"]
+
+    def test_full_width_india_with_flag_true_is_resident(self):
+        res, diag = _shell(key_management_location="\uff29\uff2e\uff24\uff29\uff21", key_management_in_india=True,
+                           claimed_residency="RESIDENT")
+        assert diag.status is VERIFIED
+
+    def test_domestic_proof_binds_the_location_inputs(self):
+        # Devin: the domestic trace checked both location fields but recorded
+        # neither, so different inputs shared one proof.
+        first = _poem(is_foreign_incorp=False, key_management_location="Singapore", key_management_in_india=False,
+                      claimed_residency="RESIDENT")[0]
+        second = _poem(is_foreign_incorp=False, key_management_location="London", key_management_in_india=False,
+                       claimed_residency="RESIDENT")[0]
+        assert first["audit_trace"]["inputs"]["key_management_location"] == "Singapore"
+        assert first["audit_trace"]["inputs"]["key_management_in_india"] is False
+        assert PoEMGuard.to_diagnostic(first).proof_ref != PoEMGuard.to_diagnostic(second).proof_ref
+
+    @pytest.mark.parametrize(
+        "mark", ["\u00aa", "\u1d43", "\u24d0", "\ufb01", "\u2082"],
+        ids=["ordinal a", "modifier a", "circled a", "fi ligature", "subscript 2"],
+    )
+    @pytest.mark.parametrize("prefix", ["", "Mumbai, "])
+    def test_full_width_india_next_to_a_mark_still_conflicts(self, prefix, mark):
+        # CodeRabbit: the raw reading missed the full-width letters and the
+        # folded one glued the mark on ("INDIAA"), so neither saw India.
+        full_width_india = "\uff29\uff2e\uff24\uff29\uff21"
+        res, _ = _shell(key_management_location=prefix + full_width_india + mark, key_management_in_india=False,
+                        claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    @pytest.mark.parametrize(
+        "location",
+        ["IN\x1cDIA", "I\x1dN\x1eD\x1fI\x1fA", "BHA\x1cRAT", "Pune,\x1fIN\x1cDIA", "IN\x85DIA",
+         "I\u00a0N\u00a0D\u00a0I\u00a0A"],
+        ids=["x1c", "x1d-x1f", "bharat x1c", "pune", "x85", "nbsp single letters"],
+    )
+    def test_control_and_unicode_spaces_join_like_punctuation(self, location):
+        # Sentry: str.split() read U+001C-U+001F as whitespace, so "IN" +
+        # U+001C + "DIA" was two words and slipped past. Control characters
+        # join like punctuation; Unicode spaces stay spaces, so single
+        # letters still join across them.
+        res, _ = _shell(key_management_location=location, key_management_in_india=False,
+                        claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    @pytest.mark.parametrize(
+        "location",
+        ["IN\ufe63MH", "\uff29\uff2e\uff0d\uff2d\uff28", "\uff29\uff2e\uff24", "\uff29\uff2e", "\uff13\uff15\uff16",
+         "IN\u2010MH", "IN\u2212MH", "IN\u02d7MH", "IN\u2796MH", "IN\u2043MH"],
+        ids=["small hyphen", "full-width IN-MH", "full-width IND", "full-width IN", "full-width 356", "unicode hyphen",
+             "minus sign", "modifier minus", "heavy minus", "hyphen bullet"],
+    )
+    def test_codes_written_with_compatibility_characters_conflict(self, location):
+        # Devin: folding put spaces inside "IN" + small hyphen + "MH", so the
+        # whole-location code match failed. NFKC on the whole string is read too.
+        res, _ = _shell(key_management_location=location, key_management_in_india=False,
+                        claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    @pytest.mark.parametrize(
+        "location",
+        ["IN DIA", "IN\u00a0DIA", "Pune, IN\u00a0DIA", "Pune, IN DIA", "BHA RAT", "Mumbai (IN DIA)",
+         "Pune; IN DIA; HQ", "Pune / BHA RAT",
+         # whole-location codes with spaces, and subdivision codes in a part (Devin, cubic)
+         "IN - MH", "IN \u2212 MH", "3 5 6", "I N D", "IN\u00a0-\u00a0MH", "Pune, IN-MH", "Pune, IN - MH",
+         "Mumbai (IN-MH)", "Pune; in-mh", "Hyderabad, IN-TG", "Hyderabad, IN-TS", "Raipur, IN-CG", "IN-DL",
+         # a former code (Devin)
+         "IN-UL", "Dehradun, IN-UL"],
+        ids=lambda v: v.encode("unicode_escape").decode()[:20],
+    )
+    def test_a_part_that_is_only_a_split_name_or_code_conflicts(self, location):
+        # Devin: two multi-letter runs across a space do not join in prose,
+        # but a whole location or part that spells India or Bharat without its
+        # spaces is ambiguous and must not let a false flag verify.
+        res, _ = _shell(key_management_location=location, key_management_in_india=False,
+                        claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    def test_control_character_padding_is_not_exact_india(self):
+        # Only spaces, tabs and line breaks count as padding for exact India.
+        res, _ = _shell(key_management_location="India\x1c", claimed_residency="RESIDENT")
+        assert res["verified"] is False
+
+    def test_a_longer_full_width_word_is_not_india(self):
+        # Full-width letters are part of their word: full-width INDIAA is not
+        # India, just as ASCII "Indiaa" is not.
+        res, diag = _shell(key_management_location="\uff29\uff2e\uff24\uff29\uff21\uff21",
+                           key_management_in_india=False, claimed_residency="NON_RESIDENT")
+        assert diag.status is VERIFIED
+
+    @pytest.mark.parametrize("location", ["Singapore", None])
+    def test_domestic_proof_binds_the_flag(self, location):
+        # Devin, cubic: only the flag differs, so only it can change the proof.
+        refs = {
+            PoEMGuard.to_diagnostic(_poem(is_foreign_incorp=False, key_management_location=location,
+                                          key_management_in_india=flag, claimed_residency="RESIDENT")[0]).proof_ref
+            for flag in (True, False, None)
+        }
+        assert len(refs) == 3
+
+    @pytest.mark.parametrize(
+        "location",
+        ["Mumbai, India\u00aa", "Mumbai, India\u1d43", "India\u00ba", "\u1d2eharat India"],
+        ids=["ordinal a", "modifier a", "ordinal o", "modifier B"],
+    )
+    def test_compatibility_markers_next_to_india_still_conflict(self, location):
+        # (The full-width-plus-mark combinations are in the next test.)
+        # Devin: NFKC turned a marker into a letter ("INDIAA") and hid India.
+        res, _ = _shell(key_management_location=location, key_management_in_india=False,
+                        claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    def test_distinct_domestic_names_give_distinct_proofs(self):
+        a = PoEMGuard.to_diagnostic(_poem(is_foreign_incorp=False, company_name="A Ltd", claimed_residency="RESIDENT")[0])
+        b = PoEMGuard.to_diagnostic(_poem(is_foreign_incorp=False, company_name="B Ltd", claimed_residency="RESIDENT")[0])
+        assert a.proof_ref != b.proof_ref
+
+
+class TestPoEMIndiaCheckCost:
+    """cubic on #96: the India check copied the rest of the run list for
+    every start position, so 100k single-letter runs took about 30 s."""
+
+    @pytest.mark.parametrize(
+        "text", ["A " * 100000, "I." * 100000, "X-" * 100000 + "INDIA"],
+        ids=["single-letter runs", "I-dot runs", "runs then INDIA"],
+    )
+    def test_separator_heavy_text_is_classified_quickly(self, text):
+        import time
+
+        started = time.perf_counter()
+        PoEMGuard._names_india(text)
+        assert time.perf_counter() - started < 5
+
+    def test_separator_heavy_location_still_fails_closed_or_conflicts(self):
+        res, _ = _shell(key_management_location="A " * 100000, claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        res, _ = _shell(key_management_location="X-" * 100000 + "INDIA", key_management_in_india=False,
+                        claimed_residency="NON_RESIDENT")
+        assert "names India" in res["reason"]
+
+
+class TestPoEMLocationConflictReview:
+    """Review cases on PR #96 for the India-mention conflict check."""
+
+    @pytest.mark.parametrize(
+        "location",
+        [
+            "Mumbai, India \u2014 HQ",       # non-ASCII em dash elsewhere in the text
+            "\u0131ndia",                    # dotless i upper-cases to INDIA
+            "I\u200bN\u200bD\u200bI\u200bA",  # zero-width separated
+            "Mumbai,India",
+            "IN-MH",
+            "in",
+            "356",
+        ],
+        ids=lambda v: v.encode("unicode_escape").decode(),
+    )
+    def test_india_text_conflicts_with_flag_false(self, location):
+        res, _ = _shell(key_management_location=location, key_management_in_india=False, claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+        assert "names India" in res["reason"]
+
+    @pytest.mark.parametrize(
+        "location",
+        ["Key managers in Singapore", "Board meets in London", "Indiana", "Indianapolis, USA", "Indonesia"],
+    )
+    def test_non_india_text_does_not_conflict_with_flag_false(self, location):
+        res, diag = _shell(key_management_location=location, key_management_in_india=False, claimed_residency="NON_RESIDENT")
+        assert res["residency"] == "NON_RESIDENT"
+        assert diag.status is VERIFIED
+
+    @pytest.mark.parametrize("location", ["Indiana", "Key managers in Singapore"])
+    def test_non_india_text_without_flag_still_fails_closed(self, location):
+        res, _ = _shell(key_management_location=location, claimed_residency="NON_RESIDENT")
+        assert res["verified"] is False
+
+
+class TestPoEMRejectedTraceKeepsLocation:
+    def test_location_failure_trace_records_location_and_flag(self):
+        res, _ = _shell(key_management_location="Mumbai, India", key_management_in_india=False, claimed_residency="NON_RESIDENT")
+        inputs = res["audit_trace"]["inputs"]
+        assert res["audit_trace"]["outcome"] == "INPUT_VALIDATION_FAILED"
+        assert inputs["key_management_location"] == "Mumbai, India"
+        assert inputs["key_management_in_india"] is False
+
+    def test_bad_flag_trace_records_sanitised_values(self):
+        res, _ = _shell(key_management_location=object(), key_management_in_india="yes", claimed_residency="RESIDENT")
+        inputs = res["audit_trace"]["inputs"]
+        assert inputs["key_management_location"] is None
+        assert inputs["key_management_in_india"] is None

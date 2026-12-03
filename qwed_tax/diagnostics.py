@@ -54,8 +54,11 @@ What proof_ref covers (#58):
   since the proof_ref was computed, and anyone holding the result can
   recompute it (resolve_proof_ref). It does not show who computed it, so
   code that can build a TaxDiagnosticResult can build a VERIFIED one.
-  Authenticating the issuer needs a key and is out of scope here
-  (qwed-verification #319).
+  Authenticating the issuer needs a key, and QWED-Tax holds none, so do
+  not admit a VERIFIED result read from storage or another service on its
+  proof_ref alone. The core server's signed attestations
+  (qwed-verification #319) do not cover these results; issuer
+  authentication here is tracked in #104.
 """
 
 from __future__ import annotations
@@ -455,8 +458,9 @@ def resolve_proof_ref(result: Any) -> bool:
     audit_trace changed after hashing, returns False. Never raises.
 
     This checks integrity, not origin: proof_ref is an unkeyed hash, so a
-    result built with TaxDiagnosticResult.verified() by any code resolves.
-    Only the audit_trace is covered; see the module docstring.
+    result built with TaxDiagnosticResult.verified() by any code resolves
+    (issuer authentication: #104). Only the audit_trace is covered; see the
+    module docstring.
 
     Transport: a result serialized with json.dumps and read back with
     json.loads resolves. A consumer that parses JSON numbers some other

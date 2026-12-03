@@ -25,8 +25,9 @@ This is a port of the canonicalizer in qwed-verification
 (src/qwed_new/core/verification_context.py, _canonical_json), which hashes
 VerificationContext documents. QWED-Tax does not depend on that package,
 so the code is carried here rather than imported. It adds the depth bound,
-the duplicate-key check, and ValueError for a value that raises while it
-is read; for plain dicts and lists the output is the same.
+the duplicate-key check, ValueError for a value that raises while it is
+read, and writing a str, int or float subclass (keys included) as its
+plain value; for plain dicts and lists the output is the same.
 """
 
 from __future__ import annotations

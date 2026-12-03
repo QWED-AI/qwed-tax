@@ -136,7 +136,7 @@ def _canonical_object(value: Mapping[Any, Any], depth: int) -> str:
     # One read of the mapping, so the keys checked are the keys written.
     entries = []
     names = set()
-    for key, item in list(value.items()):
+    for key, item in value.items():
         if not isinstance(key, str):
             raise ValueError(f"non-string object key not allowed in proof_ref payload: {key!r}")
         # The key's plain text is what is checked, sorted and written, so a

@@ -18,6 +18,7 @@ import sys
 import threading
 from collections.abc import Mapping
 from decimal import Decimal
+from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
@@ -46,6 +47,14 @@ TRACE_B = build_trace(TDS_194J, "DEDUCTION_REQUIRED", {"amount": "50000", "deduc
 
 def _verified(trace=TRACE_A, **extra):
     return TaxDiagnosticResult.verified("Tax deduction verified.", {"audit_trace": trace, **extra}, trace)
+
+
+class _ClassRaises:
+    """An object whose __class__ raises; isinstance falls back to reading it."""
+
+    @property
+    def __class__(self):
+        raise RuntimeError("unreadable")
 
 
 def _guard_results():
@@ -724,12 +733,12 @@ class TestResolveProofRef:
 
             def __bool__(self):
                 if self.armed:
-                    raise RuntimeError("unreadable")
+                    raise TypeError("unreadable")
                 return True
 
             def __len__(self):
                 if self.armed:
-                    raise RuntimeError("unreadable")
+                    raise TypeError("unreadable")
                 return dict.__len__(self)
 
         result = _verified(json.loads(json.dumps(TRACE_A)))
@@ -744,6 +753,55 @@ class TestResolveProofRef:
         empty = Unreadable()
         with pytest.raises(ValueError, match="non-empty"):
             TaxDiagnosticResult.verified("ok", {}, empty)
+
+    @pytest.mark.parametrize("part", ["get", "agent_message"])
+    def test_serialized_result_that_raises_while_read_does_not_resolve(self, part):
+        # CodeRabbit on #103: a dict subclass whose get() raises, or a value
+        # whose methods raise, made resolve_proof_ref raise. It returns False.
+        class GetRaises(dict):
+            def get(self, *args, **kwargs):
+                raise RuntimeError("unreadable")
+
+        class StripRaises(str):
+            def strip(self, *args):
+                raise RuntimeError("unreadable")
+
+        data = _verified(TRACE_A).to_dict()
+        if part == "get":
+            data = GetRaises(data)
+        else:
+            data["agent_message"] = StripRaises(data["agent_message"])
+        assert resolve_proof_ref(data) is False
+
+    def test_object_claiming_to_be_a_result_does_not_resolve(self):
+        # isinstance falls back to __class__, which a Mock sets to the type
+        # it imitates; its resolves() then returned a truthy Mock.
+        assert resolve_proof_ref(Mock(spec=TaxDiagnosticResult)) is False
+        assert resolve_proof_ref(Mock(spec=dict)) is False
+        assert resolve_proof_ref(_ClassRaises()) is False
+
+    def test_trace_whose_class_lookup_raises_does_not_resolve(self):
+        result = _verified(TRACE_A)
+        trace = _ClassRaises()
+        result.developer_fields["audit_trace"] = trace
+        assert result.resolves() is False
+        assert resolve_proof_ref(result) is False
+        serialized = result.to_dict()
+        assert serialized["is_authoritative"] is False
+        assert serialized["developer_fields"]["audit_trace"] is trace
+
+    def test_evidence_whose_class_lookup_raises_is_refused(self):
+        evidence = _ClassRaises()
+        with pytest.raises(ValueError, match="non-empty dict"):
+            TaxDiagnosticResult.verified("ok", {}, evidence)
+        fields = {"audit_trace": evidence}
+        with pytest.raises(ValueError, match="non-empty"):
+            TaxDiagnosticResult(
+                status=TaxDiagnosticStatus.VERIFIED,
+                agent_message="ok",
+                developer_fields=fields,
+                proof_ref=compute_proof_ref(TRACE_A),
+            )
 
 
 class TestPreFlightAdmission:

@@ -210,6 +210,14 @@ def _proof_ref_of(payload: str) -> str:
     return f"sha256:{digest}"
 
 
+def _is_dict(value: Any) -> bool:
+    """True when value's type is dict or a subclass of it. The type itself
+    is read, never the object's own __class__, which isinstance falls back
+    to: that attribute can raise, or claim a type the object does not have
+    (a Mock does). CodeRabbit on #103."""
+    return issubclass(type(value), dict)
+
+
 def _detached_trace(trace: Dict[str, Any]) -> Any:
     """A copy of a VERIFIED result's audit_trace for to_dict(), parsed from
     its canonical JSON, so no copy hook runs. A trace edited after
@@ -226,7 +234,7 @@ def _retained_evidence(developer_fields: Dict[str, Any]) -> Optional[Dict[str, A
     trace = developer_fields.get("audit_trace")
     # dict's own length, so a subclass's __bool__ or __len__ cannot raise
     # here (CodeRabbit on #103).
-    if isinstance(trace, dict) and dict.__len__(trace):
+    if _is_dict(trace) and dict.__len__(trace):
         return trace
     return None
 
@@ -412,7 +420,7 @@ class TaxDiagnosticResult:
         """
         fields = dict(self.developer_fields)
         trace = fields.get("audit_trace")
-        if self.status is TaxDiagnosticStatus.VERIFIED and isinstance(trace, dict):
+        if self.status is TaxDiagnosticStatus.VERIFIED and _is_dict(trace):
             fields["audit_trace"] = _detached_trace(trace)
         checks = fields.get("advisory_checks")
         if isinstance(checks, list):
@@ -487,13 +495,13 @@ class TaxDiagnosticResult:
         developer_fields already has an audit_trace the two must be equal
         in canonical JSON. Raises ValueError otherwise.
         """
-        if not isinstance(evidence, dict) or not dict.__len__(evidence):
+        if not _is_dict(evidence) or not dict.__len__(evidence):
             raise ValueError("VERIFIED evidence must be a non-empty dict.")
         proof_ref = compute_proof_ref(evidence)
         fields = dict(developer_fields)
         retained = fields.setdefault("audit_trace", evidence)
         if retained is not evidence and (
-            not isinstance(retained, dict) or compute_proof_ref(retained) != proof_ref
+            not _is_dict(retained) or compute_proof_ref(retained) != proof_ref
         ):
             raise ValueError(
                 "VERIFIED evidence must be the result's developer_fields['audit_trace']."
@@ -554,12 +562,16 @@ def resolve_proof_ref(result: Any) -> bool:
     an integer above 2**53 in the audit_trace otherwise stops resolving
     (see qwed_tax.canonical). The guards' traces hold no such integers.
     """
-    if isinstance(result, dict):
-        try:
+    try:
+        if _is_dict(result):
             result = TaxDiagnosticResult.from_dict(result)
-        except (ValueError, TypeError, AttributeError, RecursionError):
-            return False
-    if not isinstance(result, TaxDiagnosticResult):
+    except Exception:
+        # A caller's dict subclass, or a value in it, can raise anything
+        # while it is read (CodeRabbit on #103); that does not resolve.
+        return False
+    # The type itself, so an object that only claims to be a result
+    # through its __class__ (a Mock does) is not taken for one.
+    if not issubclass(type(result), TaxDiagnosticResult):
         return False
     return result.resolves()
 

@@ -169,9 +169,11 @@ class PoEMGuard:
 
         if not isinstance(is_foreign_incorp, bool):
             return self._unverifiable("is_foreign_incorp must be a boolean.")
-        if not isinstance(company_name, str):
+        if not issubclass(type(company_name), str):
             # The domestic proof binds the company name; a non-text name
             # would be recorded as null and shared by every such company.
+            # The real type, not __class__: an object that only claims to
+            # be text (a Mock(spec=str) does) is not text (CodeRabbit on #103).
             return self._unverifiable("company_name must be text.")
         if has_unpaired_surrogate(company_name):
             return self._unverifiable("company_name must be text without unpaired surrogates.")

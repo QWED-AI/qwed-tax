@@ -18,7 +18,7 @@ import sys
 import threading
 from collections.abc import Mapping
 from decimal import Decimal
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from pydantic import ValidationError
@@ -55,6 +55,36 @@ class _ClassRaises:
     @property
     def __class__(self):
         raise RuntimeError("unreadable")
+
+
+class _Claims:
+    """An object whose __class__ claims a type it does not have; isinstance
+    believes it. It iterates and has items(), as a list or dict would."""
+
+    def __init__(self, claimed):
+        self._claimed = claimed
+
+    @property
+    def __class__(self):
+        return self._claimed
+
+    def __iter__(self):
+        return iter([1])
+
+    def items(self):
+        return iter([("k", 1)])
+
+    def __repr__(self):
+        return f"_Claims({self._claimed.__name__})"
+
+
+class _LookAlike(MagicMock):
+    """A MagicMock whose __class__ claims its spec, as Mock(spec=...) does.
+    Its methods return mocks (strip(), items()), so it gets further into a
+    guard than _Claims. The repr is fixed so test ids stay the same."""
+
+    def __repr__(self):
+        return f"_LookAlike({self._spec_class.__name__})"
 
 
 def _guard_results():
@@ -227,6 +257,51 @@ class TestCanonicalJson:
 
         value = [SlyInt(5), SlyFloat(1.5), SlyFloat(-2.5)]
         assert canonical_json(value) == canonical_json([5, 1.5, -2.5]) == "[5,1.5,-2.5]"
+
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda: Mock(spec=bool),
+            lambda: MagicMock(spec=bool),
+            lambda: Mock(spec=int),
+            lambda: Mock(spec=float),
+            lambda: Mock(spec=str),
+            lambda: MagicMock(spec=list),
+            lambda: MagicMock(spec=tuple),
+            lambda: MagicMock(spec=dict),
+            lambda: _Claims(bool),
+            lambda: _Claims(int),
+            lambda: _Claims(str),
+            lambda: _Claims(list),
+            lambda: _Claims(tuple),
+            lambda: _Claims(dict),
+        ],
+        ids=[
+            "mock-bool", "magicmock-bool", "mock-int", "mock-float", "mock-str",
+            "magicmock-list", "magicmock-tuple", "magicmock-dict",
+            "claims-bool", "claims-int", "claims-str", "claims-list", "claims-tuple", "claims-dict",
+        ],
+    )
+    def test_value_that_only_claims_a_type_is_refused(self, make):
+        # CodeRabbit on #103: isinstance reads __class__, which a Mock(spec=bool)
+        # sets, so it was written as true, a MagicMock(spec=dict) as {}, and an
+        # object claiming list or dict as its own __iter__ or items().
+        value = {"rule_id": "R1", "x": make()}
+        with pytest.raises(ValueError, match="unsupported type"):
+            canonical_json(value)
+        with pytest.raises(ValueError, match="unsupported type"):
+            TaxDiagnosticResult.verified("ok", {}, value)
+
+    @pytest.mark.parametrize("make", [lambda: Mock(spec=str), lambda: _Claims(str)], ids=["mock", "claims"])
+    def test_key_that_only_claims_to_be_text_is_refused(self, make):
+        value = {make(): 1}
+        with pytest.raises(ValueError, match="non-string object key"):
+            canonical_json(value)
+
+    def test_native_booleans_are_still_written(self):
+        assert canonical_json({"t": True, "f": False, "n": [True, False, None]}) == (
+            '{"f":false,"n":[true,false,null],"t":true}'
+        )
 
 
 class TestComputeProofRef:
@@ -905,17 +980,25 @@ def _verified_flag(result):
     return result.get("verified") if isinstance(result, dict) else getattr(result, "verified", None)
 
 
+def _look_alikes(kind):
+    """Objects that only claim kind through __class__ (CodeRabbit on #103)."""
+    return [_LookAlike(spec=kind), _Claims(kind)]
+
+
 def _unhashable_variants(value):
-    """Inputs the canonical hasher refuses, shaped like value."""
-    if isinstance(value, str):
-        return [pattern.format(value) for pattern in _SURROGATE_TEXT]
-    if isinstance(value, bool) or value is None:
+    """Inputs the canonical hasher refuses, shaped like value, including
+    objects that only claim its type."""
+    if value is None:
         return []
+    if isinstance(value, str):
+        return [pattern.format(value) for pattern in _SURROGATE_TEXT] + _look_alikes(str)
+    if isinstance(value, bool):
+        return _look_alikes(bool)
     if isinstance(value, int):
-        return [2**53 + 1, -(2**53) - 3, 10**400]
+        return [2**53 + 1, -(2**53) - 3, 10**400] + _look_alikes(int)
     if isinstance(value, dict):
         renamed = [{**{k: v for k, v in value.items() if k != key}, key + "\ud800": value[key]} for key in value]
-        return renamed + [{**value, 1: True}, {**value, "extra\ud800": True}]
+        return renamed + [{**value, 1: True}, {**value, "extra\ud800": True}] + _look_alikes(dict)
     return []
 
 

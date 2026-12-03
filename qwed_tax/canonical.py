@@ -9,7 +9,9 @@ Values that have no single canonical form are refused with ValueError
 instead of being hashed: NaN and Infinity, integers that a double cannot
 hold exactly, non-string object keys, duplicate object keys, unpaired
 UTF-16 surrogates, any type other than None, bool, int, float, str, list,
-tuple and a mapping, and a mapping or sequence that raises while it is read.
+tuple and a mapping (an object that only claims one of these through its
+__class__, as a Mock(spec=bool) does, included), and a mapping or sequence
+that raises while it is read.
 Arrays and objects nested more than MAX_DEPTH levels deep, which includes
 any cyclic value, are refused too, so no input can raise RecursionError.
 
@@ -26,8 +28,9 @@ This is a port of the canonicalizer in qwed-verification
 VerificationContext documents. QWED-Tax does not depend on that package,
 so the code is carried here rather than imported. It adds the depth bound,
 the duplicate-key check, ValueError for a value that raises while it is
-read, and writing a str, int or float subclass (keys included) as its
-plain value; for plain dicts and lists the output is the same.
+read, reading each value's type from type(value) rather than its __class__,
+and writing a str, int or float subclass (keys included) as its plain
+value; for plain dicts and lists the output is the same.
 """
 
 from __future__ import annotations
@@ -137,7 +140,7 @@ def _canonical_object(value: Mapping[Any, Any], depth: int) -> str:
     entries = []
     names = set()
     for key, item in value.items():
-        if not isinstance(key, str):
+        if not issubclass(type(key), str):
             raise ValueError(f"non-string object key not allowed in proof_ref payload: {key!r}")
         # The key's plain text is what is checked, sorted and written, so a
         # str subclass cannot change any of them (its encode, __eq__ or
@@ -153,25 +156,30 @@ def _canonical_object(value: Mapping[Any, Any], depth: int) -> str:
 
 
 def _canonical(value: Any, depth: int) -> str:
+    # The type comes from type(value), never from the object's own
+    # __class__, which isinstance falls back to: an object that only claims
+    # a type (a Mock(spec=bool) does) is not written as that type
+    # (CodeRabbit on #103). Real subclasses still match.
+    kind = type(value)
     if value is None:
         return "null"
-    if isinstance(value, bool):
-        return "true" if value else "false"
+    if kind is bool:
+        return "true" if value is True else "false"
     # A subclass of int, float or str is written as its plain value (the
     # base type's own conversion), so its overrides (__float__, __ne__,
     # __abs__, __repr__, encode) cannot change the text.
-    if isinstance(value, int):
+    if issubclass(kind, int):
         return _canonical_int(int.__int__(value))
-    if isinstance(value, float):
+    if issubclass(kind, float):
         return _canonical_float(float.__float__(value))
-    if isinstance(value, str):
+    if issubclass(kind, str):
         return _canonical_string(str.__str__(value))
-    if isinstance(value, (list, tuple, Mapping)):
+    if issubclass(kind, (list, tuple, Mapping)):
         if depth >= MAX_DEPTH:
             raise ValueError(
                 f"proof_ref payload is nested more than {MAX_DEPTH} levels deep, or is cyclic"
             )
-        if isinstance(value, Mapping):
+        if issubclass(kind, Mapping):
             return _canonical_object(value, depth + 1)
         return "[" + ",".join(_canonical(item, depth + 1) for item in value) + "]"
     raise ValueError(f"unsupported type in proof_ref payload: {type(value).__name__}")

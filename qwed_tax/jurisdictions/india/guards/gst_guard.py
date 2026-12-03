@@ -373,7 +373,9 @@ class GSTGuard:
         """Why supplier_state or place_of_supply is refused, or None."""
         locations = (("supplier_state", supplier_state), ("place_of_supply", place_of_supply))
         for name, location in locations:
-            if not isinstance(location, str) or not location.strip():
+            # The real type, not __class__: an object that only claims to be
+            # text (a Mock(spec=str) does) is not one (CodeRabbit on #103).
+            if not issubclass(type(location), str) or not location.strip():
                 return f"{name} is required."
         # The compared locations go into the trace in full, so they are
         # bounded rather than truncated there (cubic on #102). The longest

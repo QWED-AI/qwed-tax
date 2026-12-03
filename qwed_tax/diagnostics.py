@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
@@ -177,12 +178,25 @@ def compute_proof_ref(evidence: Any) -> str:
             non-string key, an unpaired surrogate, another type, or a
             cycle or nesting deeper than canonical.MAX_DEPTH.
     """
+    return _proof_ref_of(_canonical_payload(evidence))
+
+
+def _canonical_payload(evidence: Any) -> str:
+    """The canonical JSON compute_proof_ref hashes, or ValueError."""
     try:
-        payload = canonical_json(evidence)
+        return canonical_json(evidence)
     except ValueError as exc:
         raise ValueError(
             f"Proof evidence must be JSON-serializable for proof_ref hashing: {exc}"
         ) from exc
+
+
+def _canonical_int_value(text: str) -> int:
+    """The exact integer an RFC 8785 integer literal spells (see _checked_evidence)."""
+    return int(float(text))
+
+
+def _proof_ref_of(payload: str) -> str:
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     return f"sha256:{digest}"
 
@@ -215,7 +229,8 @@ class TaxDiagnosticResult:
         - status == VERIFIED  requires proof_ref is not None
         - status == VERIFIED  requires a non-empty developer_fields["audit_trace"]
           and proof_ref == compute_proof_ref(that audit_trace); the result
-          keeps its own deep copy of that audit_trace
+          keeps that audit_trace as plain JSON parsed from the canonical
+          text that was hashed (see _checked_evidence)
         - status == UNVERIFIABLE or BLOCKED  requires proof_ref is None
         - agent_message must be non-empty
     """
@@ -253,29 +268,49 @@ class TaxDiagnosticResult:
             )
 
         if self.status is TaxDiagnosticStatus.VERIFIED:
-            evidence = _retained_evidence(self.developer_fields)
-            if evidence is None:
-                raise ValueError(
-                    "VERIFIED status requires the evidence it rests on, retained as a "
-                    "non-empty developer_fields['audit_trace']."
-                )
-            # The type is checked before comparing, so an object with its own
-            # __eq__ cannot pass as a matching proof_ref.
-            if type(self.proof_ref) is not str or self.proof_ref != compute_proof_ref(evidence):
-                raise ValueError(
-                    "VERIFIED proof_ref does not resolve against developer_fields['audit_trace']."
-                )
-            # The result keeps its own copy of the evidence, checked again, so
-            # an edit to the caller's dict cannot change what the proof covers.
-            try:
-                owned = copy.deepcopy(evidence)
-            except Exception as exc:
-                # Copying runs the copy hooks of any Mapping, str or int
-                # subclass in the trace, and those may raise anything.
-                raise ValueError("VERIFIED evidence could not be copied.") from exc
-            if compute_proof_ref(owned) != self.proof_ref:
-                raise ValueError("VERIFIED evidence changed when copied.")
-            object.__setattr__(self, "developer_fields", {**self.developer_fields, "audit_trace": owned})
+            object.__setattr__(
+                self,
+                "developer_fields",
+                {**self.developer_fields, "audit_trace": self._checked_evidence()},
+            )
+
+    def _checked_evidence(self) -> Dict[str, Any]:
+        """The audit_trace a VERIFIED result keeps, or ValueError.
+
+        The caller's audit_trace is serialized to canonical JSON once; the
+        proof_ref must be the hash of that text, and the result keeps the
+        text parsed back. So the kept trace is exactly what was hashed, in
+        new plain JSON values (dict, list, str, int, float, bool, None) that
+        share nothing with the caller's dict, and no copy hook of the
+        caller's objects runs (Sentry, cubic on #103). Parsing canonical
+        JSON and serializing it again gives the same text, so the kept
+        trace resolves. It equals the caller's trace, with keys in
+        canonical order; tuples come back as lists and 1.0 as 1, which
+        hash the same.
+
+        Every number in canonical JSON is the shortest spelling of a
+        double, so an integer above 2**53 is written rounded (2**68 as
+        295147905179352830000). Integers are therefore read through float,
+        which gives back the exact value that was hashed.
+        """
+        evidence = _retained_evidence(self.developer_fields)
+        if evidence is None:
+            raise ValueError(
+                "VERIFIED status requires the evidence it rests on, retained as a "
+                "non-empty developer_fields['audit_trace']."
+            )
+        # The type is checked before comparing, so an object with its own
+        # __eq__ cannot pass as a matching proof_ref.
+        if type(self.proof_ref) is not str:
+            raise ValueError(
+                "VERIFIED proof_ref does not resolve against developer_fields['audit_trace']."
+            )
+        payload = _canonical_payload(evidence)
+        if self.proof_ref != _proof_ref_of(payload):
+            raise ValueError(
+                "VERIFIED proof_ref does not resolve against developer_fields['audit_trace']."
+            )
+        return json.loads(payload, parse_int=_canonical_int_value)
 
     def resolves(self) -> bool:
         """True when the result is VERIFIED and its proof_ref still resolves
@@ -412,9 +447,10 @@ class TaxDiagnosticResult:
     ) -> "TaxDiagnosticResult":
         """Construct a VERIFIED result with proof_ref computed from evidence.
 
-        A copy of evidence is retained as developer_fields["audit_trace"]
-        (added to a copy of developer_fields when absent), so the proof can be resolved
-        from the result alone. It must be a non-empty dict, and when
+        evidence is retained as developer_fields["audit_trace"] (added to a
+        copy of developer_fields when absent; kept as plain JSON, see
+        _checked_evidence), so the proof can be resolved from the result
+        alone. It must be a non-empty dict, and when
         developer_fields already has an audit_trace the two must be equal
         in canonical JSON. Raises ValueError otherwise.
         """

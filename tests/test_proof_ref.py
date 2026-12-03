@@ -8,11 +8,14 @@
 
 import ast
 import copy
+import hashlib
 import inspect
 import json
 import math
 import pathlib
+import struct
 import sys
+from collections.abc import Mapping
 from decimal import Decimal
 
 import pytest
@@ -386,24 +389,92 @@ class TestTransplantIsRefused:
         assert result.audit_trace == TRACE_A
         assert result.audit_trace is not trace
 
-    def test_evidence_that_changes_when_copied_is_refused(self):
-        class Shifty(dict):
+    @pytest.mark.parametrize("nested", [False, True], ids=["top-level", "nested"])
+    @pytest.mark.parametrize("hook", ["returns-itself", "raises", "changes-it"])
+    def test_copy_hooks_neither_run_nor_alias(self, nested, hook):
+        # cubic on #103: a dict subclass whose __deepcopy__ returned itself
+        # left the result holding the caller's object. The kept trace is
+        # parsed from the hashed text, so no copy hook runs.
+        class Hooked(dict):
             def __deepcopy__(self, memo):
-                return {**self, "outcome": "BELOW_THRESHOLD"}
+                if hook == "raises":
+                    raise RuntimeError("no copies")
+                return self if hook == "returns-itself" else {**self, "outcome": "BELOW_THRESHOLD"}
 
-        trace = Shifty(TRACE_A)
-        with pytest.raises(ValueError, match="changed when copied"):
-            TaxDiagnosticResult(VERIFIED, "ok", {"audit_trace": trace}, compute_proof_ref(trace))
+        if nested:
+            edited = Hooked(TRACE_A["inputs"])
+            trace = {**TRACE_A, "inputs": edited}
+        else:
+            trace = edited = Hooked(copy.deepcopy(TRACE_A))
+        proof_ref = compute_proof_ref(trace)
+        result = TaxDiagnosticResult(VERIFIED, "ok", {"audit_trace": trace}, proof_ref)
+        edited["deduction"] = "0"
+        assert result.is_authoritative is True
+        assert result.audit_trace == TRACE_A
+        assert type(result.audit_trace) is dict
+        assert type(result.audit_trace["inputs"]) is dict
 
-    @pytest.mark.parametrize("error", [TypeError, RuntimeError, RecursionError])
-    def test_evidence_that_cannot_be_copied_is_refused(self, error):
-        class Uncopyable(dict):
-            def __deepcopy__(self, memo):
-                raise error("no copies")
+    def test_mapping_read_differently_each_time_is_refused(self):
+        class Drifting(Mapping):
+            def __init__(self):
+                self.reads = 0
 
-        trace = {**TRACE_A, "inputs": Uncopyable(TRACE_A["inputs"])}
-        with pytest.raises(ValueError, match="could not be copied"):
-            TaxDiagnosticResult(VERIFIED, "ok", {"audit_trace": trace}, compute_proof_ref(trace))
+            def __getitem__(self, key):
+                self.reads += 1
+                return str(self.reads)
+
+            def __iter__(self):
+                return iter(["deduction"])
+
+            def __len__(self):
+                return 1
+
+        trace = {**TRACE_A, "inputs": Drifting()}
+        proof_ref = compute_proof_ref(trace)
+        with pytest.raises(ValueError, match="does not resolve"):
+            TaxDiagnosticResult(VERIFIED, "ok", {"audit_trace": trace}, proof_ref)
+        with pytest.raises(ValueError, match="does not resolve"):
+            TaxDiagnosticResult.verified("ok", {}, trace)
+
+    def test_kept_trace_is_plain_json(self):
+        class Label(str):
+            pass
+
+        trace = {**TRACE_A, "inputs": {"state": Label("MH"), "legs": ("cgst", "sgst"), "rate": 18.0}}
+        result = TaxDiagnosticResult.verified("ok", {}, trace)
+        kept = result.audit_trace["inputs"]
+        assert kept == {"state": "MH", "legs": ["cgst", "sgst"], "rate": 18}
+        assert type(kept["state"]) is str
+        assert type(kept["rate"]) is int
+        assert result.proof_ref == compute_proof_ref(trace) == compute_proof_ref(result.audit_trace)
+
+    @pytest.mark.parametrize(
+        "value",
+        [1e21, 1e-7, 5e-324, -0.0, 0.1, 1.0, 1e300, 2**53, -(2**53), 2**68, -(2**68), 10**21, 2.0**1000,
+         "", chr(0x20AC) + chr(0x1F600)],
+    )
+    def test_kept_trace_resolves_for_awkward_values(self, value):
+        trace = {"v": value, "nested": [value, {"k": value}]}
+        result = TaxDiagnosticResult.verified("ok", {}, trace)
+        assert result.audit_trace == trace
+        assert result.is_authoritative is True
+        assert resolve_proof_ref(json.loads(json.dumps(result.to_dict()))) is True
+
+    def test_kept_trace_resolves_for_a_spread_of_doubles(self):
+        # 5000 bit patterns over every exponent, from a fixed hash, each as
+        # a float and, when integral, as an int.
+        values = []
+        for i in range(5100):
+            value = struct.unpack("<d", hashlib.sha256(i.to_bytes(4, "little")).digest()[:8])[0]
+            if math.isfinite(value):
+                values.append(value)
+                if value.is_integer():
+                    values.append(int(value))
+        assert len(values) >= 5000
+        result = TaxDiagnosticResult.verified("ok", {}, {"values": values})
+        assert result.audit_trace == {"values": values}
+        assert result.is_authoritative is True
+        assert resolve_proof_ref(json.loads(json.dumps(result.to_dict()))) is True
 
     def test_trace_edited_after_construction(self):
         result = _verified(json.loads(json.dumps(TRACE_A)))

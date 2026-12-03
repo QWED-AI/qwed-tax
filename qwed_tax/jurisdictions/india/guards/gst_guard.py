@@ -368,6 +368,26 @@ class GSTGuard:
             return "IGST claimed on an intra-state supply"
         return ""
 
+    @classmethod
+    def _location_reason(cls, supplier_state: Any, place_of_supply: Any) -> Optional[str]:
+        """Why supplier_state or place_of_supply is refused, or None."""
+        locations = (("supplier_state", supplier_state), ("place_of_supply", place_of_supply))
+        for name, location in locations:
+            if not isinstance(location, str) or not location.strip():
+                return f"{name} is required."
+        # The compared locations go into the trace in full, so they are
+        # bounded rather than truncated there (cubic on #102). The longest
+        # state or union territory name is 40 characters.
+        for name, location in locations:
+            stripped = location.strip()
+            if len(stripped) > cls._MAX_LOCATION_LENGTH:
+                return f"{name} must be a state code or name of at most {cls._MAX_LOCATION_LENGTH} characters."
+            # The stripped text, within the bound, is what the trace keeps.
+            # Surrogates are not whitespace, so padding hides none of them.
+            if has_unpaired_surrogate(stripped):
+                return f"{name} must be text without unpaired surrogates."
+        return None
+
     def verify_gst_split(
         self,
         supplier_state: str,
@@ -396,24 +416,9 @@ class GSTGuard:
         (it has no canonical form for the trace's proof_ref, #58),
         non-finite/negative numeric inputs, and a gst_rate above 40.
         """
-        if not isinstance(supplier_state, str) or not supplier_state.strip():
-            return {"verified": False, "error": "supplier_state is required."}
-        if not isinstance(place_of_supply, str) or not place_of_supply.strip():
-            return {"verified": False, "error": "place_of_supply is required."}
-        # The compared locations go into the trace in full, so they are
-        # bounded rather than truncated there (cubic on #102). The longest
-        # state or union territory name is 40 characters.
-        for name, location in (("supplier_state", supplier_state), ("place_of_supply", place_of_supply)):
-            stripped = location.strip()
-            if len(stripped) > self._MAX_LOCATION_LENGTH:
-                return {
-                    "verified": False,
-                    "error": f"{name} must be a state code or name of at most {self._MAX_LOCATION_LENGTH} characters.",
-                }
-            # The stripped text, within the bound, is what the trace keeps.
-            # Surrogates are not whitespace, so padding hides none of them.
-            if has_unpaired_surrogate(stripped):
-                return {"verified": False, "error": f"{name} must be text without unpaired surrogates."}
+        location_reason = self._location_reason(supplier_state, place_of_supply)
+        if location_reason is not None:
+            return {"verified": False, "error": location_reason}
 
         parsed, input_reason = self._parse_split_inputs(
             {

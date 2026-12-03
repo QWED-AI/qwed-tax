@@ -676,6 +676,15 @@ class TestGuardsRefuseTextWithoutACanonicalForm:
         res = GSTGuard().verify_gst_split(**args)
         assert res == {"verified": False, "error": f"{field} must be text without unpaired surrogates."}
 
+    @pytest.mark.parametrize("length, error", [(64, "unpaired surrogates"), (65, "at most 64 characters")])
+    def test_gst_split_state_length_is_checked_before_the_surrogate_scan(self, length, error):
+        # CodeRabbit: a state over the bound is refused without the scan;
+        # one within the bound is still refused for its surrogate.
+        state = "M" * (length - 1) + "\ud800"
+        res = GSTGuard().verify_gst_split(state, "MH", "1000", "18", "0", "0", "180")
+        assert res["verified"] is False
+        assert error in res["error"]
+
     @pytest.mark.parametrize(
         "state",
         [

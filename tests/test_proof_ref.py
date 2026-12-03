@@ -6,15 +6,18 @@
   at construction and by resolve_proof_ref.
 """
 
+import ast
 import inspect
 import json
 import math
+import pathlib
 import sys
 from decimal import Decimal
 
 import pytest
 from pydantic import ValidationError
 
+import qwed_tax
 from qwed_tax import TaxPreFlight, resolve_proof_ref
 from qwed_tax.audit import TDS_194J, build_trace, trace_proof_ref
 from qwed_tax.canonical import MAX_DEPTH, canonical_json, has_unpaired_surrogate
@@ -488,6 +491,11 @@ _BASELINES = {
             ["OFFICE_SUPPLIES", "1000", "180"], {}),
     "gst_rcm": (lambda: GSTGuard().verify_rcm_applicability, GSTGuard.to_diagnostic,
                 [ServiceType.GTA, EntityType.INDIVIDUAL, EntityType.BODY_CORPORATE], {"claimed_is_rcm": True}),
+    # GSTGuard has one to_diagnostic, and it takes a verify_gst_split result too (Seer).
+    "gst_split_intra": (lambda: GSTGuard().verify_gst_split, GSTGuard.to_diagnostic,
+                        ["MH", "MH", "1000", "18", "90", "90", "0"], {}),
+    "gst_split_inter": (lambda: GSTGuard().verify_gst_split, GSTGuard.to_diagnostic,
+                        ["MH", "KA", "1000", "18", "0", "0", "180"], {}),
     "classification": (lambda: ClassificationGuard().verify_classification_claim, ClassificationGuard.to_diagnostic,
                        ["W2", dict(_FACTS)], {}),
     "speculation": (lambda: SpeculationGuard().verify_setoff, SpeculationGuard.to_diagnostic,
@@ -506,6 +514,42 @@ _BASELINES = {
     "interhead": (lambda: InterHeadAdjustmentGuard().verify_setoff, InterHeadAdjustmentGuard.to_diagnostic,
                   [TaxHead.HOUSE_PROPERTY, TaxHead.SALARY], {}),
 }
+
+
+# Swept by their own tests instead of _BASELINES.
+_SWEPT_ELSEWHERE = {
+    # W4Form validates its fields; see TestGuardsRefuseTextWithoutACanonicalForm.
+    "WithholdingGuard.verify_exempt_status",
+}
+
+
+def _trace_building_methods():
+    """Public guard methods that build an audit trace, directly or through
+    another method of their class, found from the package source."""
+    found = set()
+    for module in sorted(pathlib.Path(qwed_tax.__file__).parent.rglob("*.py")):
+        tree = ast.parse(module.read_text(encoding="utf-8"))
+        for cls in (node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)):
+            calls = {}
+            for fn in (node for node in cls.body if isinstance(node, ast.FunctionDef)):
+                names = set()
+                for call in (node for node in ast.walk(fn) if isinstance(node, ast.Call)):
+                    if isinstance(call.func, ast.Name):
+                        names.add(call.func.id)
+                    elif (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)
+                          and call.func.value.id in ("self", "cls", cls.name)):
+                        names.add(call.func.attr)
+                calls[fn.name] = names
+            builds = {name for name, names in calls.items() if "build_trace" in names}
+            grew = True
+            while grew:
+                grew = False
+                for name, names in calls.items():
+                    if name not in builds and names & builds:
+                        builds.add(name)
+                        grew = True
+            found |= {f"{cls.name}.{name}" for name in builds if not name.startswith("_")}
+    return found
 
 
 def _verified_flag(result):
@@ -541,6 +585,13 @@ class TestVerifiedResultsAlwaysConvert:
     guard that retained one in its trace returned verified=True while
     to_diagnostic raised. Every guard is swept: an input the hasher refuses
     never gives a verified result whose diagnostic cannot be built."""
+
+    def test_every_public_method_that_builds_a_trace_is_swept(self):
+        # Seer on #103: verify_gst_split builds a trace but was not swept.
+        swept = {getattr(method(), "__func__", method()).__qualname__ for method, _, _, _ in _BASELINES.values()}
+        builders = _trace_building_methods()
+        assert "GSTGuard.verify_gst_split" in builders
+        assert builders - swept - _SWEPT_ELSEWHERE == set()
 
     @pytest.mark.parametrize("name", sorted(_BASELINES))
     def test_baseline_is_verified(self, name):
@@ -615,3 +666,18 @@ class TestGuardsRefuseTextWithoutACanonicalForm:
         form = W4Form(employee_id="E\u00e9\U0001f600", claim_exempt=True, tax_liability_last_year="0",
                       expect_refund_this_year=True)
         assert WithholdingGuard.to_diagnostic(WithholdingGuard().verify_exempt_status(form)).status is VERIFIED
+
+    @pytest.mark.parametrize("field", ["supplier_state", "place_of_supply"])
+    @pytest.mark.parametrize("pattern", _SURROGATE_TEXT)
+    def test_gst_split_state(self, field, pattern):
+        args = {"supplier_state": "MH", "place_of_supply": "MH", "taxable_value": "1000", "gst_rate": "18",
+                "claimed_cgst": "90", "claimed_sgst": "90", "claimed_igst": "0"}
+        args[field] = pattern.format("MH")
+        res = GSTGuard().verify_gst_split(**args)
+        assert res == {"verified": False, "error": f"{field} must be text without unpaired surrogates."}
+
+    @pytest.mark.parametrize("state", ["\u092e\u0939\u093e\u0930\u093e\u0937\u094d\u091f\u094d\u0930", "MH \U0001f600"])
+    def test_gst_split_valid_non_ascii_state_still_verifies(self, state):
+        res = GSTGuard().verify_gst_split(state, state, "1000", "18", "90", "90", "0")
+        assert res["verified"] is True
+        assert GSTGuard.to_diagnostic(res).status is VERIFIED

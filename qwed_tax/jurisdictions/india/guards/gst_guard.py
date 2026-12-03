@@ -15,6 +15,7 @@ from qwed_tax.audit import (
     RuleRef,
     build_trace,
 )
+from qwed_tax.canonical import has_unpaired_surrogate
 from qwed_tax.diagnostics import TaxDiagnosticResult
 from qwed_tax.jurisdictions.india.gst_limits import MAX_GST_RATE_PERCENT
 from qwed_tax.numeric import (
@@ -391,8 +392,9 @@ class GSTGuard:
         the rate notified for the goods or services.
         Each leg is rounded to the nearest paisa, half up, and the claim must
         match it exactly (SPLIT_ROUNDING_POLICY, recorded in audit_trace).
-        Fails closed on missing states, non-finite/negative numeric inputs,
-        and a gst_rate above 40.
+        Fails closed on missing states, a state with an unpaired surrogate
+        (it has no canonical form for the trace's proof_ref, #58),
+        non-finite/negative numeric inputs, and a gst_rate above 40.
         """
         if not isinstance(supplier_state, str) or not supplier_state.strip():
             return {"verified": False, "error": "supplier_state is required."}
@@ -402,6 +404,8 @@ class GSTGuard:
         # bounded rather than truncated there (cubic on #102). The longest
         # state or union territory name is 40 characters.
         for name, location in (("supplier_state", supplier_state), ("place_of_supply", place_of_supply)):
+            if has_unpaired_surrogate(location):
+                return {"verified": False, "error": f"{name} must be text without unpaired surrogates."}
             if len(location.strip()) > self._MAX_LOCATION_LENGTH:
                 return {
                     "verified": False,

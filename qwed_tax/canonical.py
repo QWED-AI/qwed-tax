@@ -133,20 +133,22 @@ def _canonical_string(value: str) -> str:
 
 def _canonical_object(value: Mapping[Any, Any], depth: int) -> str:
     # One read of the mapping, so the keys checked are the keys written.
-    items = list(value.items())
+    entries = []
     names = set()
-    for key, _ in items:
+    for key, item in list(value.items()):
         if not isinstance(key, str):
             raise ValueError(f"non-string object key not allowed in proof_ref payload: {key!r}")
-        _reject_unpaired_surrogates(key)
-        # Compared as plain text: a str subclass can make equal keys hash
-        # apart, even in a dict. RFC 8785 output has unique member names.
+        # The key's plain text is what is checked, sorted and written, so a
+        # str subclass cannot change any of them (its encode, __eq__ or
+        # __hash__), even in a dict. RFC 8785 output has unique member names.
         name = str.__str__(key)
+        _reject_unpaired_surrogates(name)
         if name in names:
             raise ValueError(f"duplicate object key not allowed in proof_ref payload: {name!r}")
         names.add(name)
-    items.sort(key=lambda item: item[0].encode("utf-16-be"))
-    return "{" + ",".join(_canonical_string(key) + ":" + _canonical(item, depth) for key, item in items) + "}"
+        entries.append((name, item))
+    entries.sort(key=lambda entry: entry[0].encode("utf-16-be"))
+    return "{" + ",".join(_canonical_string(name) + ":" + _canonical(item, depth) for name, item in entries) + "}"
 
 
 def _canonical(value: Any, depth: int) -> str:
@@ -154,12 +156,15 @@ def _canonical(value: Any, depth: int) -> str:
         return "null"
     if isinstance(value, bool):
         return "true" if value else "false"
+    # A subclass of int, float or str is written as its plain value (the
+    # base type's own conversion), so its overrides (__float__, __ne__,
+    # __abs__, __repr__, encode) cannot change the text.
     if isinstance(value, int):
-        return _canonical_int(value)
+        return _canonical_int(int.__int__(value))
     if isinstance(value, float):
-        return _canonical_float(value)
+        return _canonical_float(float.__float__(value))
     if isinstance(value, str):
-        return _canonical_string(value)
+        return _canonical_string(str.__str__(value))
     if isinstance(value, (list, tuple, Mapping)):
         if depth >= MAX_DEPTH:
             raise ValueError(

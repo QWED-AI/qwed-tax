@@ -224,7 +224,9 @@ def _detached_trace(trace: Dict[str, Any]) -> Any:
 def _retained_evidence(developer_fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """developer_fields["audit_trace"] when it is a non-empty dict, else None."""
     trace = developer_fields.get("audit_trace")
-    if isinstance(trace, dict) and trace:
+    # dict's own length, so a subclass's __bool__ or __len__ cannot raise
+    # here (CodeRabbit on #103).
+    if isinstance(trace, dict) and dict.__len__(trace):
         return trace
     return None
 
@@ -330,7 +332,14 @@ class TaxDiagnosticResult:
             raise ValueError(
                 "VERIFIED proof_ref does not resolve against developer_fields['audit_trace']."
             )
-        return _parse_canonical(payload)
+        kept = _parse_canonical(payload)
+        # A dict subclass can be non-empty and still read as {} (CodeRabbit).
+        if not kept:
+            raise ValueError(
+                "VERIFIED status requires the evidence it rests on, retained as a "
+                "non-empty developer_fields['audit_trace']."
+            )
+        return kept
 
     def resolves(self) -> bool:
         """True when the result is VERIFIED and its proof_ref still resolves
@@ -478,7 +487,7 @@ class TaxDiagnosticResult:
         developer_fields already has an audit_trace the two must be equal
         in canonical JSON. Raises ValueError otherwise.
         """
-        if not isinstance(evidence, dict) or not evidence:
+        if not isinstance(evidence, dict) or not dict.__len__(evidence):
             raise ValueError("VERIFIED evidence must be a non-empty dict.")
         proof_ref = compute_proof_ref(evidence)
         fields = dict(developer_fields)

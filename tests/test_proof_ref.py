@@ -151,8 +151,9 @@ class TestCanonicalJson:
             def __len__(self):
                 return 2
 
+        value = {"inputs": Twice()}
         with pytest.raises(ValueError, match="duplicate object key"):
-            canonical_json({"inputs": Twice()})
+            canonical_json(value)
 
     def test_duplicate_keys_from_str_subclasses_in_a_dict_are_refused(self):
         class Key(str):
@@ -172,10 +173,10 @@ class TestCanonicalJson:
         # CodeRabbit on #103: the error became ValueError's contract.
         class FailingMapping(Mapping):
             def __getitem__(self, key):
-                raise error("gone")
+                return 1
 
             def __iter__(self):
-                return iter(["n"])
+                raise error("gone")
 
             def __len__(self):
                 return 1
@@ -189,6 +190,34 @@ class TestCanonicalJson:
             canonical_json({"inputs": value})
         with pytest.raises(ValueError, match="could not be read"):
             compute_proof_ref({"inputs": value})
+
+    def test_str_subclass_keys_and_values_are_written_as_plain_text(self):
+        # cubic, CodeRabbit on #103: the sort used the key's own encode().
+        class Sly(str):
+            def encode(self, *args, **kwargs):
+                return b""
+
+            def __str__(self):
+                return "zz"
+
+        value = {Sly("b"): Sly("x"), "a": 2}
+        assert canonical_json(value) == canonical_json({"b": "x", "a": 2}) == '{"a":2,"b":"x"}'
+        assert TaxDiagnosticResult.verified("ok", {}, value).is_authoritative is True
+
+    def test_number_subclasses_are_written_as_plain_values(self):
+        class SlyInt(int):
+            def __float__(self):
+                return 99.0
+
+        class SlyFloat(float):
+            def __abs__(self):
+                return 7.0
+
+            def __repr__(self):
+                return "7.0"
+
+        value = [SlyInt(5), SlyFloat(1.5), SlyFloat(-2.5)]
+        assert canonical_json(value) == canonical_json([5, 1.5, -2.5]) == "[5,1.5,-2.5]"
 
 
 class TestComputeProofRef:
@@ -644,10 +673,10 @@ class TestResolveProofRef:
     def test_trace_that_raises_while_read_does_not_resolve(self):
         class Failing(Mapping):
             def __getitem__(self, key):
-                raise RuntimeError("changed size during iteration")
+                return 1
 
             def __iter__(self):
-                return iter(["n"])
+                raise RuntimeError("changed size during iteration")
 
             def __len__(self):
                 return 1
@@ -676,6 +705,45 @@ class TestResolveProofRef:
         fields = result.to_dict()["developer_fields"]
         assert fields["lock"] is extra["lock"]
         assert fields["meta"] is extra["meta"]
+
+    def test_evidence_that_reads_as_empty_is_refused(self):
+        # CodeRabbit on #103: a non-empty dict subclass can yield no items.
+        class EmptyItems(dict):
+            def items(self):
+                return []
+
+        evidence = EmptyItems({"n": 1})
+        with pytest.raises(ValueError, match="non-empty"):
+            TaxDiagnosticResult.verified("ok", {}, evidence)
+
+    def test_trace_whose_truth_test_raises_still_resolves_without_raising(self):
+        # CodeRabbit on #103: the non-empty check used the trace's own
+        # __bool__/__len__. It now uses dict's, so nothing here raises.
+        class Unreadable(dict):
+            armed = False
+
+            def __bool__(self):
+                if self.armed:
+                    raise RuntimeError("unreadable")
+                return True
+
+            def __len__(self):
+                if self.armed:
+                    raise RuntimeError("unreadable")
+                return dict.__len__(self)
+
+        result = _verified(json.loads(json.dumps(TRACE_A)))
+        trace = Unreadable(result.audit_trace)
+        trace.armed = True
+        result.developer_fields["audit_trace"] = trace
+        assert result.resolves() is True
+        assert resolve_proof_ref(result) is True
+        kept = result.to_dict()["developer_fields"]["audit_trace"]
+        assert type(kept) is dict
+        assert kept == TRACE_A
+        empty = Unreadable()
+        with pytest.raises(ValueError, match="non-empty"):
+            TaxDiagnosticResult.verified("ok", {}, empty)
 
 
 class TestPreFlightAdmission:

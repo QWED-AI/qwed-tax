@@ -687,6 +687,17 @@ class TestGuardsRefuseTextWithoutACanonicalForm:
 
     @pytest.mark.parametrize(
         "state",
+        [" \tMH\ud800\n", "\ud800" + " " * 64, " " * 10_000 + "MH\ud83d", "\u3000\udfff\u3000"],
+        ids=["tab-newline", "padded-past-bound", "long-leading-space", "ideographic-space"],
+    )
+    def test_gst_split_padded_state_is_refused(self, state):
+        # CodeRabbit: the scan runs over the stripped text, which is what the
+        # trace keeps; whitespace padding hides no surrogate.
+        res = GSTGuard().verify_gst_split(state, "MH", "1000", "18", "0", "0", "180")
+        assert res == {"verified": False, "error": "supplier_state must be text without unpaired surrogates."}
+
+    @pytest.mark.parametrize(
+        "state",
         [
             "\u092e\u0939\u093e\u0930\u093e\u0937\u094d\u091f\u094d\u0930",
             "\u0ba4\u0bae\u0bbf\u0bb4\u0bcd\u0ba8\u0bbe\u0b9f\u0bc1",

@@ -404,13 +404,15 @@ class GSTGuard:
         # bounded rather than truncated there (cubic on #102). The longest
         # state or union territory name is 40 characters.
         for name, location in (("supplier_state", supplier_state), ("place_of_supply", place_of_supply)):
-            if len(location.strip()) > self._MAX_LOCATION_LENGTH:
+            stripped = location.strip()
+            if len(stripped) > self._MAX_LOCATION_LENGTH:
                 return {
                     "verified": False,
                     "error": f"{name} must be a state code or name of at most {self._MAX_LOCATION_LENGTH} characters.",
                 }
-            # After the length bound, so an over-long state is not scanned.
-            if has_unpaired_surrogate(location):
+            # The stripped text, within the bound, is what the trace keeps.
+            # Surrogates are not whitespace, so padding hides none of them.
+            if has_unpaired_surrogate(stripped):
                 return {"verified": False, "error": f"{name} must be text without unpaired surrogates."}
 
         parsed, input_reason = self._parse_split_inputs(

@@ -5,6 +5,7 @@ from z3 import Solver, Bool, Real, RealVal, Implies, And, sat
 from pydantic import BaseModel, field_validator
 
 from qwed_tax.audit import W4_EXEMPT_PUB505, build_trace
+from qwed_tax.canonical import has_unpaired_surrogate
 from qwed_tax.diagnostics import TaxDiagnosticResult
 from qwed_tax.numeric import parse_bounded_decimal, within_exact_range
 
@@ -20,6 +21,15 @@ class W4Form(BaseModel):
         # Bounded: z3's RealVal took seconds on an extreme value (#68, #70).
         return parse_bounded_decimal(value, "tax_liability_last_year")
 
+    @field_validator("employee_id")
+    @classmethod
+    def validate_employee_id(cls, value):
+        # The proof records employee_id, and text with an unpaired surrogate
+        # has no canonical form to hash (#58).
+        if has_unpaired_surrogate(value):
+            raise ValueError("employee_id must be text without unpaired surrogates")
+        return value
+
 class WithholdingGuard:
     """
     Verifies W-4 Withholding Compliance using Z3 Theorem Prover.
@@ -31,6 +41,16 @@ class WithholdingGuard:
         Rule: To claim exempt, you must have had no tax liability last year
               AND expect to have no tax liability this year.
         """
+        # A form built without validation (model_construct) can still carry
+        # an employee_id the proof cannot record; refuse it.
+        employee_id = form.employee_id
+        if not isinstance(employee_id, str) or has_unpaired_surrogate(employee_id):
+            return {
+                "verified": False,
+                "message": "❌ employee_id must be text without unpaired surrogates.",
+                "audit_trace": build_trace(W4_EXEMPT_PUB505, "INVALID_INPUT", {"employee_id": None}),
+            }
+
         # A form built without validation (model_construct) can still carry
         # a non-finite or extreme liability; refuse it before z3 sees it.
         liability = form.tax_liability_last_year

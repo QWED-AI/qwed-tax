@@ -6,24 +6,31 @@
   at construction and by resolve_proof_ref.
 """
 
+import inspect
 import json
 import math
+import sys
 from decimal import Decimal
 
 import pytest
+from pydantic import ValidationError
 
 from qwed_tax import TaxPreFlight, resolve_proof_ref
 from qwed_tax.audit import TDS_194J, build_trace, trace_proof_ref
-from qwed_tax.canonical import canonical_json
+from qwed_tax.canonical import MAX_DEPTH, canonical_json, has_unpaired_surrogate
 from qwed_tax.diagnostics import TaxDiagnosticResult, TaxDiagnosticStatus, compute_proof_ref
 from qwed_tax.guards.capital_gains_guard import CapitalGainsGuard
 from qwed_tax.guards.classification_guard import ClassificationGuard
 from qwed_tax.guards.indirect_tax_guard import InputCreditGuard
+from qwed_tax.guards.poem_guard import PoEMGuard
 from qwed_tax.guards.remittance_guard import RemittanceGuard
 from qwed_tax.guards.speculation_guard import SpeculationGuard
 from qwed_tax.guards.tds_guard import TDSGuard
 from qwed_tax.guards.valuation_guard import ValuationGuard
-from qwed_tax.jurisdictions.india.guards.gst_guard import GSTGuard
+from qwed_tax.jurisdictions.india.guards.crypto_guard import CryptoTaxGuard
+from qwed_tax.jurisdictions.india.guards.gst_guard import EntityType, GSTGuard, ServiceType
+from qwed_tax.jurisdictions.india.guards.setoff_guard import InterHeadAdjustmentGuard, TaxHead
+from qwed_tax.jurisdictions.us.withholding_guard import W4Form, WithholdingGuard
 
 VERIFIED = TaxDiagnosticStatus.VERIFIED
 TRACE_A = build_trace(TDS_194J, "DEDUCTION_REQUIRED", {"amount": "50000", "deduction": "5000"})
@@ -79,7 +86,7 @@ class TestCanonicalJson:
             (2**53, "9007199254740992"),
             (True, "true"),
             (None, "null"),
-            ("€\n", '"€\\n"'),
+            ("\u20ac\n", '"\u20ac\\n"'),
             ([1, "a", None], '[1,"a",null]'),
             ((1, 2), "[1,2]"),
         ],
@@ -90,12 +97,12 @@ class TestCanonicalJson:
     def test_keys_sort_by_utf16_code_units(self):
         # RFC 8785 section 3.2.3: U+1F600 (surrogates D83D DE00) sorts before
         # U+FB33, unlike code point order.
-        keys = ["€", "\r", "דּ", "1", "\U0001f600", "\u0080", "ö"]
+        keys = ["\u20ac", "\r", "\ufb33", "1", "\U0001f600", "\u0080", "\u00f6"]
         text = canonical_json({k: 0 for k in keys})
-        assert list(json.loads(text)) == ["\r", "1", "\u0080", "ö", "€", "\U0001f600", "דּ"]
+        assert list(json.loads(text)) == ["\r", "1", "\u0080", "\u00f6", "\u20ac", "\U0001f600", "\ufb33"]
 
     def test_no_whitespace_and_non_ascii_kept(self):
-        assert canonical_json({"b": [1, 2], "a": "é"}) == '{"a":"é","b":[1,2]}'
+        assert canonical_json({"b": [1, 2], "a": "\u00e9"}) == '{"a":"\u00e9","b":[1,2]}'
 
     @pytest.mark.parametrize(
         "value",
@@ -146,7 +153,7 @@ class TestComputeProofRef:
     def test_cyclic_evidence_is_refused(self):
         evidence = {}
         evidence["self"] = evidence
-        with pytest.raises(ValueError, match="cyclic or nested too deeply"):
+        with pytest.raises(ValueError, match="or is cyclic"):
             compute_proof_ref(evidence)
 
     def test_deeply_nested_evidence_is_refused(self):
@@ -154,7 +161,7 @@ class TestComputeProofRef:
         for _ in range(100_000):
             current["n"] = {}
             current = current["n"]
-        with pytest.raises(ValueError, match="cyclic or nested too deeply"):
+        with pytest.raises(ValueError, match="nested more than"):
             compute_proof_ref(evidence)
 
     def test_trace_proof_ref_is_the_same_hasher(self):
@@ -167,9 +174,62 @@ class TestComputeProofRef:
         # forms and zero-width characters are different evidence.
         refs = {
             compute_proof_ref({"rule_id": rule})
-            for rule in ("TDS_194J", "TDS_194Ј", "TDS​_194J", "TDS_194J́", "TDS_194Ｊ")
+            for rule in ("TDS_194J", "TDS_194\u0408", "TDS\u200b_194J", "TDS_194J\u0301", "TDS_194\uff2a")
         }
         assert len(refs) == 5
+
+
+def _nested(levels, inner=None):
+    value = inner
+    for i in range(levels):
+        value = [value] if i % 2 else {"n": value}
+    return value
+
+
+class TestCanonicalDepth:
+    """cubic: canonical_json refuses cycles and deep nesting with ValueError,
+    not RecursionError, for direct callers too."""
+
+    def test_nesting_up_to_the_bound_is_accepted(self):
+        assert canonical_json(_nested(MAX_DEPTH)).count("[") + canonical_json(_nested(MAX_DEPTH)).count("{") == MAX_DEPTH
+
+    @pytest.mark.parametrize("levels", [MAX_DEPTH + 1, MAX_DEPTH + 2, 10_000, 200_000])
+    def test_nesting_past_the_bound_is_refused(self, levels):
+        with pytest.raises(ValueError, match=f"nested more than {MAX_DEPTH} levels"):
+            canonical_json(_nested(levels))
+
+    @pytest.mark.parametrize("make", ["dict", "list", "indirect"])
+    def test_cycles_are_refused(self, make):
+        if make == "dict":
+            value = {}
+            value["self"] = value
+        elif make == "list":
+            value = []
+            value.append(value)
+        else:
+            inner = {"items": []}
+            value = {"inner": inner}
+            inner["items"].append(value)
+        with pytest.raises(ValueError, match="or is cyclic"):
+            canonical_json(value)
+
+    def test_near_the_interpreter_limit_recursion_is_reported_as_value_error(self):
+        limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(len(inspect.stack()) + 40)
+        try:
+            with pytest.raises(ValueError, match="nested too deeply to serialize"):
+                canonical_json(_nested(MAX_DEPTH))
+        finally:
+            sys.setrecursionlimit(limit)
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [("", False), ("India", False), ("\U0001f600", False), ("\ud800", True), ("a\udfff", True),
+         ("\ud83d\ude00", True)],
+        ids=repr,
+    )
+    def test_has_unpaired_surrogate(self, text, expected):
+        assert has_unpaired_surrogate(text) is expected
 
 
 class TestVerifiedConstruction:
@@ -231,7 +291,7 @@ class TestForgedProofRefIsRefused:
             compute_proof_ref(TRACE_A) + "\n",
             compute_proof_ref(TRACE_A)[:-1],
             compute_proof_ref(TRACE_A) + "0",
-            compute_proof_ref(TRACE_A).replace("sha256:", "sha256:​"),
+            compute_proof_ref(TRACE_A).replace("sha256:", "sha256:\u200b"),
             "sha256:abc",
         ],
     )
@@ -392,3 +452,151 @@ class TestPreFlightAdmission:
         assert TaxPreFlight._admission_refusal(result, tampered, "TDS deduction") == (
             "TDS deduction was not verified against a claim with a proof."
         )
+
+
+_FACTS = {"provides_tools": True, "reimburses_expenses": True, "indefinite_relationship": True}
+_POEM_FOREIGN = dict(company_name="X", is_foreign_incorp=True, turnover_total="1", turnover_outside_india="1",
+                     assets_total="100", assets_outside_india="60", employees_total=10, employees_outside_india=6,
+                     payroll_total="100", payroll_outside_india="60", key_management_location="Singapore",
+                     claimed_residency="NON_RESIDENT")
+_POEM_DOMESTIC = dict(_POEM_FOREIGN, is_foreign_incorp=False, claimed_residency="RESIDENT")
+_POEM_FAILS_ABOI = dict(_POEM_FOREIGN, assets_outside_india="10", employees_outside_india=1,
+                        payroll_outside_india="10", key_management_in_india=False)
+_SURROGATE_TEXT = ["{}\ud800", "\udfff{}", "\ud800", "{}\ud83d", "{}\ud83d\ude00"]
+
+# A VERIFIED call per guard: (method, to_diagnostic, args, kwargs).
+_BASELINES = {
+    "tds": (lambda: TDSGuard().calculate_deduction, TDSGuard.to_diagnostic,
+            ["PROFESSIONAL_FEES", "50000", "60000"], {"claimed_deduction": "5000"}),
+    "valuation": (lambda: ValuationGuard().verify_conversion, ValuationGuard.to_diagnostic,
+                  ["100000", "10", "0.2", "5"], {"claimed_shares": "25000"}),
+    "itc": (lambda: InputCreditGuard().verify_itc_eligibility, InputCreditGuard.to_diagnostic,
+            ["OFFICE_SUPPLIES", "1000", "180"], {}),
+    "gst_rcm": (lambda: GSTGuard().verify_rcm_applicability, GSTGuard.to_diagnostic,
+                [ServiceType.GTA, EntityType.INDIVIDUAL, EntityType.BODY_CORPORATE], {"claimed_is_rcm": True}),
+    "classification": (lambda: ClassificationGuard().verify_classification_claim, ClassificationGuard.to_diagnostic,
+                       ["W2", dict(_FACTS)], {}),
+    "speculation": (lambda: SpeculationGuard().verify_setoff, SpeculationGuard.to_diagnostic,
+                    ["f&o", "50000", "capital_gains"], {}),
+    "capital_gains": (lambda: CapitalGainsGuard().verify_tax_rate, CapitalGainsGuard.to_diagnostic,
+                      ["equity", "LTCG", "12.5%"], {}),
+    "remittance": (lambda: RemittanceGuard().verify_lrs_limit, RemittanceGuard.to_diagnostic,
+                   ["50000", "EDUCATION", "100000"], {}),
+    "poem_foreign": (lambda: PoEMGuard().determine_residency, PoEMGuard.to_diagnostic, [], dict(_POEM_FOREIGN)),
+    "poem_domestic": (lambda: PoEMGuard().determine_residency, PoEMGuard.to_diagnostic, [], dict(_POEM_DOMESTIC)),
+    "poem_fails_aboi": (lambda: PoEMGuard().determine_residency, PoEMGuard.to_diagnostic, [], dict(_POEM_FAILS_ABOI)),
+    "crypto_setoff": (lambda: CryptoTaxGuard().verify_set_off, CryptoTaxGuard.to_diagnostic,
+                      [{"EQUITY": Decimal("-200")}], {}),
+    "crypto_flat": (lambda: CryptoTaxGuard().verify_flat_tax_rate, CryptoTaxGuard.to_diagnostic,
+                    [Decimal("100000"), Decimal("30000")], {}),
+    "interhead": (lambda: InterHeadAdjustmentGuard().verify_setoff, InterHeadAdjustmentGuard.to_diagnostic,
+                  [TaxHead.HOUSE_PROPERTY, TaxHead.SALARY], {}),
+}
+
+
+def _verified_flag(result):
+    return result.get("verified") if isinstance(result, dict) else getattr(result, "verified", None)
+
+
+def _unhashable_variants(value):
+    """Inputs the canonical hasher refuses, shaped like value."""
+    if isinstance(value, str):
+        return [pattern.format(value) for pattern in _SURROGATE_TEXT]
+    if isinstance(value, bool) or value is None:
+        return []
+    if isinstance(value, int):
+        return [2**53 + 1, -(2**53) - 3, 10**400]
+    if isinstance(value, dict):
+        renamed = [{**{k: v for k, v in value.items() if k != key}, key + "\ud800": value[key]} for key in value]
+        return renamed + [{**value, 1: True}, {**value, "extra\ud800": True}]
+    return []
+
+
+def _sweep_cases():
+    for name, (_, _, args, kwargs) in _BASELINES.items():
+        for i, value in enumerate(args):
+            for variant in _unhashable_variants(value):
+                yield name, ("arg", i), variant
+        for key, value in kwargs.items():
+            for variant in _unhashable_variants(value):
+                yield name, ("kw", key), variant
+
+
+class TestVerifiedResultsAlwaysConvert:
+    """Devin, cubic: the stricter hasher refuses an unpaired surrogate, so a
+    guard that retained one in its trace returned verified=True while
+    to_diagnostic raised. Every guard is swept: an input the hasher refuses
+    never gives a verified result whose diagnostic cannot be built."""
+
+    @pytest.mark.parametrize("name", sorted(_BASELINES))
+    def test_baseline_is_verified(self, name):
+        method, to_diagnostic, args, kwargs = _BASELINES[name]
+        assert to_diagnostic(method()(*args, **kwargs)).status is VERIFIED
+
+    @pytest.mark.parametrize("name, where, variant", list(_sweep_cases()), ids=repr)
+    def test_unhashable_input_never_gives_an_unconvertible_verified_result(self, name, where, variant):
+        method, to_diagnostic, args, kwargs = _BASELINES[name]
+        args, kwargs = list(args), dict(kwargs)
+        if where[0] == "arg":
+            args[where[1]] = variant
+        else:
+            kwargs[where[1]] = variant
+        try:
+            result = method()(*args, **kwargs)
+        except (AttributeError, TypeError, ValueError):
+            return  # refused before any result (InterHeadAdjustmentGuard takes TaxHead members only)
+        if _verified_flag(result) is True:
+            assert to_diagnostic(result).status is VERIFIED
+
+
+class TestGuardsRefuseTextWithoutACanonicalForm:
+    @pytest.mark.parametrize("pattern", _SURROGATE_TEXT)
+    def test_poem_company_name(self, pattern):
+        res = PoEMGuard().determine_residency(**dict(_POEM_DOMESTIC, company_name=pattern.format("Acme")))
+        assert res["verified"] is False
+        assert res["reason"] == "company_name must be text without unpaired surrogates."
+        assert PoEMGuard.to_diagnostic(res).status is not VERIFIED
+
+    @pytest.mark.parametrize("base", [_POEM_FOREIGN, _POEM_DOMESTIC, _POEM_FAILS_ABOI], ids=["aboi", "domestic", "fails_aboi"])
+    @pytest.mark.parametrize("pattern", _SURROGATE_TEXT)
+    def test_poem_management_location(self, base, pattern):
+        res = PoEMGuard().determine_residency(**dict(base, key_management_location=pattern.format("Singapore")))
+        assert res["verified"] is False
+        assert res["reason"] == "key_management_location must be text without unpaired surrogates."
+        # The malformed text is not retained in the trace.
+        assert res["audit_trace"]["inputs"]["key_management_location"] is None
+        assert PoEMGuard.to_diagnostic(res).status is not VERIFIED
+
+    def test_poem_valid_non_ascii_text_still_verifies(self):
+        for name, location in (("Acme \U0001f600", "Singapore \u00e9"), ("\u0410\u043a\u043c\u0435", "Z\u00fcrich")):
+            res = PoEMGuard().determine_residency(**dict(_POEM_FOREIGN, company_name=name, key_management_location=location))
+            assert PoEMGuard.to_diagnostic(res).status is VERIFIED
+
+    @pytest.mark.parametrize("pattern", _SURROGATE_TEXT)
+    def test_crypto_loss_key(self, pattern):
+        res = CryptoTaxGuard().verify_set_off({pattern.format("EQUITY"): Decimal("-200")})
+        assert res.verified is False
+        assert "without unpaired surrogates" in res.message
+
+    def test_crypto_valid_non_ascii_key_still_verifies(self):
+        res = CryptoTaxGuard().verify_set_off({"\u0415QUITY": Decimal("-200")})
+        assert CryptoTaxGuard.to_diagnostic(res).status is VERIFIED
+
+    @pytest.mark.parametrize("pattern", _SURROGATE_TEXT)
+    def test_w4_employee_id_is_refused_at_construction(self, pattern):
+        with pytest.raises(ValidationError, match="unpaired surrogates"):
+            W4Form(employee_id=pattern.format("E1"), claim_exempt=True, tax_liability_last_year="0",
+                   expect_refund_this_year=True)
+
+    @pytest.mark.parametrize("employee_id", ["E1\ud800", None, 7, object()], ids=repr)
+    def test_w4_unvalidated_employee_id_fails_closed(self, employee_id):
+        form = W4Form.model_construct(employee_id=employee_id, claim_exempt=True,
+                                      tax_liability_last_year=Decimal("0"), expect_refund_this_year=True)
+        res = WithholdingGuard().verify_exempt_status(form)
+        assert res["verified"] is False
+        assert res["audit_trace"]["inputs"] == {"employee_id": None}
+
+    def test_w4_valid_non_ascii_employee_id_still_verifies(self):
+        form = W4Form(employee_id="E\u00e9\U0001f600", claim_exempt=True, tax_liability_last_year="0",
+                      expect_refund_this_year=True)
+        assert WithholdingGuard.to_diagnostic(WithholdingGuard().verify_exempt_status(form)).status is VERIFIED

@@ -9,6 +9,8 @@ Values that have no single canonical form are refused with ValueError
 instead of being hashed: NaN and Infinity, integers that a double cannot
 hold exactly, non-string object keys, unpaired UTF-16 surrogates, and any
 type other than None, bool, int, float, str, list, tuple and a mapping.
+Arrays and objects nested more than MAX_DEPTH levels deep, which includes
+any cyclic value, are refused too, so no input can raise RecursionError.
 
 This is a port of the canonicalizer in qwed-verification
 (src/qwed_new/core/verification_context.py, _canonical_json), which hashes
@@ -23,11 +25,24 @@ import math
 from collections.abc import Mapping
 from typing import Any, Tuple
 
+# Deepest array/object nesting accepted. Audit traces nest a few levels; a
+# cyclic value never ends, so it is refused here instead of exhausting the
+# interpreter stack.
+MAX_DEPTH = 100
+
+
+def has_unpaired_surrogate(text: str) -> bool:
+    """True when text holds a UTF-16 surrogate code point (U+D800-U+DFFF).
+
+    Such text has no UTF-8 form, so it has no canonical JSON form either.
+    Guards use this to refuse caller text before retaining it in evidence.
+    """
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+
 
 def _reject_unpaired_surrogates(value: str) -> None:
-    for ch in value:
-        if 0xD800 <= ord(ch) <= 0xDFFF:
-            raise ValueError(f"unpaired UTF-16 surrogate not allowed in proof_ref payload: {value!r}")
+    if has_unpaired_surrogate(value):
+        raise ValueError(f"unpaired UTF-16 surrogate not allowed in proof_ref payload: {value!r}")
 
 
 def _parse_es_decimal(value: float) -> Tuple[int, int]:
@@ -100,17 +115,16 @@ def _canonical_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _canonical_object(value: Mapping[Any, Any]) -> str:
+def _canonical_object(value: Mapping[Any, Any], depth: int) -> str:
     for key in value:
         if not isinstance(key, str):
             raise ValueError(f"non-string object key not allowed in proof_ref payload: {key!r}")
         _reject_unpaired_surrogates(key)
     items = sorted(value.items(), key=lambda item: item[0].encode("utf-16-be"))
-    return "{" + ",".join(_canonical_string(key) + ":" + canonical_json(item) for key, item in items) + "}"
+    return "{" + ",".join(_canonical_string(key) + ":" + _canonical(item, depth) for key, item in items) + "}"
 
 
-def canonical_json(value: Any) -> str:
-    """The RFC 8785 serialization of value, or ValueError if it has none."""
+def _canonical(value: Any, depth: int) -> str:
     if value is None:
         return "null"
     if isinstance(value, bool):
@@ -121,11 +135,25 @@ def canonical_json(value: Any) -> str:
         return _canonical_float(value)
     if isinstance(value, str):
         return _canonical_string(value)
-    if isinstance(value, (list, tuple)):
-        return "[" + ",".join(canonical_json(item) for item in value) + "]"
-    if isinstance(value, Mapping):
-        return _canonical_object(value)
+    if isinstance(value, (list, tuple, Mapping)):
+        if depth >= MAX_DEPTH:
+            raise ValueError(
+                f"proof_ref payload is nested more than {MAX_DEPTH} levels deep, or is cyclic"
+            )
+        if isinstance(value, Mapping):
+            return _canonical_object(value, depth + 1)
+        return "[" + ",".join(_canonical(item, depth + 1) for item in value) + "]"
     raise ValueError(f"unsupported type in proof_ref payload: {type(value).__name__}")
 
 
-__all__ = ["canonical_json"]
+def canonical_json(value: Any) -> str:
+    """The RFC 8785 serialization of value, or ValueError if it has none."""
+    try:
+        return _canonical(value, 0)
+    except RecursionError:
+        # Only reachable when the caller's own stack is already near the
+        # interpreter limit; the depth bound keeps ordinary calls far below it.
+        raise ValueError("proof_ref payload is nested too deeply to serialize") from None
+
+
+__all__ = ["MAX_DEPTH", "canonical_json", "has_unpaired_surrogate"]

@@ -171,7 +171,7 @@ def compute_proof_ref(evidence: Any) -> str:
         ValueError: If evidence has no canonical JSON form (fail-closed):
             NaN or Infinity, an integer a double cannot hold exactly, a
             non-string key, an unpaired surrogate, another type, or a
-            cycle or nesting too deep to serialize.
+            cycle or nesting deeper than canonical.MAX_DEPTH.
     """
     try:
         payload = canonical_json(evidence)
@@ -179,11 +179,6 @@ def compute_proof_ref(evidence: Any) -> str:
         raise ValueError(
             f"Proof evidence must be JSON-serializable for proof_ref hashing: {exc}"
         ) from exc
-    except RecursionError:
-        raise ValueError(
-            "Proof evidence must be JSON-serializable for proof_ref hashing: "
-            "it is cyclic or nested too deeply."
-        ) from None
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     return f"sha256:{digest}"
 

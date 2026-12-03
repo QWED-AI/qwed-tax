@@ -5,6 +5,7 @@ from typing import Any, Dict, Optional
 from pydantic import BaseModel
 
 from qwed_tax.audit import VDA_115BBH, VDA_SETOFF_PROHIBITION, build_trace
+from qwed_tax.canonical import has_unpaired_surrogate
 from qwed_tax.diagnostics import TaxDiagnosticResult
 from qwed_tax.numeric import (
     INEXACT_ARITHMETIC_MESSAGE,
@@ -103,7 +104,8 @@ class CryptoTaxGuard:
             head = CryptoTaxGuard._income_head(key)
             if head is None:
                 return None, invalid(
-                    f"Each losses key must be a non-empty income head name of at most {_MAX_HEAD_LENGTH} characters."
+                    f"Each losses key must be a non-empty income head name of at most {_MAX_HEAD_LENGTH} characters, "
+                    "without unpaired surrogates."
                 )
             amount, reason = parse_bounded_decimal_field(value, f"losses[{head!r}]")
             if reason is not None:
@@ -120,6 +122,9 @@ class CryptoTaxGuard:
         VDA loss look like another head.
         """
         if not isinstance(key, str) or len(key) > _MAX_HEAD_LENGTH:
+            return None
+        if has_unpaired_surrogate(key):
+            # No canonical form, so the proof could not record it (#58).
             return None
         visible = "".join(ch for ch in key if unicodedata.category(ch) != "Cf")
         head = unicodedata.normalize("NFKC", visible).strip().upper()

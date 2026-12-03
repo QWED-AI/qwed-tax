@@ -424,6 +424,13 @@ class TestResolveProofRef:
         data["developer_fields"]["audit_trace"]["inputs"]["amount"] = math.nan
         assert resolve_proof_ref(data) is False
 
+    def test_exact_double_integer_resolves_after_a_json_round_trip(self):
+        # CodeRabbit: 2**68 is written 295147905179352830000 in canonical
+        # form; json.dumps/json.loads keep the exact int, so it still resolves.
+        result = TaxDiagnosticResult.verified("ok", {}, {"n": 2**68})
+        assert canonical_json(2**68) == "295147905179352830000"
+        assert resolve_proof_ref(json.loads(json.dumps(result.to_dict()))) is True
+
     def test_non_verified_results_do_not_resolve(self):
         assert resolve_proof_ref(TaxDiagnosticResult.unverifiable("no")) is False
         assert resolve_proof_ref(TaxDiagnosticResult.blocked("no").to_dict()) is False

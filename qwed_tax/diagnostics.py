@@ -457,6 +457,12 @@ def resolve_proof_ref(result: Any) -> bool:
     This checks integrity, not origin: proof_ref is an unkeyed hash, so a
     result built with TaxDiagnosticResult.verified() by any code resolves.
     Only the audit_trace is covered; see the module docstring.
+
+    Transport: a result serialized with json.dumps and read back with
+    json.loads resolves. A consumer that parses JSON numbers some other
+    way must read them as binary64 doubles or keep integer digits exactly;
+    an integer above 2**53 in the audit_trace otherwise stops resolving
+    (see qwed_tax.canonical). The guards' traces hold no such integers.
     """
     if isinstance(result, dict):
         try:

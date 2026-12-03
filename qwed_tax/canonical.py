@@ -12,6 +12,14 @@ type other than None, bool, int, float, str, list, tuple and a mapping.
 Arrays and objects nested more than MAX_DEPTH levels deep, which includes
 any cyclic value, are refused too, so no input can raise RecursionError.
 
+Integers are written as the IEEE-754 double they equal, as RFC 8785
+requires. One above 2**53 is accepted only when a double holds it exactly,
+and its canonical text can then differ from its digits: 2**68 is written
+295147905179352830000. Python's json module and a binary64 JSON parser
+both read a result back so that it hashes the same, but code that parses
+the canonical text itself as an exact integer does not. The guards record
+amounts as decimal strings, so their traces carry no such integers.
+
 This is a port of the canonicalizer in qwed-verification
 (src/qwed_new/core/verification_context.py, _canonical_json), which hashes
 VerificationContext documents. QWED-Tax does not depend on that package,
@@ -34,8 +42,13 @@ MAX_DEPTH = 100
 def has_unpaired_surrogate(text: str) -> bool:
     """True when text holds a UTF-16 surrogate code point (U+D800-U+DFFF).
 
-    Such text has no UTF-8 form, so it has no canonical JSON form either.
-    Guards use this to refuse caller text before retaining it in evidence.
+    A Python str holds code points, and a supplementary character such as
+    U+1F600 is one code point (json.loads and UTF-8 decoding produce it), so
+    a surrogate code point in a str is never half of a valid pair, even
+    when a high and a low one sit next to each other. Such text has no UTF-8
+    form, so it has no canonical JSON form either; the qwed-verification
+    canonicalizer refuses it the same way. Guards use this to refuse caller
+    text before retaining it in evidence.
     """
     return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
 

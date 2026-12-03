@@ -490,7 +490,7 @@ class TaxPreFlight:
         except (ValueError, TypeError, KeyError, AttributeError):
             # A malformed result cannot carry a proof: refuse, never raise.
             return f"{label} was not verified: no proof could be bound to the result."
-        if diagnostic.status is not TaxDiagnosticStatus.VERIFIED or not diagnostic.proof_ref:
+        if diagnostic.status is not TaxDiagnosticStatus.VERIFIED or not diagnostic.is_authoritative:
             return f"{label} was not verified against a claim with a proof."
         return None
 

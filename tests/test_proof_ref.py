@@ -166,8 +166,9 @@ class TestComputeProofRef:
 
     def test_trace_proof_ref_is_the_same_hasher(self):
         assert trace_proof_ref(TRACE_A) == compute_proof_ref(TRACE_A)
+        nan_trace = {"amount": float("nan")}
         with pytest.raises(ValueError):
-            trace_proof_ref({"amount": float("nan")})
+            trace_proof_ref(nan_trace)
 
     def test_unicode_spellings_are_different_evidence(self):
         # RFC 8785 does not normalize strings: look-alike letters, NFC/NFD
@@ -195,8 +196,9 @@ class TestCanonicalDepth:
 
     @pytest.mark.parametrize("levels", [MAX_DEPTH + 1, MAX_DEPTH + 2, 10_000, 200_000])
     def test_nesting_past_the_bound_is_refused(self, levels):
+        value = _nested(levels)
         with pytest.raises(ValueError, match=f"nested more than {MAX_DEPTH} levels"):
-            canonical_json(_nested(levels))
+            canonical_json(value)
 
     @pytest.mark.parametrize("make", ["dict", "list", "indirect"])
     def test_cycles_are_refused(self, make):
@@ -214,11 +216,12 @@ class TestCanonicalDepth:
             canonical_json(value)
 
     def test_near_the_interpreter_limit_recursion_is_reported_as_value_error(self):
+        value = _nested(MAX_DEPTH)
         limit = sys.getrecursionlimit()
         sys.setrecursionlimit(len(inspect.stack()) + 40)
         try:
             with pytest.raises(ValueError, match="nested too deeply to serialize"):
-                canonical_json(_nested(MAX_DEPTH))
+                canonical_json(value)
         finally:
             sys.setrecursionlimit(limit)
 
@@ -261,8 +264,9 @@ class TestVerifiedConstruction:
             TaxDiagnosticResult.verified("ok", {}, evidence)
 
     def test_verified_refuses_non_canonical_evidence(self):
+        evidence = {"amount": float("nan")}
         with pytest.raises(ValueError, match="JSON-serializable"):
-            TaxDiagnosticResult.verified("ok", {}, {"amount": float("nan")})
+            TaxDiagnosticResult.verified("ok", {}, evidence)
 
     def test_other_developer_fields_are_not_covered(self):
         # Documented: only the audit_trace is proof. A convenience field may
@@ -309,15 +313,17 @@ class TestForgedProofRefIsRefused:
 
             __hash__ = object.__hash__
 
+        proof_ref = EqualsAnything()
         with pytest.raises(ValueError, match="does not resolve"):
-            self._construct(EqualsAnything())
+            self._construct(proof_ref)
 
     def test_str_subclass_is_refused(self):
         class Ref(str):
             pass
 
+        proof_ref = Ref(compute_proof_ref(TRACE_A))
         with pytest.raises(ValueError, match="does not resolve"):
-            self._construct(Ref(compute_proof_ref(TRACE_A)))
+            self._construct(proof_ref)
 
     @pytest.mark.parametrize(
         "developer_fields",
@@ -325,8 +331,9 @@ class TestForgedProofRefIsRefused:
         ids=repr,
     )
     def test_verified_without_retained_evidence_is_refused(self, developer_fields):
+        proof_ref = compute_proof_ref(TRACE_A)
         with pytest.raises(ValueError, match="retained as a non-empty"):
-            self._construct(compute_proof_ref(TRACE_A), developer_fields)
+            self._construct(proof_ref, developer_fields)
 
     def test_matching_proof_ref_is_accepted(self):
         assert self._construct(compute_proof_ref(TRACE_A)).is_authoritative is True
@@ -584,8 +591,9 @@ class TestGuardsRefuseTextWithoutACanonicalForm:
 
     @pytest.mark.parametrize("pattern", _SURROGATE_TEXT)
     def test_w4_employee_id_is_refused_at_construction(self, pattern):
+        employee_id = pattern.format("E1")
         with pytest.raises(ValidationError, match="unpaired surrogates"):
-            W4Form(employee_id=pattern.format("E1"), claim_exempt=True, tax_liability_last_year="0",
+            W4Form(employee_id=employee_id, claim_exempt=True, tax_liability_last_year="0",
                    expect_refund_this_year=True)
 
     @pytest.mark.parametrize("employee_id", ["E1\ud800", None, 7, object()], ids=repr)

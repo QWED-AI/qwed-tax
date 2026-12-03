@@ -1,4 +1,4 @@
-from decimal import Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -8,11 +8,24 @@ from qwed_tax.audit import (
     ITC_GIFT_THRESHOLD,
     ITC_INVALID_AMOUNT,
     ITC_PERSONAL_CONSUMPTION,
+    ITC_TAX_ABOVE_MAXIMUM_RATE,
     ITC_UNKNOWN_CATEGORY,
     build_trace,
 )
 from qwed_tax.diagnostics import TaxDiagnosticResult
-from qwed_tax.numeric import decimal_evidence, decimal_text, parse_decimal_field, within_exact_range
+from qwed_tax.jurisdictions.india.gst_limits import (
+    MAX_GST_RATE,
+    MAX_GST_RATE_TEXT,
+    MAX_HALF_GST_RATE,
+)
+from qwed_tax.numeric import (
+    decimal_evidence,
+    decimal_text,
+    exact_product,
+    parse_decimal_field,
+    quantize_decimal,
+    within_exact_range,
+)
 
 
 # Closed vocabulary for expense_category (#66). A category is normalised
@@ -64,6 +77,11 @@ _CATEGORY_ALIASES: Dict[str, str] = {
     "ADVERTISEMENTS": "ADVERTISING",
     "OFFICE_RENT": "OFFICE_RENT",
 }
+# Input tax (Section 2(62)) is only CGST, SGST/UTGST and IGST, so tax paid
+# above MAX_GST_RATE (40%, gst_limits) of the taxable value cannot all be
+# creditable GST (#76). Compensation cess is not input tax and is outside
+# this check.
+_PAISA = Decimal("0.01")
 _ELIGIBLE_CATEGORIES = frozenset({"OFFICE_SUPPLIES", "RAW_MATERIALS", "PROFESSIONAL_SERVICES", "SOFTWARE", "ADVERTISING", "OFFICE_RENT"})
 _SEPARATORS = re.compile(r"[\s_-]+")
 _CATEGORY_CHARS = re.compile(r"[A-Z0-9_]+")
@@ -107,6 +125,10 @@ class InputCreditGuard:
     ) -> Dict[str, Any]:
         """
         Determines if the tax paid on an expense can be claimed as ITC.
+
+        amount is the taxable value of the expense, excluding GST, and
+        tax_paid is the GST charged on it. tax_paid above the statutory
+        maximum GST on amount (40%, plus paise rounding) is blocked (#76).
         """
         canonical = _canonical_category(expense_category)
         # The heuristic personal-consumption block still applies to any text
@@ -128,7 +150,16 @@ class InputCreditGuard:
         amounts, amount_error = self._validated_amounts(amount, tax_paid)
         if amount_error is not None:
             return amount_error
-        parsed_amount, parsed_tax_paid = amounts
+        parsed_amount, parsed_tax_paid, tax_cap = amounts
+        # Evidence for an allowed credit: the amounts and the cap they were
+        # checked against, including whether paise rounding was needed, so
+        # the proof can be replayed (Devin, cubic on #102).
+        allowed_evidence = {
+            "expense_category": normalized_cat,
+            "amount": decimal_evidence(parsed_amount),
+            "tax_paid": decimal_evidence(parsed_tax_paid),
+            "tax_cap": tax_cap,
+        }
 
         # Gift threshold: gifts of 50,000 INR or less remain eligible; only amounts above that block.
         if normalized_cat == _GIFT:
@@ -137,11 +168,7 @@ class InputCreditGuard:
                     "verified": True,
                     "eligible_itc": decimal_text(parsed_tax_paid),
                     "note": "Gift of INR 50,000 or less; ITC allowed.",
-                    "audit_trace": build_trace(
-                        ITC_GIFT_THRESHOLD,
-                        "ALLOWED",
-                        {"expense_category": normalized_cat, "amount": decimal_text(parsed_amount)},
-                    ),
+                    "audit_trace": build_trace(ITC_GIFT_THRESHOLD, "ALLOWED", allowed_evidence),
                 }
             return {
                 "verified": False,
@@ -153,7 +180,7 @@ class InputCreditGuard:
                 "audit_trace": build_trace(
                     ITC_GIFT_THRESHOLD,
                     "BLOCKED",
-                    {"expense_category": normalized_cat, "amount": decimal_text(parsed_amount)},
+                    {"expense_category": normalized_cat, "amount": decimal_evidence(parsed_amount)},
                 ),
             }
 
@@ -168,7 +195,7 @@ class InputCreditGuard:
             "audit_trace": build_trace(
                 ITC_ELIGIBLE,
                 "ALLOWED",
-                {"expense_category": normalized_cat, "category_match": "eligible_category"},
+                {**allowed_evidence, "category_match": "eligible_category"},
             ),
         }
 
@@ -209,8 +236,8 @@ class InputCreditGuard:
     @staticmethod
     def _validated_amounts(
         amount: Any, tax_paid: Any
-    ) -> Tuple[Optional[Tuple[Decimal, Decimal]], Optional[Dict[str, Any]]]:
-        """((amount, tax_paid), None), or (None, a BLOCKED result).
+    ) -> Tuple[Optional[Tuple[Decimal, Decimal, Dict[str, str]]], Optional[Dict[str, Any]]]:
+        """((amount, tax_paid, tax cap evidence), None), or (None, a BLOCKED result).
 
         A negative amount would land in the gift "<= 50,000" branch, and a
         negative tax_paid would be echoed as eligible credit (#66). A value
@@ -231,7 +258,62 @@ class InputCreditGuard:
                     name, value, "OUT_OF_RANGE", "is outside the supported numeric range."
                 )
             parsed.append(value)
-        return (parsed[0], parsed[1]), None
+        parsed_amount, parsed_tax_paid = parsed
+        tax_cap, within_cap = InputCreditGuard._tax_cap(parsed_amount, parsed_tax_paid)
+        if not within_cap:
+            return None, InputCreditGuard._tax_above_maximum(parsed_amount, parsed_tax_paid, tax_cap)
+        return (parsed_amount, parsed_tax_paid, tax_cap), None
+
+    @staticmethod
+    def _tax_cap(amount: Decimal, tax_paid: Decimal) -> Tuple[Dict[str, str], bool]:
+        """(evidence, within): whether tax_paid is within the statutory
+        maximum GST on amount, with the caps it was checked against. Before
+        #76, amount=100 with tax_paid=1000000 was certified as 1000000 of
+        eligible credit. Both values are already in range, so every product
+        here is exact.
+
+        An invoice shows each tax leg rounded to the paisa, so tax at the
+        maximum rate can exceed the exact 40% by rounding: a value of 999.99
+        carries CGST and SGST of 200.00 each (199.998 exact), 400.00 in all.
+        Above the exact cap, a paise amount up to the larger of IGST and
+        CGST + SGST, each rounded half up as GSTGuard.verify_gst_split rounds
+        them, is still allowed. A sub-paise amount above the exact cap is not
+        explained by rounding and is blocked.
+        """
+        exact_maximum = exact_product(amount, MAX_GST_RATE)
+        half = quantize_decimal(exact_product(amount, MAX_HALF_GST_RATE), _PAISA, ROUND_HALF_UP)
+        rounded_maximum = max(
+            quantize_decimal(exact_maximum, _PAISA, ROUND_HALF_UP),
+            exact_product(half, Decimal(2)),
+        )
+        evidence = {
+            "maximum_rate": MAX_GST_RATE_TEXT,
+            "exact_maximum_tax": decimal_evidence(exact_maximum),
+            "rounded_maximum_tax": decimal_evidence(rounded_maximum),
+        }
+        if tax_paid <= exact_maximum:
+            return {**evidence, "basis": "WITHIN_EXACT_MAXIMUM"}, True
+        in_paise = quantize_decimal(tax_paid, _PAISA, ROUND_DOWN) == tax_paid
+        if in_paise and tax_paid <= rounded_maximum:
+            return {**evidence, "basis": "WITHIN_PAISE_ROUNDING"}, True
+        return evidence, False
+
+    @staticmethod
+    def _tax_above_maximum(amount: Decimal, tax_paid: Decimal, tax_cap: Dict[str, str]) -> Dict[str, Any]:
+        """The BLOCKED result for tax_paid above the statutory maximum."""
+        return {
+            "verified": False,
+            "eligible_itc": "0",
+            "reason": (
+                f"tax_paid exceeds the maximum GST on amount ({MAX_GST_RATE_TEXT} under IGST Act "
+                "Section 5(1); half of it each for CGST and SGST), so it cannot all be input tax credit."
+            ),
+            "audit_trace": build_trace(
+                ITC_TAX_ABOVE_MAXIMUM_RATE,
+                "TAX_ABOVE_MAXIMUM_RATE",
+                {"amount": decimal_evidence(amount), "tax_paid": decimal_evidence(tax_paid), **tax_cap},
+            ),
+        }
 
     @staticmethod
     def _invalid_amount(name: str, value: Decimal, outcome: str, problem: str) -> Dict[str, Any]:

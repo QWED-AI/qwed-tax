@@ -126,14 +126,14 @@ If a feature requires live data sync, classification-corpus maintenance, or fili
 1.  **PayrollGuard**: Verifies Gross-to-Net logic and enforces **2025 FICA Limit** ($176,100).
 2.  **ClassificationGuard (IRS Common Law)**: Uses deterministic rules to verify W-2 vs 1099 status.
 3.  **ReciprocityGuard**: Deterministically determines which state should withhold income tax from an employee's residence and work states, and verifies a `claimed_withholding_state` against it. It models eight states (CA, FL, MD, NJ, NY, PA, TX, VA) and covers same-state work among them plus the reciprocal pairs NJ–PA, MD–PA and VA–MD. It returns `verified=True` only when the claimed state matches; without a claim the result is `computed_only` (`verified=False`). Any other pair returns `verified=False`. A state outside those eight also returns `verified=False` from `verify_reciprocity`, and fails `Address` validation before a `WorkArrangement` reaches the guard. It doesn't check the amount an employer actually withholds.
-4.  **NexusGuard**: Verifies **Economic Nexus** thresholds ($100k/$500k sales) to catch missing tax liabilities.
+4.  **NexusGuard**: Verifies **Economic Nexus** thresholds ($100k/$500k sales) to catch missing tax liabilities. The transaction count must be a whole number (`200.0` counts as 200); a fractional count fails closed, in Python and npm.
 
 ### 🇮🇳 India (CBDT / CBIC / FEMA)
-1.  **CryptoTaxGuard**: Enforces **Section 115BBH** (No set-off of VDA losses).
+1.  **CryptoTaxGuard**: Enforces **Section 115BBH** (No set-off of VDA losses). `verify_flat_tax_rate` rounds the expected 30% tax half up to the paisa and compares the claim exactly, without rounding it, so `300.004` does not match `300.00`.
 2.  **InvestmentGuard**: Distinguishes **Intraday (Speculative)** from **Delivery (Capital Gains)** using strict rules, and verifies a `claimed_head` (`SPECULATIVE_BUSINESS`, `STCG` or `LTCG`) against it.
 3.  **GSTGuard**:
     *   **Reverse Charge Mechanism (RCM)**: Verifies liability for notified services — GTA, Legal, Security, Director, Sponsorship, Renting of motor vehicle, and Import of service.
-    *   **CGST/SGST/IGST split**: Verifies the tax breakup against the place of supply (intra-state vs inter-state).
+    *   **CGST/SGST/IGST split**: Verifies the tax breakup against the place of supply (intra-state vs inter-state). Each leg is rounded to the nearest paisa, half up, and the claim must match it exactly, with no tolerance; the policy is recorded in the `audit_trace`. `gst_rate` is in percent and is an input: it is not checked against the notified rate for the supply, but a rate above the statutory maximum of 40% fails closed.
 4.  **RemittanceGuard (FEMA)**:
     *   **LRS Limit**: Enforces $250,000 annual limit per PAN.
     *   **Prohibited**: Blocks gambling, betting, lottery, racing, sweepstakes, margin trading and similar purposes (FEMA Schedule I and LRS), matched as whole words or phrases.
@@ -155,7 +155,7 @@ If a feature requires live data sync, classification-corpus maintenance, or fili
         5.  The annual limit, in exact arithmetic: `INEXACT` or `LIMIT_EXCEEDED` (BLOCKED), otherwise `WITHIN_LIMIT` (verified).
     *   **TCS**: Applies 20% Tax Collected at Source on generic investments/tours.
 5.  **Accounts Payable Guards**:
-    *   **InputCreditGuard**: Blocks ITC on 'Blocked List' (Sec 17(5)) like Food/Motor Vehicles.
+    *   **InputCreditGuard**: Blocks ITC on 'Blocked List' (Sec 17(5)) like Food/Motor Vehicles. `amount` is the taxable value, excluding GST, and `tax_paid` is capped at 40% of it, the statutory maximum GST rate. The one allowance is for invoice rounding: a `tax_paid` above the exact 40% verifies only if it is in whole paise and no more than the larger of IGST and CGST + SGST, each rounded to the paisa, half up (so `400.00` on `999.99` verifies). A sub-paise amount above the exact 40%, or any amount above that rounded cap, is blocked.
     *   **TDSGuard**: Verifies a `claimed_deduction` against the TDS due on contractor (194C), professional-fee (194J) and commission (194H) payments, using the FY 2025-26 rates and thresholds. 194C applies both its tests: a single payment above ₹30,000, or a yearly aggregate above ₹1,00,000. When an aggregate threshold is first crossed with earlier payments (a catch-up deduction is due), and for rent under 194I (a monthly test), the result is unverifiable rather than a partial deduction.
 
 ## 🔒 Zero-Data Leakage

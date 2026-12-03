@@ -87,6 +87,16 @@ class NexusGuard:
                 "verified": False,
                 "error": "transaction_count must be a non-negative numeric value.",
             }
+        # A count of transactions is a whole number: 2.5 is a malformed fact,
+        # not a count below the threshold (#76). An integral float such as
+        # 200.0 is still a count.
+        if isinstance(transaction_count, float):
+            if not transaction_count.is_integer():
+                return {
+                    "verified": False,
+                    "error": "transaction_count must be a whole number.",
+                }
+            transaction_count = int(transaction_count)
         threshold = self.state_thresholds[state_code]
 
         # Check if threshold crossed

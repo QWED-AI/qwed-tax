@@ -1,5 +1,6 @@
 from datetime import datetime
-from typing import Dict, Any
+from decimal import Decimal
+from typing import Any, Dict, Optional, Tuple
 
 from qwed_tax.audit import (
     CG_DEBT_FUND_50AA,
@@ -9,6 +10,7 @@ from qwed_tax.audit import (
     build_trace,
 )
 from qwed_tax.diagnostics import TaxDiagnosticResult
+from qwed_tax.numeric import decimal_evidence, parse_bounded_decimal_field, safe_text
 
 class CapitalGainsGuard:
     """
@@ -54,14 +56,26 @@ class CapitalGainsGuard:
         limit = thresholds[asset_key]
         return "LTCG" if days > limit else "STCG"
 
-    def verify_tax_rate(self, asset_type: str, term: str, claimed_rate: str) -> Dict[str, Any]:
+    @staticmethod
+    def _parse_rate(claimed_rate: Any) -> Tuple[Optional[Decimal], Optional[str]]:
+        """A claimed rate in percent as a Decimal, or (None, reason).
+
+        Text may end in one "%". Rates are compared as numbers, so "12.50" is
+        the same rate as "12.5" (#76): comparing text rejected it. Before, every
+        "%" anywhere was removed, so "%12.5" and "12.5%%" verified too.
+        """
+        value = claimed_rate
+        if isinstance(value, str):
+            value = value.strip()
+            if value.endswith("%"):
+                value = value[:-1].rstrip()
+        return parse_bounded_decimal_field(value, "claimed_rate")
+
+    def verify_tax_rate(self, asset_type: str, term: str, claimed_rate: Any) -> Dict[str, Any]:
         """
         Verifies if the LLM hallucinated the tax rate.
         hard-coded statutory rates (FY 2024-25).
         """
-        # Normalized Claims
-        claimed_clean = claimed_rate.replace("%", "").strip()
-        
         rates = {
             "equity_LTCG": ("12.5", CG_EQUITY_LTCG_112A),
             "equity_STCG": ("20", CG_EQUITY_STCG_111A),
@@ -69,15 +83,28 @@ class CapitalGainsGuard:
             "debt_STCG": ("SLAB", CG_DEBT_FUND_50AA),
         }
         
-        key = f"{asset_type.lower()}_{term}"
+        # A non-text asset type or term has no configured rate. A non-text
+        # asset type used to raise AttributeError here, and only text goes
+        # into the trace, which a verified result hashes.
+        if not isinstance(asset_type, str):
+            asset_type = None
+        if not isinstance(term, str):
+            term = None
+        key = f"{asset_type.lower() if asset_type is not None else None}_{term}"
         entry = rates.get(key)
-        
+
         if not entry:
              return {
                  "verified": False,
-                 "error": f"No statutory rate configured for {key}. Cannot verify claimed rate.",
+                 "error": f"No statutory rate configured for {safe_text(key)}. Cannot verify claimed rate.",
                  "audit_trace": build_trace(
-                     CG_NO_RATE_CONFIGURED, "NO_RATE", {"asset_type": asset_type, "term": term}
+                     CG_NO_RATE_CONFIGURED,
+                     "NO_RATE",
+                     # Bounded: this text matched no configured rate.
+                     {
+                         "asset_type": safe_text(asset_type) if asset_type is not None else None,
+                         "term": safe_text(term) if term is not None else None,
+                     },
                  ),
              }
 
@@ -88,26 +115,39 @@ class CapitalGainsGuard:
                 "verified": False,
                 "error": (
                     f"Rate for {key} is subject to slab rates — cannot deterministically "
-                    f"verify claimed rate of {claimed_rate}. Taxpayer's slab band is required for verification."
+                    f"verify claimed rate of {safe_text(claimed_rate)}. Taxpayer's slab band is required for verification."
                 ),
                 "audit_trace": build_trace(
-                    rule_ref, "SLAB_RATE", {"asset_type": asset_type, "term": term, "claimed_rate": claimed_rate}
+                    rule_ref, "SLAB_RATE", {"asset_type": asset_type, "term": term, "claimed_rate": safe_text(claimed_rate)}
                 ),
             }
             
-        if claimed_clean != expected:
+        claimed, rate_reason = self._parse_rate(claimed_rate)
+        if rate_reason is not None:
             return {
                 "verified": False,
-                "error": f"Rate Mismatch for {key}: Statutory Rate is {expected}%, LLM claimed {claimed_rate}.",
+                "error": f"Invalid claimed rate for {key}: {rate_reason}",
                 "audit_trace": build_trace(
-                    rule_ref, "RATE_MISMATCH", {"asset_type": asset_type, "term": term, "expected": expected, "claimed": claimed_clean}
+                    rule_ref, "INVALID_RATE", {"asset_type": asset_type, "term": term}
                 ),
             }
-            
+
+        if claimed != Decimal(expected):
+            return {
+                "verified": False,
+                "error": f"Rate Mismatch for {key}: Statutory Rate is {expected}%, LLM claimed {safe_text(claimed_rate)}.",
+                "audit_trace": build_trace(
+                    rule_ref, "RATE_MISMATCH",
+                    {"asset_type": asset_type, "term": term, "expected": expected, "claimed": decimal_evidence(claimed)},
+                ),
+            }
+
         return {
             "verified": True,
             "audit_trace": build_trace(
-                rule_ref, "RATE_VERIFIED", {"asset_type": asset_type, "term": term, "expected": expected, "claimed": claimed_clean}
+                # Canonical, so "12.5%" and "12.50" give the same proof_ref.
+                rule_ref, "RATE_VERIFIED",
+                {"asset_type": asset_type, "term": term, "expected": expected, "claimed": decimal_evidence(claimed)},
             ),
         }
 

@@ -49,6 +49,16 @@ ITC_UNKNOWN_CATEGORY = RuleRef(
 ITC_INVALID_AMOUNT = RuleRef(
     "ITC_INVALID_AMOUNT", "CGST Act, Section 16 (amount or tax paid not a valid value)"
 )
+ITC_TAX_ABOVE_MAXIMUM_RATE = RuleRef(
+    "ITC_TAX_ABOVE_MAXIMUM_RATE",
+    "IGST Act, Section 5(1) (GST capped at 40%); CGST Act, Section 9(1) and SGST Acts (20% each)",
+)
+
+
+# GST split between CGST/SGST and IGST by place of supply
+GST_SPLIT = RuleRef(
+    "GST_SPLIT", "IGST Act, Sections 7-8 (inter-/intra-state supply); CGST Act, Section 9(1)"
+)
 
 
 # Tax Deducted at Source (Income Tax Act)

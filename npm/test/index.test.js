@@ -154,6 +154,37 @@ test('blocks negative transactions', () => {
     assert.match(result.blocks[0], /transactions must be a non-negative numeric value/);
 });
 
+// #76: a transaction count is a whole number, so a fractional count is a
+// malformed fact, not a count below the threshold.
+for (const transactions of [99.5, 2.5, 100.5, 0.1, Number.EPSILON]) {
+    test(`blocks a fractional transaction count (${transactions})`, () => {
+        const result = TaxPreFlight.audit({
+            state: 'NY',
+            sales_data: { amount: 100, transactions },
+            claimed_collects_tax: false,
+        });
+
+        assert.equal(result.allowed, false);
+        assert.match(result.blocks[0], /transactions must be a whole number/);
+    });
+}
+
+test('accepts an integral transaction count written as a float', () => {
+    const below = TaxPreFlight.audit({
+        state: 'NY',
+        sales_data: { amount: 100, transactions: 99.0 },
+        claimed_collects_tax: false,
+    });
+    const above = TaxPreFlight.audit({
+        state: 'NY',
+        sales_data: { amount: 100, transactions: 100.0 },
+        claimed_collects_tax: true,
+    });
+
+    assert.equal(below.allowed, true);
+    assert.equal(above.allowed, true);
+});
+
 test('blocks a non-string state instead of crashing', () => {
     const result = TaxPreFlight.audit({
         state: 42,

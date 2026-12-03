@@ -242,6 +242,29 @@ def quantize_decimal(value: Decimal, exponent: Decimal, rounding: str) -> Decima
         raise ValueError(INEXACT_ARITHMETIC_MESSAGE) from exc
 
 
+# An in-range value has at most 2 * EXACT_DIGITS significant digits, so the
+# product of two of them always fits this precision.
+_PRODUCT_CONTEXT = Context(
+    prec=4 * EXACT_DIGITS + 10,
+    rounding=ROUND_HALF_EVEN,
+    traps=[InvalidOperation, DivisionByZero, Overflow, Inexact, Rounded],
+)
+
+
+def exact_product(left: Decimal, right: Decimal) -> Decimal:
+    """left * right, exactly, for two values within the exact range.
+
+    exact_arithmetic() refuses a product wider than EXACT_DIGITS digits, such
+    as 1000 nines times 0.4; this one never rounds an in-range product. For
+    an input outside the range it raises ValueError with the fixed inexact
+    message instead of rounding.
+    """
+    if not (within_exact_range(left) and within_exact_range(right)):
+        raise ValueError(INEXACT_ARITHMETIC_MESSAGE)
+    with localcontext(_PRODUCT_CONTEXT):
+        return left * right
+
+
 def _coefficient(value: Decimal) -> int:
     """The integer coefficient of a finite Decimal, exactly (no context)."""
     return int(Decimal((0, value.as_tuple().digits, 0)))

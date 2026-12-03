@@ -201,10 +201,13 @@ class TestITCNegativeAmounts:
         assert res["eligible_itc"] == "0"
         assert res["reason"].split(" ")[0] in ("amount", "tax_paid")
 
-    @pytest.mark.parametrize("amount", ["9" * 1000, "0." + "0" * 999 + "1"])
-    def test_values_at_the_range_bound_are_still_checked(self, amount):
-        # Just inside the exact range: classified normally, not refused.
-        res = self.guard.verify_itc_eligibility("office supplies", amount, "1")
+    @pytest.mark.parametrize(
+        "amount, tax_paid", [("9" * 1000, "1"), ("0." + "0" * 999 + "1", "0")], ids=["1000 nines", "1E-1000"]
+    )
+    def test_values_at_the_range_bound_are_still_checked(self, amount, tax_paid):
+        # Just inside the exact range: classified normally, not refused. The
+        # tax paid stays within 40% of the amount (#76).
+        res = self.guard.verify_itc_eligibility("office supplies", amount, tax_paid)
         assert res["verified"] is True
 
     @pytest.mark.parametrize(

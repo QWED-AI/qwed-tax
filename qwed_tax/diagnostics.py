@@ -63,6 +63,7 @@ What proof_ref covers (#58):
 
 from __future__ import annotations
 
+import copy
 import hashlib
 from dataclasses import dataclass, field
 from enum import Enum
@@ -213,7 +214,8 @@ class TaxDiagnosticResult:
     Constraints enforced in __post_init__:
         - status == VERIFIED  requires proof_ref is not None
         - status == VERIFIED  requires a non-empty developer_fields["audit_trace"]
-          and proof_ref == compute_proof_ref(that audit_trace)
+          and proof_ref == compute_proof_ref(that audit_trace); the result
+          keeps its own deep copy of that audit_trace
         - status == UNVERIFIABLE or BLOCKED  requires proof_ref is None
         - agent_message must be non-empty
     """
@@ -263,6 +265,17 @@ class TaxDiagnosticResult:
                 raise ValueError(
                     "VERIFIED proof_ref does not resolve against developer_fields['audit_trace']."
                 )
+            # The result keeps its own copy of the evidence, checked again, so
+            # an edit to the caller's dict cannot change what the proof covers.
+            try:
+                owned = copy.deepcopy(evidence)
+            except Exception as exc:
+                # Copying runs the copy hooks of any Mapping, str or int
+                # subclass in the trace, and those may raise anything.
+                raise ValueError("VERIFIED evidence could not be copied.") from exc
+            if compute_proof_ref(owned) != self.proof_ref:
+                raise ValueError("VERIFIED evidence changed when copied.")
+            object.__setattr__(self, "developer_fields", {**self.developer_fields, "audit_trace": owned})
 
     def resolves(self) -> bool:
         """True when the result is VERIFIED and its proof_ref still resolves
@@ -327,8 +340,12 @@ class TaxDiagnosticResult:
         return result
 
     def to_dict(self) -> Dict[str, Any]:
-        """Serialize to dict for API/SDK responses."""
-        fields = dict(self.developer_fields)
+        """Serialize to dict for API/SDK responses.
+
+        The dict shares nothing with the result, so editing it leaves the
+        result and its proof unchanged.
+        """
+        fields = copy.deepcopy(self.developer_fields)
         checks = fields.get("advisory_checks")
         if isinstance(checks, list):
             fields["advisory_checks"] = [
@@ -395,8 +412,8 @@ class TaxDiagnosticResult:
     ) -> "TaxDiagnosticResult":
         """Construct a VERIFIED result with proof_ref computed from evidence.
 
-        evidence is retained as developer_fields["audit_trace"] (added to a
-        copy of developer_fields when absent), so the proof can be resolved
+        A copy of evidence is retained as developer_fields["audit_trace"]
+        (added to a copy of developer_fields when absent), so the proof can be resolved
         from the result alone. It must be a non-empty dict, and when
         developer_fields already has an audit_trace the two must be equal
         in canonical JSON. Raises ValueError otherwise.

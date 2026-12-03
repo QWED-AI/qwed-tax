@@ -7,6 +7,7 @@
 """
 
 import ast
+import copy
 import inspect
 import json
 import math
@@ -353,6 +354,56 @@ class TestTransplantIsRefused:
         data = _verified().to_dict()
         data["developer_fields"]["audit_trace"]["outcome"] = "BELOW_THRESHOLD"
         assert resolve_proof_ref(data) is False
+
+    def test_serialized_dict_shares_nothing_with_the_result(self):
+        # Sentry on #103: to_dict() handed out the result's own audit_trace,
+        # so editing the dict demoted the result and changed TRACE_A.
+        snapshot = copy.deepcopy(TRACE_A)
+        result = _verified()
+        data = result.to_dict()
+        data["developer_fields"]["audit_trace"]["outcome"] = "BELOW_THRESHOLD"
+        data["developer_fields"]["audit_trace"]["inputs"]["deduction"] = "0"
+        assert result.is_authoritative is True
+        assert result.audit_trace == snapshot
+        assert TRACE_A == snapshot
+
+    @pytest.mark.parametrize("build", ["constructor", "verified", "from_dict"])
+    def test_result_keeps_its_own_copy_of_the_evidence(self, build):
+        trace = copy.deepcopy(TRACE_A)
+        fields = {"audit_trace": trace}
+        proof_ref = compute_proof_ref(trace)
+        if build == "constructor":
+            result = TaxDiagnosticResult(VERIFIED, "ok", fields, proof_ref)
+        elif build == "verified":
+            result = TaxDiagnosticResult.verified("ok", {}, trace)
+        else:
+            result = TaxDiagnosticResult.from_dict(
+                {"status": "VERIFIED", "agent_message": "ok", "developer_fields": fields, "proof_ref": proof_ref}
+            )
+        trace["outcome"] = "BELOW_THRESHOLD"
+        trace["inputs"]["deduction"] = "0"
+        assert result.is_authoritative is True
+        assert result.audit_trace == TRACE_A
+        assert result.audit_trace is not trace
+
+    def test_evidence_that_changes_when_copied_is_refused(self):
+        class Shifty(dict):
+            def __deepcopy__(self, memo):
+                return {**self, "outcome": "BELOW_THRESHOLD"}
+
+        trace = Shifty(TRACE_A)
+        with pytest.raises(ValueError, match="changed when copied"):
+            TaxDiagnosticResult(VERIFIED, "ok", {"audit_trace": trace}, compute_proof_ref(trace))
+
+    @pytest.mark.parametrize("error", [TypeError, RuntimeError, RecursionError])
+    def test_evidence_that_cannot_be_copied_is_refused(self, error):
+        class Uncopyable(dict):
+            def __deepcopy__(self, memo):
+                raise error("no copies")
+
+        trace = {**TRACE_A, "inputs": Uncopyable(TRACE_A["inputs"])}
+        with pytest.raises(ValueError, match="could not be copied"):
+            TaxDiagnosticResult(VERIFIED, "ok", {"audit_trace": trace}, compute_proof_ref(trace))
 
     def test_trace_edited_after_construction(self):
         result = _verified(json.loads(json.dumps(TRACE_A)))

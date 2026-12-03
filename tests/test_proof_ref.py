@@ -17,7 +17,6 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 
-import qwed_tax
 from qwed_tax import TaxPreFlight, resolve_proof_ref
 from qwed_tax.audit import TDS_194J, build_trace, trace_proof_ref
 from qwed_tax.canonical import MAX_DEPTH, canonical_json, has_unpaired_surrogate
@@ -527,7 +526,8 @@ def _trace_building_methods():
     """Public guard methods that build an audit trace, directly or through
     another method of their class, found from the package source."""
     found = set()
-    for module in sorted(pathlib.Path(qwed_tax.__file__).parent.rglob("*.py")):
+    package = pathlib.Path(inspect.getfile(canonical_json)).parent  # qwed_tax/
+    for module in sorted(package.rglob("*.py")):
         tree = ast.parse(module.read_text(encoding="utf-8"))
         for cls in (node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)):
             calls = {}
@@ -676,8 +676,20 @@ class TestGuardsRefuseTextWithoutACanonicalForm:
         res = GSTGuard().verify_gst_split(**args)
         assert res == {"verified": False, "error": f"{field} must be text without unpaired surrogates."}
 
-    @pytest.mark.parametrize("state", ["\u092e\u0939\u093e\u0930\u093e\u0937\u094d\u091f\u094d\u0930", "MH \U0001f600"])
-    def test_gst_split_valid_non_ascii_state_still_verifies(self, state):
+    @pytest.mark.parametrize(
+        "state",
+        [
+            "\u092e\u0939\u093e\u0930\u093e\u0937\u094d\u091f\u094d\u0930",
+            "\u0ba4\u0bae\u0bbf\u0bb4\u0bcd\u0ba8\u0bbe\u0b9f\u0bc1",
+            "MH \U0001f600",
+        ],
+        ids=["devanagari", "tamil", "emoji"],
+    )
+    def test_gst_split_valid_non_ascii_state_is_not_refused_as_malformed(self, state):
+        # Only the surrogate check is under test. verify_gst_split compares
+        # state labels without recognizing them (#77), so whether a label
+        # verifies is not asserted here (Devin on #103).
         res = GSTGuard().verify_gst_split(state, state, "1000", "18", "90", "90", "0")
-        assert res["verified"] is True
-        assert GSTGuard.to_diagnostic(res).status is VERIFIED
+        assert "surrogate" not in (res.get("error") or "")
+        if res.get("verified") is True:
+            assert GSTGuard.to_diagnostic(res).status is VERIFIED

@@ -7,8 +7,9 @@ an IEEE-754 double (so 1 and 1.0 are both "1").
 
 Values that have no single canonical form are refused with ValueError
 instead of being hashed: NaN and Infinity, integers that a double cannot
-hold exactly, non-string object keys, unpaired UTF-16 surrogates, and any
-type other than None, bool, int, float, str, list, tuple and a mapping.
+hold exactly, non-string object keys, duplicate object keys, unpaired
+UTF-16 surrogates, any type other than None, bool, int, float, str, list,
+tuple and a mapping, and a mapping or sequence that raises while it is read.
 Arrays and objects nested more than MAX_DEPTH levels deep, which includes
 any cyclic value, are refused too, so no input can raise RecursionError.
 
@@ -23,7 +24,9 @@ amounts as decimal strings, so their traces carry no such integers.
 This is a port of the canonicalizer in qwed-verification
 (src/qwed_new/core/verification_context.py, _canonical_json), which hashes
 VerificationContext documents. QWED-Tax does not depend on that package,
-so the code is carried here rather than imported.
+so the code is carried here rather than imported. It adds the depth bound,
+the duplicate-key check, and ValueError for a value that raises while it
+is read; for plain dicts and lists the output is the same.
 """
 
 from __future__ import annotations
@@ -129,11 +132,20 @@ def _canonical_string(value: str) -> str:
 
 
 def _canonical_object(value: Mapping[Any, Any], depth: int) -> str:
-    for key in value:
+    # One read of the mapping, so the keys checked are the keys written.
+    items = list(value.items())
+    names = set()
+    for key, _ in items:
         if not isinstance(key, str):
             raise ValueError(f"non-string object key not allowed in proof_ref payload: {key!r}")
         _reject_unpaired_surrogates(key)
-    items = sorted(value.items(), key=lambda item: item[0].encode("utf-16-be"))
+        # Compared as plain text: a str subclass can make equal keys hash
+        # apart, even in a dict. RFC 8785 output has unique member names.
+        name = str.__str__(key)
+        if name in names:
+            raise ValueError(f"duplicate object key not allowed in proof_ref payload: {name!r}")
+        names.add(name)
+    items.sort(key=lambda item: item[0].encode("utf-16-be"))
     return "{" + ",".join(_canonical_string(key) + ":" + _canonical(item, depth) for key, item in items) + "}"
 
 
@@ -163,10 +175,16 @@ def canonical_json(value: Any) -> str:
     """The RFC 8785 serialization of value, or ValueError if it has none."""
     try:
         return _canonical(value, 0)
+    except ValueError:
+        raise
     except RecursionError:
         # Only reachable when the caller's own stack is already near the
         # interpreter limit; the depth bound keeps ordinary calls far below it.
         raise ValueError("proof_ref payload is nested too deeply to serialize") from None
+    except Exception as exc:
+        # A caller's mapping or sequence failed while being read (its
+        # items() or __iter__ raised), so the value has no canonical form.
+        raise ValueError(f"proof_ref payload could not be read: {type(exc).__name__}") from exc
 
 
 __all__ = ["MAX_DEPTH", "canonical_json", "has_unpaired_surrogate"]

@@ -63,7 +63,6 @@ What proof_ref covers (#58):
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 from dataclasses import dataclass, field
@@ -191,6 +190,16 @@ def _canonical_payload(evidence: Any) -> str:
         ) from exc
 
 
+def _parse_canonical(payload: str) -> Any:
+    """payload parsed into new plain JSON values (see
+    TaxDiagnosticResult._checked_evidence), or ValueError unless they
+    serialize back to exactly payload."""
+    parsed = json.loads(payload, parse_int=_canonical_int_value)
+    if canonical_json(parsed) != payload:
+        raise ValueError("Proof evidence does not survive a canonical JSON round trip.")
+    return parsed
+
+
 def _canonical_int_value(text: str) -> int:
     """The exact integer an RFC 8785 integer literal spells (see _checked_evidence)."""
     return int(float(text))
@@ -199,6 +208,17 @@ def _canonical_int_value(text: str) -> int:
 def _proof_ref_of(payload: str) -> str:
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     return f"sha256:{digest}"
+
+
+def _detached_trace(trace: Dict[str, Any]) -> Any:
+    """A copy of a VERIFIED result's audit_trace for to_dict(), parsed from
+    its canonical JSON, so no copy hook runs. A trace edited after
+    construction into one with no canonical form is returned as it is; the
+    result then no longer resolves."""
+    try:
+        return _parse_canonical(_canonical_payload(trace))
+    except ValueError:
+        return trace
 
 
 def _retained_evidence(developer_fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -283,10 +303,10 @@ class TaxDiagnosticResult:
         new plain JSON values (dict, list, str, int, float, bool, None) that
         share nothing with the caller's dict, and no copy hook of the
         caller's objects runs (Sentry, cubic on #103). Parsing canonical
-        JSON and serializing it again gives the same text, so the kept
-        trace resolves. It equals the caller's trace, with keys in
-        canonical order; tuples come back as lists and 1.0 as 1, which
-        hash the same.
+        JSON and serializing it again gives the same text, and that is
+        checked, so the kept trace resolves. It equals the caller's trace,
+        with keys in canonical order; tuples come back as lists and 1.0 as
+        1, which hash the same.
 
         Every number in canonical JSON is the shortest spelling of a
         double, so an integer above 2**53 is written rounded (2**68 as
@@ -310,7 +330,7 @@ class TaxDiagnosticResult:
             raise ValueError(
                 "VERIFIED proof_ref does not resolve against developer_fields['audit_trace']."
             )
-        return json.loads(payload, parse_int=_canonical_int_value)
+        return _parse_canonical(payload)
 
     def resolves(self) -> bool:
         """True when the result is VERIFIED and its proof_ref still resolves
@@ -377,10 +397,14 @@ class TaxDiagnosticResult:
     def to_dict(self) -> Dict[str, Any]:
         """Serialize to dict for API/SDK responses.
 
-        The dict shares nothing with the result, so editing it leaves the
-        result and its proof unchanged.
+        A VERIFIED result's audit_trace is returned as a new copy, so
+        editing the dict leaves the result and its proof unchanged. Other
+        developer_fields values are returned as they are.
         """
-        fields = copy.deepcopy(self.developer_fields)
+        fields = dict(self.developer_fields)
+        trace = fields.get("audit_trace")
+        if self.status is TaxDiagnosticStatus.VERIFIED and isinstance(trace, dict):
+            fields["audit_trace"] = _detached_trace(trace)
         checks = fields.get("advisory_checks")
         if isinstance(checks, list):
             fields["advisory_checks"] = [

@@ -15,6 +15,7 @@ import math
 import pathlib
 import struct
 import sys
+import threading
 from collections.abc import Mapping
 from decimal import Decimal
 
@@ -137,6 +138,57 @@ class TestCanonicalJson:
     def test_values_without_a_canonical_form_are_refused(self, value):
         with pytest.raises(ValueError):
             canonical_json(value)
+
+    def test_duplicate_keys_from_a_mapping_are_refused(self):
+        # CodeRabbit on #103: json.loads would keep only the last one.
+        class Twice(Mapping):
+            def __getitem__(self, key):
+                return 1
+
+            def __iter__(self):
+                return iter(["n", "n"])
+
+            def __len__(self):
+                return 2
+
+        with pytest.raises(ValueError, match="duplicate object key"):
+            canonical_json({"inputs": Twice()})
+
+    def test_duplicate_keys_from_str_subclasses_in_a_dict_are_refused(self):
+        class Key(str):
+            __hash__ = object.__hash__
+
+            def __eq__(self, other):
+                return self is other
+
+        value = {Key("n"): 1, Key("n"): 2}
+        assert len(value) == 2
+        with pytest.raises(ValueError, match="duplicate object key"):
+            canonical_json(value)
+
+    @pytest.mark.parametrize("error", [RuntimeError, KeyError, TypeError, AttributeError])
+    @pytest.mark.parametrize("container", ["mapping", "sequence"])
+    def test_value_that_raises_while_read_is_refused(self, error, container):
+        # CodeRabbit on #103: the error became ValueError's contract.
+        class FailingMapping(Mapping):
+            def __getitem__(self, key):
+                raise error("gone")
+
+            def __iter__(self):
+                return iter(["n"])
+
+            def __len__(self):
+                return 1
+
+        class FailingList(list):
+            def __iter__(self):
+                raise error("gone")
+
+        value = FailingMapping() if container == "mapping" else FailingList([1])
+        with pytest.raises(ValueError, match="could not be read"):
+            canonical_json({"inputs": value})
+        with pytest.raises(ValueError, match="could not be read"):
+            compute_proof_ref({"inputs": value})
 
 
 class TestComputeProofRef:
@@ -460,21 +512,34 @@ class TestTransplantIsRefused:
         assert result.is_authoritative is True
         assert resolve_proof_ref(json.loads(json.dumps(result.to_dict()))) is True
 
-    def test_kept_trace_resolves_for_a_spread_of_doubles(self):
-        # 5000 bit patterns over every exponent, from a fixed hash, each as
-        # a float and, when integral, as an int.
+    def test_kept_trace_resolves_for_every_exponent(self):
+        # Every finite exponent field (0 holds zero and the subnormals), each
+        # sign, with an all-zero, an all-one and a hashed mantissa; integral
+        # values also as ints (CodeRabbit on #103).
         values = []
-        for i in range(5100):
-            value = struct.unpack("<d", hashlib.sha256(i.to_bytes(4, "little")).digest()[:8])[0]
-            if math.isfinite(value):
-                values.append(value)
-                if value.is_integer():
-                    values.append(int(value))
-        assert len(values) >= 5000
+        for exponent in range(2047):
+            for sign in (0, 1):
+                hashed = int.from_bytes(hashlib.sha256(f"{exponent}:{sign}".encode()).digest()[:7], "little")
+                for mantissa in (0, (1 << 52) - 1, hashed & ((1 << 52) - 1)):
+                    bits = (sign << 63) | (exponent << 52) | mantissa
+                    value = struct.unpack("<d", bits.to_bytes(8, "little"))[0]
+                    values.append(value)
+                    if value.is_integer():
+                        values.append(int(value))
+        exponents = {(struct.unpack("<Q", struct.pack("<d", v))[0] >> 52) & 0x7FF for v in values if isinstance(v, float)}
+        assert exponents == set(range(2047))
         result = TaxDiagnosticResult.verified("ok", {}, {"values": values})
         assert result.audit_trace == {"values": values}
         assert result.is_authoritative is True
         assert resolve_proof_ref(json.loads(json.dumps(result.to_dict()))) is True
+
+    def test_kept_trace_that_would_not_serialize_back_is_refused(self, monkeypatch):
+        # The kept trace must serialize to the text that was hashed.
+        monkeypatch.setattr("qwed_tax.diagnostics._canonical_int_value", lambda text: int(text) + 1)
+        trace = {**TRACE_A, "inputs": {"n": 5}}
+        proof_ref = compute_proof_ref(trace)
+        with pytest.raises(ValueError, match="round trip"):
+            TaxDiagnosticResult(VERIFIED, "ok", {"audit_trace": trace}, proof_ref)
 
     def test_trace_edited_after_construction(self):
         result = _verified(json.loads(json.dumps(TRACE_A)))
@@ -575,6 +640,42 @@ class TestResolveProofRef:
         other = "tds" if guard != "tds" else "itc"
         data["proof_ref"] = results[other].proof_ref
         assert resolve_proof_ref(data) is False
+
+    def test_trace_that_raises_while_read_does_not_resolve(self):
+        class Failing(Mapping):
+            def __getitem__(self, key):
+                raise RuntimeError("changed size during iteration")
+
+            def __iter__(self):
+                return iter(["n"])
+
+            def __len__(self):
+                return 1
+
+        result = _verified(json.loads(json.dumps(TRACE_A)))
+        result.developer_fields["audit_trace"]["inputs"] = Failing()
+        assert result.resolves() is False
+        assert resolve_proof_ref(result) is False
+        data = result.to_dict()
+        assert data["is_authoritative"] is False
+        assert data["developer_fields"]["audit_trace"] is result.audit_trace
+
+    @pytest.mark.parametrize("status", ["verified", "unverifiable"])
+    def test_to_dict_returns_other_developer_values_as_they_are(self, status):
+        # CodeRabbit on #103: only a VERIFIED audit_trace is copied, so a
+        # value that cannot be deep-copied is returned as before.
+        class NoCopy(dict):
+            def __deepcopy__(self, memo):
+                raise RuntimeError("no copies")
+
+        extra = {"lock": threading.Lock(), "meta": NoCopy(a=1)}
+        if status == "verified":
+            result = _verified(**extra)
+        else:
+            result = TaxDiagnosticResult.unverifiable("no", extra)
+        fields = result.to_dict()["developer_fields"]
+        assert fields["lock"] is extra["lock"]
+        assert fields["meta"] is extra["meta"]
 
 
 class TestPreFlightAdmission:

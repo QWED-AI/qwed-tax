@@ -1,3 +1,4 @@
+from decimal import Decimal
 import json
 import re
 import unicodedata
@@ -93,6 +94,23 @@ def _prohibited_marker(borrower_role: Any) -> Optional[str]:
     return None
 
 
+def _parsed_rate(raw: Any, field: str) -> "tuple[Optional[Decimal], Optional[str]]":
+    """A rate as a Decimal, or (None, reason).
+
+    parse_decimal_field returns a fixed, caller-safe reason. A rate outside
+    the exact range is refused too: the Section 186 message formats both
+    rates in fixed-point, where "1E-999999999" would expand to gigabytes. A
+    negative rate is not a rate a loan can be benchmarked on; -5% against
+    -10% was verified as compliant (#105).
+    """
+    parsed, reason = parse_decimal_field(raw, field)
+    if reason is None and not within_exact_range(parsed):
+        reason = f"{field} is outside the supported numeric range."
+    if reason is None and parsed < 0:
+        reason = f"{field} must not be negative."
+    return (None, reason) if reason is not None else (parsed, None)
+
+
 def _result(verified: bool, rule: RuleRef, outcome: str, inputs: Dict[str, Any], **fields: Any) -> Dict[str, Any]:
     """A verify_loan_compliance() result with its audit trace (#60)."""
     return {"verified": verified, **fields, "audit_trace": build_trace(rule, outcome, inputs)}
@@ -155,19 +173,9 @@ class RelatedPartyGuard:
             )
         role = _PERMITTED_ROLES[borrower_clean]
 
-        # parse_decimal_field returns a fixed, caller-safe reason. A rate
-        # outside the exact range is refused too: the Section 186 message
-        # formats both rates in fixed-point, where "1E-999999999" would expand
-        # to gigabytes.
         parsed_rates = []
         for field, raw in (("interest_rate", interest_rate), ("market_rate", market_rate)):
-            parsed, reason = parse_decimal_field(raw, field)
-            if reason is None and not within_exact_range(parsed):
-                reason = f"{field} is outside the supported numeric range."
-            if reason is None and parsed < 0:
-                # A negative rate is not a rate a loan can be benchmarked on;
-                # -5% against -10% was verified as compliant (#105).
-                reason = f"{field} must not be negative."
+            parsed, reason = _parsed_rate(raw, field)
             if reason is not None:
                 return _result(
                     False, LOAN_SECTION_186, "INVALID_RATE_INPUT",

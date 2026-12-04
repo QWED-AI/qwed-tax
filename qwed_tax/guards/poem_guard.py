@@ -175,6 +175,9 @@ class PoEMGuard:
             # The real type, not __class__: an object that only claims to
             # be text (a Mock(spec=str) does) is not text (CodeRabbit on #103).
             return self._unverifiable("company_name must be text.")
+        # Plain text from here on, so a str subclass's own methods cannot
+        # change what is checked or recorded (cubic on #103).
+        company_name = str.__str__(company_name)
         if has_unpaired_surrogate(company_name):
             return self._unverifiable("company_name must be text without unpaired surrogates.")
         if key_management_in_india is not None and not isinstance(key_management_in_india, bool):
@@ -378,8 +381,11 @@ class PoEMGuard:
         """
         if location is None:
             return "absent"
-        if not isinstance(location, str):
+        # The real type, then the plain text: neither a look-alike nor a
+        # str subclass's own methods decide the class (#103 review).
+        if not issubclass(type(location), str):
             return "invalid"
+        location = str.__str__(location)
         if has_unpaired_surrogate(location):
             return "malformed"
         if not location.strip():
@@ -525,8 +531,11 @@ class PoEMGuard:
     def _trace_text(value: Any) -> Optional[str]:
         """A free-text input for the hashed trace: the text, or None when it
         is not a string or has an unpaired surrogate (either would make the
-        proof unhashable)."""
-        return value if isinstance(value, str) and not has_unpaired_surrogate(value) else None
+        proof unhashable). A str subclass is recorded as its plain text."""
+        if not issubclass(type(value), str):
+            return None
+        text = str.__str__(value)
+        return None if has_unpaired_surrogate(text) else text
 
     @staticmethod
     def to_diagnostic(result: Dict[str, Any]) -> TaxDiagnosticResult:

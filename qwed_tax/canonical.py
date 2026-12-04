@@ -56,8 +56,11 @@ def has_unpaired_surrogate(text: str) -> bool:
     form, so it has no canonical JSON form either; the qwed-verification
     canonicalizer refuses it the same way. Guards use this to refuse caller
     text before retaining it in evidence.
+
+    A str subclass is read as its plain text, so its own __iter__ can
+    neither hide a surrogate nor raise here (cubic on #103).
     """
-    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in str.__str__(text))
 
 
 def _reject_unpaired_surrogates(value: str) -> None:

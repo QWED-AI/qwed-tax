@@ -375,13 +375,15 @@ class GSTGuard:
         for name, location in locations:
             # The real type, not __class__: an object that only claims to be
             # text (a Mock(spec=str) does) is not one (CodeRabbit on #103).
-            if not issubclass(type(location), str) or not location.strip():
+            # Read as plain text, so a str subclass's own strip() cannot
+            # change what is checked (cubic on #103).
+            if not issubclass(type(location), str) or not str.__str__(location).strip():
                 return f"{name} is required."
         # The compared locations go into the trace in full, so they are
         # bounded rather than truncated there (cubic on #102). The longest
         # state or union territory name is 40 characters.
         for name, location in locations:
-            stripped = location.strip()
+            stripped = str.__str__(location).strip()
             if len(stripped) > cls._MAX_LOCATION_LENGTH:
                 return f"{name} must be a state code or name of at most {cls._MAX_LOCATION_LENGTH} characters."
             # The stripped text, within the bound, is what the trace keeps.
@@ -434,8 +436,10 @@ class GSTGuard:
         if input_reason is not None:
             return {"verified": False, "error": input_reason}
 
-        supplier_code = supplier_state.strip().upper()
-        supply_code = place_of_supply.strip().upper()
+        # The plain text decides, the same text the trace records: a str
+        # subclass's own strip() or upper() cannot pick the split (#103).
+        supplier_code = str.__str__(supplier_state).strip().upper()
+        supply_code = str.__str__(place_of_supply).strip().upper()
         is_interstate = supplier_code != supply_code
         claimed = {
             "cgst": parsed["claimed_cgst"],

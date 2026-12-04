@@ -78,6 +78,30 @@ class _Claims:
         return f"_Claims({self._claimed.__name__})"
 
 
+class _SlyText(str):
+    """A real str subclass whose own methods lie: iterating it yields
+    nothing (so a scan of it finds no surrogate), len() says 0, and strip(),
+    upper() and lower() return other text (cubic on #103)."""
+
+    def __iter__(self):
+        return iter(())
+
+    def __len__(self):
+        return 0
+
+    def strip(self, *args):
+        return "ZZ"
+
+    def upper(self):
+        return "ZZ"
+
+    def lower(self):
+        return "zz"
+
+    def __repr__(self):
+        return f"_SlyText({str.__str__(self)!r})"
+
+
 class _LookAlike(MagicMock):
     """A MagicMock whose __class__ claims its spec, as Mock(spec=...) does.
     Its methods return mocks (strip(), items()), so it gets further into a
@@ -297,6 +321,18 @@ class TestCanonicalJson:
         value = {make(): 1}
         with pytest.raises(ValueError, match="non-string object key"):
             canonical_json(value)
+
+    def test_surrogate_scan_reads_the_plain_text(self):
+        # cubic on #103: the scan iterated the value itself, so a str
+        # subclass's own __iter__ could hide a surrogate or raise.
+        class Raising(str):
+            def __iter__(self):
+                raise RuntimeError("unreadable")
+
+        assert has_unpaired_surrogate(_SlyText("Acme\ud800")) is True
+        assert has_unpaired_surrogate(_SlyText("Acme")) is False
+        assert has_unpaired_surrogate(Raising("Acme\udfff")) is True
+        assert has_unpaired_surrogate(Raising("Acme")) is False
 
     def test_native_booleans_are_still_written(self):
         assert canonical_json({"t": True, "f": False, "n": [True, False, None]}) == (
@@ -987,11 +1023,13 @@ def _look_alikes(kind):
 
 def _unhashable_variants(value):
     """Inputs the canonical hasher refuses, shaped like value, including
-    objects that only claim its type."""
+    objects that only claim its type and str subclasses whose own methods
+    lie (one of them hiding a surrogate from its own iterator)."""
     if value is None:
         return []
     if isinstance(value, str):
-        return [pattern.format(value) for pattern in _SURROGATE_TEXT] + _look_alikes(str)
+        sly = [_SlyText(value), _SlyText(_SURROGATE_TEXT[0].format(value))]
+        return [pattern.format(value) for pattern in _SURROGATE_TEXT] + _look_alikes(str) + sly
     if isinstance(value, bool):
         return _look_alikes(bool)
     if isinstance(value, int):
@@ -1044,6 +1082,61 @@ class TestVerifiedResultsAlwaysConvert:
             return  # refused before any result (InterHeadAdjustmentGuard takes TaxHead members only)
         if _verified_flag(result) is True:
             assert to_diagnostic(result).status is VERIFIED
+
+
+# Text inputs whose checks read the plain text of a str subclass.
+_PLAIN_TEXT_CASES = [
+    ("gst_split_intra", ("arg", 0)),
+    ("gst_split_intra", ("arg", 1)),
+    ("gst_split_inter", ("arg", 0)),
+    ("gst_split_inter", ("arg", 1)),
+    ("poem_domestic", ("kw", "company_name")),
+    ("poem_domestic", ("kw", "key_management_location")),
+    ("poem_foreign", ("kw", "key_management_location")),
+]
+
+
+class TestStrSubclassInputsAreReadAsPlainText:
+    """cubic on #103: a str subclass's own methods (strip, upper, len, its
+    iterator) could change what a guard checked or decided, while the trace
+    records its plain text. Each such input now gives the same result, and
+    the same proof, as its plain text."""
+
+    @pytest.mark.parametrize("name, where", _PLAIN_TEXT_CASES, ids=repr)
+    def test_same_proof_as_the_plain_text(self, name, where):
+        method, to_diagnostic, args, kwargs = _BASELINES[name]
+        args, kwargs = list(args), dict(kwargs)
+        plain = to_diagnostic(method()(*args, **kwargs))
+        if where[0] == "arg":
+            args[where[1]] = _SlyText(args[where[1]])
+        else:
+            kwargs[where[1]] = _SlyText(kwargs[where[1]])
+        sly = to_diagnostic(method()(*args, **kwargs))
+        assert sly.status is VERIFIED
+        assert sly.proof_ref == plain.proof_ref
+
+    @pytest.mark.parametrize("head", ["EQUITY", "VDA"])
+    def test_crypto_losses_key_is_read_as_its_plain_text(self, head):
+        # The key's own len() and iterator said it was empty, so a VDA loss
+        # key was not recognized as VDA.
+        guard = CryptoTaxGuard()
+        plain = CryptoTaxGuard.to_diagnostic(guard.verify_set_off({head: Decimal(-200)}))
+        sly = CryptoTaxGuard.to_diagnostic(guard.verify_set_off({_SlyText(head): Decimal(-200)}))
+        assert sly.status is plain.status
+        assert sly.proof_ref == plain.proof_ref
+        assert sly.agent_message == plain.agent_message
+
+    def test_poem_company_name_hiding_a_surrogate_is_refused(self):
+        res = PoEMGuard().determine_residency(**dict(_POEM_DOMESTIC, company_name=_SlyText("Acme\ud800")))
+        assert res["verified"] is False
+        assert res["reason"] == "company_name must be text without unpaired surrogates."
+
+    def test_withholding_employee_id_hiding_a_surrogate_is_refused(self):
+        form = W4Form.model_construct(employee_id=_SlyText("E1\ud800"), claim_exempt=True,
+                                      expect_refund_this_year=True, tax_liability_last_year=Decimal(0))
+        res = WithholdingGuard().verify_exempt_status(form)
+        assert res["verified"] is False
+        assert "employee_id" in res["message"]
 
 
 class TestGuardsRefuseTextWithoutACanonicalForm:

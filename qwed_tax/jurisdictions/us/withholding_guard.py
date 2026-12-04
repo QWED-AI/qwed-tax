@@ -44,7 +44,7 @@ class WithholdingGuard:
         # A form built without validation (model_construct) can still carry
         # an employee_id the proof cannot record; refuse it.
         employee_id = form.employee_id
-        if not isinstance(employee_id, str) or has_unpaired_surrogate(employee_id):
+        if not issubclass(type(employee_id), str) or has_unpaired_surrogate(employee_id):
             return {
                 "verified": False,
                 "message": "❌ employee_id must be text without unpaired surrogates.",

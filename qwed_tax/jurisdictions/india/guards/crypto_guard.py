@@ -121,7 +121,12 @@ class CryptoTaxGuard:
         compatibility forms folded (full-width VDA), so neither can make a
         VDA loss look like another head.
         """
-        if not isinstance(key, str) or len(key) > _MAX_HEAD_LENGTH:
+        if not issubclass(type(key), str):
+            return None
+        # Plain text, so a str subclass's own len() or iterator cannot hide
+        # a VDA key from this check (#103 review).
+        key = str.__str__(key)
+        if len(key) > _MAX_HEAD_LENGTH:
             return None
         if has_unpaired_surrogate(key):
             # No canonical form, so the proof could not record it (#58).

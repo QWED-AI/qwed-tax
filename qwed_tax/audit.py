@@ -250,7 +250,11 @@ def _plain_container(value: Any, depth: int, memo: _CopyMemo) -> Any:
     key = id(value)
     if key in memo.plain:
         return memo.plain[key]
-    if isinstance(value, dict):
+    # The real type, as in _plain_copy: isinstance reads __class__, so a
+    # list subclass claiming to be a dict took the dict branch and raised
+    # (CodeRabbit on #103).
+    kind = type(value)
+    if issubclass(kind, dict):
         copied_dict: Dict[Any, Any] = {}
         memo.plain[key] = copied_dict
         entries = [(name, _plain_copy(item, depth + 1, memo)) for name, item in dict.items(value)]
@@ -267,7 +271,7 @@ def _plain_container(value: Any, depth: int, memo: _CopyMemo) -> Any:
             # refuses the duplicate names (CodeRabbit on #103).
             copied_dict.update(entries)
         return copied_dict
-    if isinstance(value, list):
+    if issubclass(kind, list):
         copied_list: list = []
         memo.plain[key] = copied_list
         copied_list.extend(_plain_copy(item, depth + 1, memo) for item in list.__iter__(value))

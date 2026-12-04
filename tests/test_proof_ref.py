@@ -1320,6 +1320,27 @@ class TestBuildTraceCopiesPlainValues:
         assert unique == {"x": 1, "y": 2}
         assert {type(name) for name in unique} == {str}
 
+    @pytest.mark.parametrize("base, claimed", [(list, dict), (dict, list), (tuple, dict)],
+                             ids=["list-claims-dict", "dict-claims-list", "tuple-claims-dict"])
+    def test_container_claiming_another_type_is_copied_as_its_own(self, base, claimed):
+        # CodeRabbit on #103: the container branch was picked with
+        # isinstance, which reads __class__, so a list claiming to be a dict
+        # took the dict branch and raised.
+        class Claims(base):
+            @property
+            def __class__(self):
+                return claimed
+
+        value = Claims({"a": 1}) if base is dict else Claims([1, 2])
+        recorded = build_trace(TDS_194J, "OK", {"x": value})["inputs"]["x"]
+        assert type(recorded) is base
+        assert recorded == ({"a": 1} if base is dict else base([1, 2]))
+        facts = {"provides_tools": True, "reimburses_expenses": False, "indefinite_relationship": False,
+                 "note": value}
+        res = ClassificationGuard().verify_classification_claim("W2", facts)
+        assert res["verified"] is False
+        assert res["audit_trace"]["outcome"] == "AMBIGUOUS"
+
     def test_ambiguous_classification_keeps_duplicate_fact_names(self):
         # The AMBIGUOUS path records the caller's facts; it still returns its
         # refusal rather than raising.

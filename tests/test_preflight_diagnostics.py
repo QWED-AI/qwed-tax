@@ -173,6 +173,10 @@ class TestCompositeVerifiedResult:
     def test_dates_that_raise_when_read_are_refused(self):
         # CodeRabbit on #105: the read moved out of the try, so a mapping
         # whose read raised ValueError escaped both entry points.
+        class UnreadableDate(ValueError, LookupError):
+            """A failed read: a LookupError, as __getitem__ should raise,
+            and a ValueError, which is the case under test."""
+
         class Unreadable(dict):
             # Readable for the required-field check, not for the handler.
             reads = 0
@@ -181,7 +185,7 @@ class TestCompositeVerifiedResult:
                 if key == "buy":
                     self.reads += 1
                     if self.reads > 1:
-                        raise ValueError("unreadable date")
+                        raise UnreadableDate("unreadable date")
                 return dict.__getitem__(self, key)
 
         intent = _trade(**{**GAINS, "dates": Unreadable(buy="2023-01-01", sell="2025-01-15")})
@@ -189,6 +193,27 @@ class TestCompositeVerifiedResult:
         assert result.status is BLOCKED
         assert result.developer_fields["blocks"] == ["Capital gains classification failed: unreadable date"]
         assert TaxPreFlight().audit_transaction(intent)["allowed"] is False
+
+    def test_term_and_rate_use_one_asset_type(self):
+        # CodeRabbit on #105: the asset type was read once for the term and
+        # again for the rate check. A mapping that gave the handler "debt"
+        # then "equity" got a debt term (STCG) checked at the equity STCG
+        # rate, and a 20% claim was VERIFIED.
+        class Shifting(dict):
+            handler_reads = 0
+
+            def __getitem__(self, key):
+                if key == "asset_type" and sys._getframe(1).f_code.co_name == "_check_capital_gains":
+                    self.handler_reads += 1
+                    return "debt" if self.handler_reads == 1 else "equity"
+                return dict.__getitem__(self, key)
+
+        intent = Shifting(action="trade_tax", **{**GAINS, "claimed_rate": "20%"})
+        result = TaxPreFlight().audit_transaction_diagnostic(intent)
+        assert intent.handler_reads == 1
+        assert result.status is not VERIFIED
+        check = result.developer_fields["checks"]["capital_gains"]
+        assert check["developer_fields"]["audit_trace"]["inputs"]["asset_type"] == "debt"
 
     def test_bound_dates_are_read_dates(self):
         intent = _trade(**{**GAINS, "dates": {"buy": "2023-1-1", "sell": "2025-01-15"}})

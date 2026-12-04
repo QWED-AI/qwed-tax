@@ -671,9 +671,10 @@ class TaxPreFlight:
         try:
             # Read once, so the dates bound below are the ones the term came
             # from (Devin, cubic, CodeRabbit on #105), and inside the try, as
-            # on main, so a read that raises ValueError is refused too.
-            buy, sell = dates["buy"], dates["sell"]
-            term = self.cg.determine_term(buy, sell, intent["asset_type"])
+            # on main, so a read that raises ValueError is refused too. The
+            # asset type too: the term and the rate check get the same one.
+            buy, sell, asset_type = dates["buy"], dates["sell"], intent["asset_type"]
+            term = self.cg.determine_term(buy, sell, asset_type)
         except ValueError as exc:
             reason = f"Capital gains classification failed: {exc}"
             report["allowed"] = False
@@ -687,7 +688,7 @@ class TaxPreFlight:
             "sale_date": self._iso_date(sell),
             "term": term,
         }
-        rate_check = self.cg.verify_tax_rate(intent["asset_type"], term, intent["claimed_rate"])
+        rate_check = self.cg.verify_tax_rate(asset_type, term, intent["claimed_rate"])
         block = None
         if rate_check.get("verified") is not True:
             block = rate_check.get("error", "Capital gains verification failed.")

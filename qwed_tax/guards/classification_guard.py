@@ -84,11 +84,20 @@ class ClassificationGuard:
         return WorkerType.CONTRACTOR
 
     @staticmethod
+    def _decision_facts(facts: Any) -> "tuple[Dict[str, Any], list]":
+        """The required facts, each read once, and the names of those that
+        are missing or not bools. The real types are checked, so an object
+        that only claims to be a dict or a bool through __class__ is refused
+        (#60: the facts are now recorded in the trace and hashed)."""
+        if not issubclass(type(facts), dict):
+            return {}, list(_REQUIRED_FACTS)
+        read = {name: facts.get(name) for name in _REQUIRED_FACTS}
+        return read, [name for name, value in read.items() if type(value) is not bool]
+
+    @staticmethod
     def _invalid_facts(facts: Any) -> list:
         """Return the required fact names that are missing or not bools."""
-        if not isinstance(facts, dict):
-            return list(_REQUIRED_FACTS)
-        return [name for name in _REQUIRED_FACTS if not isinstance(facts.get(name), bool)]
+        return ClassificationGuard._decision_facts(facts)[1]
 
     def verify_classification_claim(self, llm_claim: str, facts: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -97,7 +106,7 @@ class ClassificationGuard:
         Fails closed (verified=False) when any required fact is missing or not
         a bool, or when the claim is not in the closed claim vocabulary.
         """
-        invalid_facts = self._invalid_facts(facts)
+        decision_facts, invalid_facts = self._decision_facts(facts)
         if invalid_facts:
             return {
                 "verified": False,
@@ -111,9 +120,9 @@ class ClassificationGuard:
             }
 
         derived_status = self.verify_worker_status(
-            facts["provides_tools"],  # If employer provides tools -> Behavioral Control often implied
-            facts["reimburses_expenses"],  # Financial Control
-            facts["indefinite_relationship"],  # Type of Relationship
+            decision_facts["provides_tools"],  # If employer provides tools -> Behavioral Control often implied
+            decision_facts["reimburses_expenses"],  # Financial Control
+            decision_facts["indefinite_relationship"],  # Type of Relationship
         )
 
         # Mixed signals — cannot conclusively classify
@@ -158,14 +167,18 @@ class ClassificationGuard:
                 "verified": False,
                 "error": f"Misclassification Risk: Facts indicate {derived_status.value}, but AI claimed {llm_claim}. This creates IRS liability.",
                 "audit_trace": build_trace(
-                    IRS_COMMON_LAW, "MISCLASSIFICATION", {"derived": derived_status.value, "claimed": llm_claim}
+                    IRS_COMMON_LAW, "MISCLASSIFICATION",
+                    {"derived": derived_status.value, "claimed": llm_claim, "facts": decision_facts},
                 ),
             }
 
         return {
             "verified": True,
+            # The facts the classification was derived from are recorded,
+            # so the proof covers them and not only the result (#60).
             "audit_trace": build_trace(
-                IRS_COMMON_LAW, "CLASSIFICATION_VERIFIED", {"derived": derived_status.value, "claimed": llm_claim}
+                IRS_COMMON_LAW, "CLASSIFICATION_VERIFIED",
+                {"derived": derived_status.value, "claimed": llm_claim, "facts": decision_facts},
             ),
         }
 

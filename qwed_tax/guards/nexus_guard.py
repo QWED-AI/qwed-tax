@@ -1,10 +1,28 @@
 from decimal import Decimal
+import json
 import math
+import re
 from typing import Any, Dict, Optional, Union
 
 from qwed_tax.audit import ECONOMIC_NEXUS, build_trace
-from qwed_tax.diagnostics import TaxDiagnosticResult, trace_constraint_id, trace_inputs
-from qwed_tax.numeric import EXACT_DIGITS, decimal_text, parse_bounded_decimal_field, safe_text
+from qwed_tax.canonical import canonical_json
+from qwed_tax.diagnostics import TaxDiagnosticResult, trace_constraint_id
+from qwed_tax.numeric import (
+    EXACT_DIGITS,
+    decimal_evidence,
+    decimal_text,
+    parse_bounded_decimal_field,
+    safe_text,
+)
+
+# A count as the trace records it: plain decimal digits.
+_COUNT_TEXT = re.compile(r"0|[1-9][0-9]*")
+
+
+def _count_text(count: int) -> str:
+    """The count as decimal text, without str(int): that raises past the
+    interpreter's integer digit limit (CodeRabbit on #105)."""
+    return format(Decimal(count), "f")
 
 
 def _refusal(outcome: str, error: str, inputs: Dict[str, Any], **extra: Any) -> Dict[str, Any]:
@@ -94,15 +112,17 @@ class NexusGuard:
                 f"YTD Sales ${decimal_text(parsed_sales)} >= ${decimal_text(threshold['amount'])}"
             )
         if tx_crossed:
-            reason.append(f"Transactions {count} >= {threshold['transactions']}")
+            reason.append(f"Transactions {_count_text(count)} >= {threshold['transactions']}")
 
-        # The decision's inputs, normalised. The count is recorded as text,
-        # since it can be larger than a JSON number holds exactly.
+        # The decision's inputs, normalised: amounts in their canonical text,
+        # so "600000" and "600000.00" give the same proof (Devin on #105).
+        # The count is recorded as text, since it can be larger than a JSON
+        # number holds exactly.
         facts = {
             "state": state_code,
-            "ytd_sales": decimal_text(parsed_sales),
-            "transaction_count": str(count),
-            "amount_threshold": decimal_text(threshold["amount"]),
+            "ytd_sales": decimal_evidence(parsed_sales),
+            "transaction_count": _count_text(count),
+            "amount_threshold": decimal_evidence(threshold["amount"]),
             "transaction_threshold": threshold["transactions"],
             "has_nexus": has_nexus,
         }
@@ -180,20 +200,36 @@ class NexusGuard:
     def _claim_failure(result: Dict[str, Any], audit_trace: Any) -> Optional[str]:
         """Why a verified=True result cannot be VERIFIED, or None.
 
-        A hand-edited dict must not pass: the trace must name the nexus rule
-        and the verified outcome for its nexus, and the claim must equal the
-        computed nexus in both the trace and the result.
+        A hand-edited dict must not pass. The trace is read from its
+        canonical JSON, so a dict subclass's own methods decide nothing
+        (cubic on #105), and check_nexus_liability() is run again on the
+        state, sales, count and claim it records: it must verify and give
+        exactly this trace, thresholds and nexus included (CodeRabbit,
+        cubic, CodeAnt on #105). The result must repeat the trace's nexus
+        and claim.
         """
-        if trace_constraint_id(audit_trace, "") != ECONOMIC_NEXUS.rule_id:
+        try:
+            trace = json.loads(canonical_json(audit_trace))
+        except ValueError:
+            return "Audit trace has no canonical form."
+        inputs = trace.get("inputs") if type(trace) is dict else None
+        if trace_constraint_id(trace, "") != ECONOMIC_NEXUS.rule_id or type(inputs) is not dict:
             return "Audit trace is missing or names another rule."
-        inputs = trace_inputs(audit_trace)
-        has_nexus = inputs.get("has_nexus")
-        claimed = inputs.get("claimed_collects_tax")
-        if type(has_nexus) is not bool or type(claimed) is not bool or has_nexus is not claimed:
-            return "Claimed tax collection does not match the computed nexus."
-        if audit_trace.get("outcome") != ("NEXUS_COLLECTS" if has_nexus else "NO_NEXUS"):
-            return "Audit trace outcome is not one a verified nexus claim can have."
-        if result.get("has_nexus") is not has_nexus or result.get("claimed_collects_tax") is not claimed:
+        count = inputs.get("transaction_count")
+        if type(count) is not str or not _COUNT_TEXT.fullmatch(count) or len(count) > EXACT_DIGITS:
+            return "Audit trace does not record a transaction count."
+        redone = NexusGuard().check_nexus_liability(
+            inputs.get("state"),
+            inputs.get("ytd_sales"),
+            int(Decimal(count)),
+            claimed_collects_tax=inputs.get("claimed_collects_tax"),
+        )
+        if redone["verified"] is not True or canonical_json(redone["audit_trace"]) != canonical_json(trace):
+            return "Audit trace is not the one its inputs give."
+        if (
+            result.get("has_nexus") is not redone["has_nexus"]
+            or result.get("claimed_collects_tax") is not redone["claimed_collects_tax"]
+        ):
             return "Result does not match its audit trace."
         return None
 

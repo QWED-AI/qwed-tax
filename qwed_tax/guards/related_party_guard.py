@@ -1,10 +1,12 @@
+import json
 import re
 import unicodedata
 from typing import Dict, Any, Optional
 
 from qwed_tax.audit import LOAN_COMPLIANT, LOAN_SECTION_185, LOAN_SECTION_186, RuleRef, build_trace
-from qwed_tax.diagnostics import TaxDiagnosticResult, trace_constraint_id, trace_inputs
-from qwed_tax.numeric import decimal_text, parse_decimal_field, safe_text, within_exact_range
+from qwed_tax.canonical import canonical_json
+from qwed_tax.diagnostics import TaxDiagnosticResult, trace_constraint_id
+from qwed_tax.numeric import decimal_evidence, decimal_text, parse_decimal_field, safe_text, within_exact_range
 
 # Section 185 covers loans to directors and to persons a director is
 # interested in. A borrower_role that mentions any of these is blocked; the
@@ -138,10 +140,11 @@ class RelatedPartyGuard:
                 )
             parsed_rates.append(parsed)
         parsed_interest_rate, parsed_market_rate = parsed_rates
+        # Canonical text, so "10" and "10.00" give the same proof (Devin on #105).
         facts = {
             "borrower_role": role,
-            "interest_rate": decimal_text(parsed_interest_rate),
-            "market_rate": decimal_text(parsed_market_rate),
+            "interest_rate": decimal_evidence(parsed_interest_rate),
+            "market_rate": decimal_evidence(parsed_market_rate),
         }
 
         # Rule 2: Interest Rate Benchmarking (Section 186)
@@ -167,27 +170,30 @@ class RelatedPartyGuard:
     def _compliance_failure(result: Dict[str, Any], audit_trace: Any) -> Optional[str]:
         """Why a verified=True result cannot be VERIFIED, or None.
 
-        A hand-edited dict must not pass: the trace must name the compliant
-        outcome, a role from the closed vocabulary that the result repeats,
-        and an interest rate no lower than the market rate.
+        A hand-edited dict must not pass. The trace is read from its
+        canonical JSON, so a dict subclass's own methods decide nothing, and
+        verify_loan_compliance() is run again on the role and rates it
+        records: it must verify and give exactly this trace, so a role
+        outside the vocabulary, a rate outside the guard's range or below
+        the market rate is refused (CodeRabbit, cubic, CodeAnt on #105). The
+        result must repeat the trace's role.
         """
-        if trace_constraint_id(audit_trace, "") != LOAN_COMPLIANT.rule_id:
+        try:
+            trace = json.loads(canonical_json(audit_trace))
+        except ValueError:
+            return "Audit trace has no canonical form."
+        inputs = trace.get("inputs") if type(trace) is dict else None
+        if trace_constraint_id(trace, "") != LOAN_COMPLIANT.rule_id or type(inputs) is not dict:
             return "Audit trace is missing or names another rule."
-        if audit_trace.get("outcome") != "LOAN_COMPLIANT":
-            return "Audit trace outcome is not one a compliant loan can have."
-        inputs = trace_inputs(audit_trace)
-        role = inputs.get("borrower_role")
-        if type(role) is not str or role not in _PERMITTED_ROLES.values() or result.get("borrower_role") != role:
-            return "Borrower role is not one the guard can treat as outside Section 185."
-        rates = []
-        for field in ("interest_rate", "market_rate"):
-            text = inputs.get(field)
-            parsed, reason = parse_decimal_field(text, field) if type(text) is str else (None, "not text")
-            if reason is not None:
-                return "Audit trace rates are not valid rates."
-            rates.append(parsed)
-        if rates[0] < rates[1]:
-            return "Interest rate is below the market rate."
+        role, interest_rate, market_rate = (inputs.get(name) for name in ("borrower_role", "interest_rate", "market_rate"))
+        if not all(type(value) is str for value in (role, interest_rate, market_rate)):
+            return "Audit trace does not record a role and two rates."
+        # The lender only appears in the message; it decides nothing.
+        redone = RelatedPartyGuard().verify_loan_compliance("LENDER", role, interest_rate, market_rate)
+        if redone["verified"] is not True or canonical_json(redone["audit_trace"]) != canonical_json(trace):
+            return "Audit trace is not the one its inputs give."
+        if result.get("borrower_role") != redone["borrower_role"]:
+            return "Result does not match its audit trace."
         return None
 
     @staticmethod

@@ -1,4 +1,6 @@
 from typing import Any, Callable, ClassVar, Dict, Optional
+import time
+from datetime import date
 from decimal import Decimal
 from .audit import PREFLIGHT_COMPOSITE, build_trace
 from .diagnostics import TaxDiagnosticResult, TaxDiagnosticStatus
@@ -191,14 +193,17 @@ class TaxPreFlight:
     def audit_transaction_diagnostic(self, intent: Dict[str, Any]) -> TaxDiagnosticResult:
         """The pre-flight verdict as one composite TaxDiagnosticResult (#60).
 
-        Each check that runs is converted with its guard's to_diagnostic().
-        The status is the worst of theirs (BLOCKED, then UNVERIFIABLE, then
-        VERIFIED); an intent that runs no check is BLOCKED. Only when every
-        check that ran is VERIFIED with a resolving proof_ref is the result
-        VERIFIED: its audit_trace records the action, each check's
-        proof_ref and audit_trace, and checks_not_run, and its proof_ref is
-        the hash of that trace. So the proof covers what was checked and
-        what was not; it does not cover the checks in checks_not_run.
+        Each guard result is converted with its guard's to_diagnostic(); a
+        check that fails before its guard returns a result gets a BLOCKED
+        diagnostic. The status is the worst of theirs (BLOCKED, then
+        UNVERIFIABLE, then VERIFIED); an intent that runs no check is
+        BLOCKED. Only when every check that ran is VERIFIED with a resolving
+        proof_ref is the result VERIFIED: its audit_trace records the
+        action, each check's proof_ref and audit_trace (and, for capital
+        gains, the dates read and the term derived from them), and
+        checks_not_run, and its proof_ref is the hash of that trace. So the
+        proof covers what was checked and what was not; it does not cover
+        the checks in checks_not_run.
 
         developer_fields carries the report fields (action, checks_run,
         checks_not_run, blocks, advisories) and each check's diagnostic, as
@@ -312,12 +317,17 @@ class TaxPreFlight:
             for _, diagnostic in diagnostics
         )
         if admitted:
+            bound_facts = report.get("bound_facts", {})
+            checks = []
+            for name, diagnostic in diagnostics:
+                check = {"name": name, "proof_ref": diagnostic.proof_ref, "audit_trace": diagnostic.audit_trace}
+                if name in bound_facts:
+                    # Facts the pre-flight read itself before calling the guard.
+                    check["facts"] = bound_facts[name]
+                checks.append(check)
             trace = build_trace(PREFLIGHT_COMPOSITE, "ALLOWED", {
                 "action": report["action"],
-                "checks": [
-                    {"name": name, "proof_ref": diagnostic.proof_ref, "audit_trace": diagnostic.audit_trace}
-                    for name, diagnostic in diagnostics
-                ],
+                "checks": checks,
                 "checks_not_run": list(report["checks_not_run"]),
             })
             return TaxDiagnosticResult.verified(
@@ -339,12 +349,49 @@ class TaxPreFlight:
         )
 
     @staticmethod
+    def _bound_scope(result: TaxDiagnosticResult) -> Optional[Dict[str, Any]]:
+        """The action, checks_run and checks_not_run a composite result's
+        proof covers, or None unless it is an authoritative composite whose
+        bound checks' own proofs resolve.
+
+        These are read from the hashed audit_trace, not from the other
+        developer_fields, which the proof does not cover (CodeRabbit on
+        #105).
+        """
+        trace = result.audit_trace
+        if not result.is_authoritative or not issubclass(type(trace), dict):
+            return None
+        inputs = trace.get("inputs")
+        if trace.get("rule_id") != PREFLIGHT_COMPOSITE.rule_id or not issubclass(type(inputs), dict):
+            return None
+        checks, not_run = inputs.get("checks"), inputs.get("checks_not_run")
+        if not issubclass(type(checks), list) or not checks or not issubclass(type(not_run), list):
+            return None
+        names = []
+        for check in checks:
+            if not issubclass(type(check), dict) or type(check.get("name")) is not str:
+                return None
+            try:
+                # Construction refuses a proof_ref that does not resolve
+                # against the check's own trace.
+                TaxDiagnosticResult(
+                    TaxDiagnosticStatus.VERIFIED, "bound check",
+                    {"audit_trace": check.get("audit_trace")}, check.get("proof_ref"),
+                )
+            except ValueError:
+                return None
+            names.append(check["name"])
+        return {"action": inputs.get("action"), "checks_run": names, "checks_not_run": list(not_run)}
+
+    @staticmethod
     def report_view(result: TaxDiagnosticResult) -> Dict[str, Any]:
         """The audit_transaction() report dict for a composite result.
 
-        allowed is the result's authority bit: True only when it is VERIFIED
-        and its proof_ref resolves. The other fields are read from
-        developer_fields (a field that is not a list reads as []);
+        allowed is True only for an authoritative composite (VERIFIED, its
+        proof_ref resolves, and so does each bound check's); its action,
+        checks_run and checks_not_run are then read from the hashed trace,
+        and it has no blocks. Otherwise these fields are read from
+        developer_fields (a field that is not a list reads as []).
         advisories is present only when there are any.
         """
         fields = result.developer_fields
@@ -353,13 +400,18 @@ class TaxPreFlight:
             value = fields.get(name)
             return list(value) if issubclass(type(value), list) else []
 
-        report = {
-            "allowed": result.is_authoritative,
-            "action": fields.get("action"),
-            "blocks": listed("blocks"),
-            "checks_run": listed("checks_run"),
-            "checks_not_run": listed("checks_not_run"),
-        }
+        scope = TaxPreFlight._bound_scope(result)
+        if scope is not None:
+            report = {"allowed": True, "action": scope["action"], "blocks": [],
+                      "checks_run": scope["checks_run"], "checks_not_run": scope["checks_not_run"]}
+        else:
+            report = {
+                "allowed": False,
+                "action": fields.get("action"),
+                "blocks": listed("blocks"),
+                "checks_run": listed("checks_run"),
+                "checks_not_run": listed("checks_not_run"),
+            }
         advisories = listed("advisories")
         if advisories:
             report["advisories"] = advisories
@@ -549,8 +601,16 @@ class TaxPreFlight:
         )
         block = None
         if setoff.get("verified") is not True:
-            block = f"{setoff.get('error')} {setoff.get('fix', '')}"
+            # The error and the fix, when the guard gives them; otherwise
+            # the default refusal (CodeRabbit on #105).
+            parts = [setoff.get(key) for key in ("error", "fix")]
+            block = " ".join(part for part in parts if issubclass(type(part), str) and part) or None
         return self._admit(report, setoff, SpeculationGuard.to_diagnostic, "Trading set-off", block)
+
+    @staticmethod
+    def _iso_date(text: str) -> str:
+        """A date determine_term() has read ("%Y-%m-%d"), as ISO text."""
+        return date(*time.strptime(text, "%Y-%m-%d")[:3]).isoformat()
 
     def _check_capital_gains(self, intent: Dict[str, Any], report: Dict[str, Any]) -> TaxDiagnosticResult:
         dates = intent["dates"]
@@ -561,6 +621,14 @@ class TaxPreFlight:
             report["allowed"] = False
             report["blocks"].append(reason)
             return self._refused("Capital gains", reason)
+        # verify_tax_rate() sees the term, not the dates it came from, so
+        # the composite binds the dates read and the term derived from them
+        # (Devin, CodeAnt on #105).
+        report.setdefault("bound_facts", {})["capital_gains"] = {
+            "purchase_date": self._iso_date(dates["buy"]),
+            "sale_date": self._iso_date(dates["sell"]),
+            "term": term,
+        }
         rate_check = self.cg.verify_tax_rate(intent["asset_type"], term, intent["claimed_rate"])
         block = None
         if rate_check.get("verified") is not True:
@@ -680,15 +748,12 @@ class TaxPreFlight:
         if refusal is not None:
             report["allowed"] = False
             report["blocks"].append(refusal)
-            return diagnostic
-
-        # The claimed deduction matched the computed one exactly and carries
-        # a proof, so the payment is allowed; the required deduction is
-        # surfaced as advisory.
-        deduction = tds_check["deduction"]
-        if Decimal(deduction) > 0:
+        elif Decimal(tds_check["deduction"]) > 0:
+            # The claimed deduction matched the computed one exactly and
+            # carries a proof, so the payment is allowed; the required
+            # deduction is surfaced as advisory.
             report["advisories"] = report.get("advisories", [])
-            report["advisories"].append(f"TDS Required: Deduct {deduction} from payment.")
+            report["advisories"].append(f"TDS Required: Deduct {tds_check['deduction']} from payment.")
         return diagnostic
 
 class TaxVerifier:

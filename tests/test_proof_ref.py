@@ -1232,6 +1232,33 @@ def _with_value(intent, path, value):
     return changed
 
 
+# Inputs that raise inside a guard's own type checks, on main as well:
+# objects that only claim str through __class__ (cubic, CodeRabbit on #105).
+# Any other exception fails the sweep.
+_RAISES_ON_MAIN = {
+    ("capital_gains", ("asset_type",), "_Claims"): AttributeError,
+    ("capital_gains", ("claimed_rate",), "_Claims"): AttributeError,
+    ("capital_gains", ("claimed_rate",), "_LookAlike"): AttributeError,
+    ("economic_nexus", ("sales_data", "amount"), "_Claims"): TypeError,
+    ("expense_itc", ("expense_category",), "_Claims"): AttributeError,
+    ("expense_itc", ("expense_category",), "_LookAlike"): TypeError,
+    ("international_remittance", ("purpose",), "_Claims"): TypeError,
+    ("international_remittance", ("purpose",), "_LookAlike"): TypeError,
+    ("invoice_tds", ("claimed_deduction",), "_Claims"): TypeError,
+    ("invoice_tds", ("claimed_deduction",), "_LookAlike"): TypeError,
+    ("invoice_tds", ("service_type",), "_Claims"): AttributeError,
+    ("startup_valuation", ("claimed_shares",), "_Claims"): TypeError,
+    ("startup_valuation", ("claimed_shares",), "_LookAlike"): TypeError,
+    ("trader_setoff", ("loss_amount",), "_Claims"): TypeError,
+    ("trader_setoff", ("loss_head",), "_Claims"): AttributeError,
+    ("trader_setoff", ("loss_head",), "_LookAlike"): AttributeError,
+    ("trader_setoff", ("offset_head",), "_Claims"): AttributeError,
+    ("trader_setoff", ("offset_head",), "_LookAlike"): AttributeError,
+    ("worker_classification", ("worker_type",), "_Claims"): AttributeError,
+    ("worker_classification", ("worker_type",), "_LookAlike"): TypeError,
+}
+
+
 def _preflight_sweep_cases():
     for name, intent in _PREFLIGHT_BASELINES.items():
         for path, value in _intent_paths(intent):
@@ -1245,6 +1272,10 @@ class TestPreFlightCompositeSweep:
     refuses (or one that only claims its type, or a str subclass whose own
     methods lie), the report agrees with the composite and a VERIFIED
     composite always resolves."""
+
+    def test_every_allowed_exception_is_swept(self):
+        swept = {(name, path, type(variant).__name__) for name, path, variant in _preflight_sweep_cases()}
+        assert set(_RAISES_ON_MAIN) <= swept
 
     def test_every_check_has_a_baseline(self):
         names = {check["name"] for checks in TaxPreFlight._ACTION_CHECKS.values() for check in checks}
@@ -1261,10 +1292,12 @@ class TestPreFlightCompositeSweep:
     def test_report_agrees_with_a_composite_that_resolves(self, name, path, variant):
         preflight = TaxPreFlight()
         intent = _with_value(_PREFLIGHT_BASELINES[name], path, variant)
-        try:
-            result = preflight.audit_transaction_diagnostic(intent)
-        except (AttributeError, TypeError, ValueError):
-            return  # a guard refused the value by raising, as on main
+        expected = _RAISES_ON_MAIN.get((name, path, type(variant).__name__))
+        if expected is not None:
+            with pytest.raises(expected):
+                preflight.audit_transaction_diagnostic(intent)
+            return
+        result = preflight.audit_transaction_diagnostic(intent)
         report = TaxPreFlight.report_view(result)
         assert report["allowed"] is result.is_authoritative
         assert report["status"] == result.status.value

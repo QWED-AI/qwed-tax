@@ -370,6 +370,33 @@ class TestCanonicalJson:
         with pytest.raises(ValueError, match="more than 100000 values"):
             TaxDiagnosticResult.verified("ok", {}, evidence)
 
+    def test_mapping_entries_count_against_the_budget(self):
+        under = {f"k{i}": 0 for i in range(MAX_VALUES - 1)}
+        over = {f"k{i}": 0 for i in range(MAX_VALUES)}
+        assert canonical_json(under).startswith('{"k0":0')
+        with pytest.raises(ValueError, match="more than 100000 values"):
+            canonical_json(over)
+
+    def test_mapping_whose_items_never_end_is_refused_while_read(self):
+        # cubic on #103: every items() entry was read and stored before any
+        # budget was spent, so an endless mapping never returned.
+        class Endless(Mapping):
+            def __getitem__(self, key):
+                return 0
+
+            def __iter__(self):
+                count = 0
+                while True:
+                    yield f"k{count}"
+                    count += 1
+
+            def __len__(self):
+                return 1
+
+        value = {"x": Endless()}
+        with pytest.raises(ValueError, match="more than 100000 values"):
+            canonical_json(value)
+
     def test_native_booleans_are_still_written(self):
         assert canonical_json({"t": True, "f": False, "n": [True, False, None]}) == (
             '{"f":false,"n":[true,false,null],"t":true}'
@@ -1253,6 +1280,61 @@ class TestBuildTraceCopiesPlainValues:
             assert copied[0][0] is copied
         with pytest.raises(ValueError, match="nested more than"):
             trace_proof_ref(trace)
+
+    def test_deep_copy_never_stands_in_for_a_plain_copy(self):
+        # cubic on #103: the plain-copy memo was shared with the deep copies
+        # made past the depth bound, so a container met there first came back
+        # with its hooks run when it was met again higher up.
+        shared = [_CopyLie("a")]
+        deep = shared
+        for _ in range(MAX_DEPTH + 2):
+            deep = [deep]
+        recorded = build_trace(TDS_194J, "OK", {"deep": deep, "shallow": shared})["inputs"]
+        assert recorded["shallow"] == ["a"]
+        assert type(recorded["shallow"][0]) is str
+
+    def test_very_deep_input_is_kept_without_recursing(self):
+        value = []
+        for _ in range(5000):
+            value = [value]
+        trace = build_trace(TDS_194J, "OK", {"value": value})
+        with pytest.raises(ValueError, match="nested more than"):
+            trace_proof_ref(trace)
+
+    def test_keys_with_the_same_plain_text_are_kept_and_refused(self):
+        # CodeRabbit on #103: both keys became the same plain string, so one
+        # entry overwrote the other and the hasher could not see the
+        # duplicate.
+        class Key(str):
+            __hash__ = object.__hash__
+
+            def __eq__(self, other):
+                return self is other
+
+        facts = {Key("x"): 1, Key("x"): 2}
+        trace = build_trace(TDS_194J, "OK", {"facts": facts})
+        assert sorted(trace["inputs"]["facts"].values()) == [1, 2]
+        with pytest.raises(ValueError, match="duplicate object key"):
+            trace_proof_ref(trace)
+        unique = build_trace(TDS_194J, "OK", {"facts": {Key("x"): 1, Key("y"): 2}})["inputs"]["facts"]
+        assert unique == {"x": 1, "y": 2}
+        assert {type(name) for name in unique} == {str}
+
+    def test_ambiguous_classification_keeps_duplicate_fact_names(self):
+        # The AMBIGUOUS path records the caller's facts; it still returns its
+        # refusal rather than raising.
+        class Key(str):
+            __hash__ = object.__hash__
+
+            def __eq__(self, other):
+                return self is other
+
+        facts = {"provides_tools": True, "reimburses_expenses": False, "indefinite_relationship": False,
+                 Key("note"): "a", Key("note"): "b"}
+        res = ClassificationGuard().verify_classification_claim("W2", facts)
+        assert res["verified"] is False
+        recorded = res["audit_trace"]["inputs"]["facts"]
+        assert sorted(v for k, v in recorded.items() if str.__str__(k) == "note") == ["a", "b"]
 
     def test_inputs_whose_truth_test_lies_are_copied(self):
         # cubic on #103: inputs were tested for truth, so a non-empty dict

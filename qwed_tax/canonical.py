@@ -157,7 +157,11 @@ class _Budget:
 
     def spend(self) -> None:
         self.left -= 1
-        if self.left < 0:
+        self.ensure(0)
+
+    def ensure(self, needed: int) -> None:
+        """Refuse unless needed more values can still be written."""
+        if needed > self.left:
             raise ValueError(f"proof_ref payload holds more than {MAX_VALUES} values")
 
 
@@ -166,6 +170,10 @@ def _canonical_object(value: Mapping[Any, Any], depth: int, budget: _Budget) -> 
     entries = []
     names = set()
     for key, item in value.items():
+        # Each entry spends at least one value when written, so a mapping
+        # with more entries than the budget has left, or whose items()
+        # never ends, is refused while it is read (cubic on #103).
+        budget.ensure(len(entries) + 1)
         if not issubclass(type(key), str):
             raise ValueError(f"non-string object key not allowed in proof_ref payload: {key!r}")
         # The key's plain text is what is checked, sorted and written, so a

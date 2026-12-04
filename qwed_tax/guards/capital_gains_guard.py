@@ -21,7 +21,8 @@ class CapitalGainsGuard:
     def determine_term(self, purchase_date: str, sale_date: str, asset_type: str) -> str:
         """
         Calculates Holding Period in days and returns 'LTCG' or 'STCG'.
-        Raises ValueError on unparseable dates or unknown asset types.
+        Raises ValueError on unparseable dates, a sale before the purchase,
+        or unknown asset types.
         """
         try:
             d1 = datetime.strptime(purchase_date, "%Y-%m-%d")
@@ -31,6 +32,12 @@ class CapitalGainsGuard:
             raise ValueError(
                 f"Invalid date format. Expected YYYY-MM-DD, got '{purchase_date}' and '{sale_date}'."
             ) from exc
+        # A negative holding period is no holding period: it was read as
+        # STCG and could be verified (#105).
+        if days < 0:
+            raise ValueError(
+                f"Sale date {d2.date().isoformat()} is before purchase date {d1.date().isoformat()}."
+            )
 
         # Deterministic Thresholds (India FY 2024-25)
         # Source: Income Tax Act

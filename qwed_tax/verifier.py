@@ -1,6 +1,9 @@
 from typing import Any, Callable, ClassVar, Dict, Optional
+import time
+from datetime import date
 from decimal import Decimal
-from .diagnostics import TaxDiagnosticStatus
+from .audit import PREFLIGHT_COMPOSITE, build_trace
+from .diagnostics import TaxDiagnosticResult, TaxDiagnosticStatus, trace_inputs
 from .guards.speculation_guard import SpeculationGuard
 from .guards.capital_gains_guard import CapitalGainsGuard
 from .guards.related_party_guard import RelatedPartyGuard
@@ -10,6 +13,7 @@ from .guards.indirect_tax_guard import InputCreditGuard
 from .guards.tds_guard import TDSGuard
 from .guards.classification_guard import ClassificationGuard
 from .guards.nexus_guard import NexusGuard
+from .numeric import decimal_evidence
 from .jurisdictions.us.payroll_guard import PayrollGuard
 from .jurisdictions.india.guards.crypto_guard import CryptoTaxGuard
 from .jurisdictions.india.guards.investment_guard import InvestmentGuard
@@ -152,7 +156,9 @@ class TaxPreFlight:
         # Explicit dispatch tables for _ACTION_CHECKS, instead of getattr on
         # a name: only these methods can run. A handler or predicate name in
         # _ACTION_CHECKS that is missing here blocks the action.
-        self._handlers: Dict[str, Callable[[Dict[str, Any], Dict[str, Any]], None]] = {
+        # Each handler records its refusal in the report and returns its
+        # check's diagnostic.
+        self._handlers: Dict[str, Callable[[Dict[str, Any], Dict[str, Any]], TaxDiagnosticResult]] = {
             "_check_worker_classification": self._check_worker_classification,
             "_check_economic_nexus": self._check_economic_nexus,
             "_check_trader_setoff": self._check_trader_setoff,
@@ -176,12 +182,47 @@ class TaxPreFlight:
                       "remit_money" | "expense_claim" | "pay_invoice",
             ...
         }
+
+        Returns the report dict: allowed, action, blocks, checks_run,
+        checks_not_run and, when there are any, advisories; plus status,
+        proof_ref and is_authoritative. It is a view of
+        audit_transaction_diagnostic()'s result (#60), so allowed is True
+        exactly when that result is VERIFIED and its proof_ref resolves.
         """
-        if not isinstance(intent, dict) or not intent:
+        return self.report_view(self.audit_transaction_diagnostic(intent))
+
+    def audit_transaction_diagnostic(self, intent: Dict[str, Any]) -> TaxDiagnosticResult:
+        """The pre-flight verdict as one composite TaxDiagnosticResult (#60).
+
+        Each guard result is converted with its guard's to_diagnostic(); a
+        check that fails before its guard returns a result gets a BLOCKED
+        diagnostic. The status is the worst of theirs (BLOCKED, then
+        UNVERIFIABLE, then VERIFIED); an intent that runs no check is
+        BLOCKED. Only when every check that ran is VERIFIED with a resolving
+        proof_ref is the result VERIFIED: its audit_trace records the
+        action, each check's proof_ref and audit_trace (and, for capital
+        gains, the asset type and dates read and the term derived from
+        them), checks_not_run, and the advisories (the TDS deduction to
+        make), and its proof_ref is the hash of that trace. So the proof
+        covers what was checked and what was not; it does not cover the
+        checks in checks_not_run.
+
+        developer_fields carries the report fields (action, checks_run,
+        checks_not_run, blocks, advisories) and each check's diagnostic, as
+        to_dict(), under "checks".
+        """
+        report, diagnostics = self._run(intent)
+        return self._composite(report, diagnostics)
+
+    def _run(self, intent: Dict[str, Any]) -> tuple[Dict[str, Any], list[tuple[str, TaxDiagnosticResult]]]:
+        """The report fields and the (check name, diagnostic) of each check run."""
+        # The real type, so an object that only claims to be a dict
+        # through __class__ is refused instead of raising.
+        if not issubclass(type(intent), dict) or not dict.__len__(intent):
             return self._blocked_report(
                 "TaxPreFlight requires a non-empty intent payload with an explicit action.",
                 action=None,
-            )
+            ), []
 
         requested_action = intent.get("action")
         canonical_action = self._normalize_action(intent.get("action"))
@@ -190,13 +231,13 @@ class TaxPreFlight:
             return self._blocked_report(
                 f"TaxPreFlight requires a supported action. Supported actions: {supported_actions}.",
                 action=requested_action,
-            )
+            ), []
 
         dispatch_error = self._dispatch_error(canonical_action)
         if dispatch_error is not None:
             blocked = self._blocked_report(dispatch_error, action=canonical_action)
             blocked["checks_not_run"] = self._compute_checks_not_run(canonical_action, [])
-            return blocked
+            return blocked, []
 
         report = {
             "allowed": True,
@@ -213,14 +254,14 @@ class TaxPreFlight:
             report["checks_not_run"] = self._compute_checks_not_run(
                 canonical_action, []
             )
-            return report
+            return report, []
 
         unsupported = self._unsupported_reason(selected_checks, intent)
         if unsupported is not None:
             report["allowed"] = False
             report["blocks"].append(unsupported)
             report["checks_not_run"] = self._compute_checks_not_run(canonical_action, [])
-            return report
+            return report, []
 
         for check in selected_checks:
             missing_fields = self._missing_fields(intent, check["required"])
@@ -233,15 +274,204 @@ class TaxPreFlight:
                 report["checks_not_run"] = self._compute_checks_not_run(
                     canonical_action, report["checks_run"]
                 )
-                return report
+                return report, []
 
+        diagnostics = []
         for check in selected_checks:
             report["checks_run"].append(check["name"])
-            self._handlers[check["handler"]](intent, report)
+            diagnostics.append((check["name"], self._handlers[check["handler"]](intent, report)))
 
         report["checks_not_run"] = self._compute_checks_not_run(
             canonical_action, report["checks_run"]
         )
+        return report, diagnostics
+
+    # ---- composite result (#60) ----
+
+    _SEVERITY: ClassVar[dict[TaxDiagnosticStatus, int]] = {
+        TaxDiagnosticStatus.VERIFIED: 0,
+        TaxDiagnosticStatus.UNVERIFIABLE: 1,
+        TaxDiagnosticStatus.BLOCKED: 2,
+    }
+
+    def _composite(
+        self,
+        report: Dict[str, Any],
+        diagnostics: list[tuple[str, TaxDiagnosticResult]],
+    ) -> TaxDiagnosticResult:
+        """One TaxDiagnosticResult for the report and its checks' diagnostics."""
+        fields = {
+            "constraint_id": PREFLIGHT_COMPOSITE.rule_id,
+            "action": report["action"],
+            "checks_run": list(report["checks_run"]),
+            "checks_not_run": list(report["checks_not_run"]),
+            "blocks": list(report["blocks"]),
+            "advisories": list(report.get("advisories", [])),
+            "checks": {name: diagnostic.to_dict() for name, diagnostic in diagnostics},
+        }
+        if not diagnostics:
+            return TaxDiagnosticResult.blocked(
+                agent_message="Transaction blocked: the request is incomplete or unsupported.",
+                developer_fields=fields,
+            )
+        admitted = report["allowed"] is True and not report["blocks"] and all(
+            diagnostic.status is TaxDiagnosticStatus.VERIFIED and diagnostic.is_authoritative
+            for _, diagnostic in diagnostics
+        )
+        if admitted:
+            bound_facts = report.get("bound_facts", {})
+            checks = []
+            for name, diagnostic in diagnostics:
+                check = {"name": name, "proof_ref": diagnostic.proof_ref, "audit_trace": diagnostic.audit_trace}
+                if name in bound_facts:
+                    # Facts the pre-flight read itself before calling the guard.
+                    check["facts"] = bound_facts[name]
+                checks.append(check)
+            trace = build_trace(PREFLIGHT_COMPOSITE, "ALLOWED", {
+                "action": report["action"],
+                "checks": checks,
+                "checks_not_run": list(report["checks_not_run"]),
+                # Bound too, so a stored result cannot change the deduction
+                # it tells the caller to make (CodeRabbit on #105).
+                "advisories": list(report.get("advisories", [])),
+            })
+            return TaxDiagnosticResult.verified(
+                agent_message="Transaction pre-flight checks verified.",
+                developer_fields={**fields, "audit_trace": trace},
+                evidence=trace,
+            )
+        worst = max((diagnostic.status for _, diagnostic in diagnostics), key=self._SEVERITY.__getitem__)
+        if worst is TaxDiagnosticStatus.UNVERIFIABLE:
+            return TaxDiagnosticResult.unverifiable(
+                agent_message="Transaction blocked: a pre-flight check could not be verified.",
+                developer_fields=fields,
+            )
+        # BLOCKED, or (never expected) every check VERIFIED while a block
+        # was recorded: either way the transaction is refused.
+        return TaxDiagnosticResult.blocked(
+            agent_message="Transaction blocked: a pre-flight check failed.",
+            developer_fields=fields,
+        )
+
+    @classmethod
+    def _bound_scope(cls, result: TaxDiagnosticResult) -> Optional[Dict[str, Any]]:
+        """The action, checks_run, checks_not_run and advisories a composite
+        result's proof covers, or None unless it is an authoritative
+        composite whose bound checks' own proofs resolve and whose checks
+        are a run of its action's checks.
+
+        These are read from the hashed audit_trace, not from the other
+        developer_fields, which the proof does not cover (CodeRabbit on
+        #105). The trace must be a PREFLIGHT_COMPOSITE that ALLOWED the
+        action.
+        """
+        trace = cls._proven_trace(result)
+        inputs = trace.get("inputs") if trace is not None else None
+        if (
+            type(inputs) is not dict
+            or trace.get("rule_id") != PREFLIGHT_COMPOSITE.rule_id
+            or trace.get("outcome") != "ALLOWED"
+        ):
+            return None
+        names = cls._bound_check_names(inputs.get("checks"))
+        action, not_run, advisories = (inputs.get(key) for key in ("action", "checks_not_run", "advisories"))
+        if names is None or type(not_run) is not list:
+            return None
+        if type(advisories) is not list or not all(type(item) is str for item in advisories):
+            return None
+        # The checks must be ones the action runs, in its order, and
+        # checks_not_run what audit_transaction_diagnostic() lists for them,
+        # so a check bound under another action is refused (CodeRabbit on
+        # #105).
+        if type(action) is not str or action not in cls._ACTION_CHECKS:
+            return None
+        table = [check["name"] for check in cls._ACTION_CHECKS[action]]
+        if [name for name in table if name in names] != names or not_run != cls._compute_checks_not_run(action, names):
+            return None
+        return {"action": action, "checks_run": names, "checks_not_run": not_run, "advisories": advisories}
+
+    @staticmethod
+    def _proven_trace(result: TaxDiagnosticResult) -> Optional[Dict[str, Any]]:
+        """One copy of a VERIFIED result's audit_trace, checked against its
+        proof_ref, or None.
+
+        Constructing a VERIFIED result serializes the trace once, checks
+        proof_ref against that text and keeps the text parsed back, in
+        plain values nobody else holds. Everything the report reads comes
+        from this copy, so a trace changed after the check cannot change
+        what is read (CodeRabbit on #105).
+        """
+        if result.status is not TaxDiagnosticStatus.VERIFIED:
+            return None
+        try:
+            proven = TaxDiagnosticResult(
+                TaxDiagnosticStatus.VERIFIED, "bound composite",
+                {"audit_trace": result.audit_trace}, result.proof_ref,
+            )
+        except ValueError:
+            return None
+        return proven.audit_trace
+
+    @staticmethod
+    def _bound_check_names(checks: Any) -> Optional[list[str]]:
+        """The names of a composite's bound checks, or None unless there is
+        at least one and each check's proof_ref resolves against its own
+        trace. checks comes from a proven copy, so it holds plain values."""
+        if type(checks) is not list or not checks:
+            return None
+        names = []
+        for check in checks:
+            if type(check) is not dict or type(check.get("name")) is not str:
+                return None
+            try:
+                # Construction refuses a proof_ref that does not resolve
+                # against the check's own trace.
+                TaxDiagnosticResult(
+                    TaxDiagnosticStatus.VERIFIED, "bound check",
+                    {"audit_trace": check.get("audit_trace")}, check.get("proof_ref"),
+                )
+            except ValueError:
+                return None
+            names.append(check["name"])
+        return names
+
+    @classmethod
+    def report_view(cls, result: TaxDiagnosticResult) -> Dict[str, Any]:
+        """The audit_transaction() report dict for a composite result.
+
+        allowed is True only for an authoritative composite (VERIFIED, its
+        proof_ref resolves, so does each bound check's, and its checks are
+        a run of its action's checks); its action, checks_run,
+        checks_not_run and advisories are then read from the hashed trace,
+        and it has no blocks. Otherwise these fields are read from
+        developer_fields (a field that is not a list reads as []).
+        advisories is present only when there are any.
+        """
+        fields = result.developer_fields
+
+        def listed(name: str) -> list:
+            value = fields.get(name)
+            return list(value) if issubclass(type(value), list) else []
+
+        scope = cls._bound_scope(result)
+        if scope is not None:
+            report = {"allowed": True, "action": scope["action"], "blocks": [],
+                      "checks_run": scope["checks_run"], "checks_not_run": scope["checks_not_run"]}
+            advisories = scope["advisories"]
+        else:
+            report = {
+                "allowed": False,
+                "action": fields.get("action"),
+                "blocks": listed("blocks"),
+                "checks_run": listed("checks_run"),
+                "checks_not_run": listed("checks_not_run"),
+            }
+            advisories = listed("advisories")
+        if advisories:
+            report["advisories"] = advisories
+        report["status"] = result.status.value
+        report["proof_ref"] = result.proof_ref
+        report["is_authoritative"] = report["allowed"]
         return report
 
     # ---- extracted checks (each keeps complexity flat) ----
@@ -265,9 +495,13 @@ class TaxPreFlight:
         return None
 
     def _normalize_action(self, action: Any) -> str | None:
-        if not isinstance(action, str) or not action.strip():
+        # The real type and the plain text, as the guards read text (#103).
+        if not issubclass(type(action), str):
             return None
-        normalized = action.strip().lower().replace(" ", "_")
+        text = str.__str__(action).strip()
+        if not text:
+            return None
+        normalized = text.lower().replace(" ", "_")
         normalized = self._ACTION_ALIASES.get(normalized, normalized)
         return normalized if normalized in self._ACTION_CHECKS else None
 
@@ -324,10 +558,11 @@ class TaxPreFlight:
             f"Supported claim shapes: {'; '.join(options)}."
         )
 
-    def _compute_checks_not_run(self, action: str, run_names: list[str]) -> list[str]:
-        all_names = [c["name"] for c in self._ACTION_CHECKS[action]]
+    @classmethod
+    def _compute_checks_not_run(cls, action: str, run_names: list[str]) -> list[str]:
+        all_names = [c["name"] for c in cls._ACTION_CHECKS[action]]
         not_run = [name for name in all_names if name not in run_names]
-        not_run.extend(self._KNOWN_GAPS.get(action, []))
+        not_run.extend(cls._KNOWN_GAPS.get(action, []))
         return list(dict.fromkeys(not_run))
 
     def _missing_fields(self, payload: Dict[str, Any], fields: tuple[str, ...]) -> list[str]:
@@ -336,7 +571,7 @@ class TaxPreFlight:
     def _has_field(self, payload: Dict[str, Any], field_path: str) -> bool:
         current: Any = payload
         for part in field_path.split("."):
-            if not isinstance(current, dict) or part not in current:
+            if not issubclass(type(current), dict) or part not in current:
                 return False
             current = current[part]
         return current is not None and current != ""
@@ -374,67 +609,125 @@ class TaxPreFlight:
         # blocks (see _unsupported_reason).
         return self._round_kind(intent) is not None
 
-    def _check_worker_classification(self, intent: Dict[str, Any], report: Dict[str, Any]) -> None:
+    def _admit(
+        self,
+        report: Dict[str, Any],
+        result: Dict[str, Any],
+        to_diagnostic: Callable[[Dict[str, Any]], Any],
+        label: str,
+        block: Optional[str] = None,
+    ) -> TaxDiagnosticResult:
+        """Apply the admission rule to a guard result: record a refusal in
+        the report, and return the check's diagnostic."""
+        diagnostic, refusal = self._admission(result, to_diagnostic, label, block)
+        if refusal is not None:
+            report["allowed"] = False
+            report["blocks"].append(refusal)
+        return diagnostic
+
+    @staticmethod
+    def _refused(label: str, reason: str) -> TaxDiagnosticResult:
+        """A BLOCKED diagnostic for a check that gave no usable result."""
+        return TaxDiagnosticResult.blocked(
+            agent_message=f"{label} verification could not be completed.",
+            developer_fields={"constraint_id": "PREFLIGHT_CHECK_REFUSED", "error": reason},
+        )
+
+    def _check_worker_classification(self, intent: Dict[str, Any], report: Dict[str, Any]) -> TaxDiagnosticResult:
         class_check = self.classifier.verify_classification_claim(
             intent["worker_type"], intent["worker_facts"]
         )
-        if not class_check["verified"]:
-            report["allowed"] = False
-            report["blocks"].append(class_check["error"])
+        return self._admit(report, class_check, ClassificationGuard.to_diagnostic, "Worker classification")
 
-    def _check_economic_nexus(self, intent: Dict[str, Any], report: Dict[str, Any]) -> None:
+    def _check_economic_nexus(self, intent: Dict[str, Any], report: Dict[str, Any]) -> TaxDiagnosticResult:
         nexus_check = self.nexus.check_nexus_liability(
             intent["state"],
             intent["sales_data"]["amount"],
             intent["sales_data"]["transactions"],
             claimed_collects_tax=intent["claimed_collects_tax"],
         )
-        if not nexus_check["verified"]:
-            report["allowed"] = False
-            report["blocks"].append(nexus_check["error"])
+        return self._admit(report, nexus_check, NexusGuard.to_diagnostic, "Economic nexus")
 
-    def _check_trader_setoff(self, intent: Dict[str, Any], report: Dict[str, Any]) -> None:
+    def _check_trader_setoff(self, intent: Dict[str, Any], report: Dict[str, Any]) -> TaxDiagnosticResult:
         setoff = self.speculation.verify_setoff(
             intent["loss_head"],
             intent["loss_amount"],
             intent["offset_head"]
         )
-        if not setoff["verified"]:
-            report["allowed"] = False
-            report["blocks"].append(setoff["error"] + " " + setoff.get("fix", ""))
+        block = None
+        if setoff.get("verified") is not True:
+            # The error and the fix, when the guard gives them; otherwise
+            # the default refusal (CodeRabbit on #105).
+            parts = [setoff.get(key) for key in ("error", "fix")]
+            block = " ".join(part for part in parts if issubclass(type(part), str) and part) or None
+        return self._admit(report, setoff, SpeculationGuard.to_diagnostic, "Trading set-off", block)
 
-    def _check_capital_gains(self, intent: Dict[str, Any], report: Dict[str, Any]) -> None:
+    @staticmethod
+    def _iso_date(text: str) -> str:
+        """A date determine_term() has read ("%Y-%m-%d"), as ISO text."""
+        return date(*time.strptime(text, "%Y-%m-%d")[:3]).isoformat()
+
+    @staticmethod
+    def _plain(value: Any) -> Any:
+        """Text as its plain value, by its real type, so a str subclass's
+        own methods (strip, lower, len) cannot answer differently to the
+        calls that read it. Anything else is passed on for the guard to
+        refuse."""
+        return str.__str__(value) if issubclass(type(value), str) else value
+
+    def _check_capital_gains(self, intent: Dict[str, Any], report: Dict[str, Any]) -> TaxDiagnosticResult:
         dates = intent["dates"]
         try:
-            term = self.cg.determine_term(dates["buy"], dates["sell"], intent["asset_type"])
+            # Read once, as plain text, inside the try (as on main, so a read
+            # that raises ValueError is refused too). The dates bound below
+            # are the ones the term came from (Devin, cubic, CodeRabbit on
+            # #105), and the term and the rate check get one asset type,
+            # folded as determine_term() folds it, so "Equity" and "equity"
+            # give one proof (CodeRabbit on #105).
+            buy, sell, asset_type = (self._plain(value) for value in (dates["buy"], dates["sell"], intent["asset_type"]))
+            term = self.cg.determine_term(buy, sell, asset_type)
+            asset_type = asset_type.strip().lower()
+            facts = {
+                "asset_type": asset_type,
+                "purchase_date": self._iso_date(buy),
+                "sale_date": self._iso_date(sell),
+                "term": term,
+            }
         except ValueError as exc:
+            reason = f"Capital gains classification failed: {exc}"
             report["allowed"] = False
-            report["blocks"].append(f"Capital gains classification failed: {exc}")
-            return
-        rate_check = self.cg.verify_tax_rate(intent["asset_type"], term, intent["claimed_rate"])
-        if not rate_check["verified"]:
-            report["allowed"] = False
-            report["blocks"].append(rate_check.get("error", "Capital gains verification failed."))
+            report["blocks"].append(reason)
+            return self._refused("Capital gains", reason)
+        # verify_tax_rate() sees the term, not the dates it came from, so
+        # the composite binds the asset type and dates read and the term
+        # derived from them (Devin, CodeAnt on #105).
+        report.setdefault("bound_facts", {})["capital_gains"] = facts
+        rate_check = self.cg.verify_tax_rate(asset_type, term, intent["claimed_rate"])
+        block = None
+        if rate_check.get("verified") is not True:
+            block = rate_check.get("error", "Capital gains verification failed.")
+        return self._admit(report, rate_check, CapitalGainsGuard.to_diagnostic, "Capital gains", block)
 
-    def _check_corporate_loans(self, intent: Dict[str, Any], report: Dict[str, Any]) -> None:
+    def _check_corporate_loans(self, intent: Dict[str, Any], report: Dict[str, Any]) -> TaxDiagnosticResult:
         loan_check = self.related_party.verify_loan_compliance(
             intent["lender_type"],
             intent["borrower_role"],
             intent["interest_rate"],
             intent["market_rate"]
         )
-        if not loan_check["verified"]:
-            report["allowed"] = False
-            report["blocks"].append(loan_check["message"])
+        return self._admit(
+            report, loan_check, RelatedPartyGuard.to_diagnostic, "Related-party loan", loan_check.get("message")
+        )
 
-    def _check_startup_valuation(self, intent: Dict[str, Any], report: Dict[str, Any]) -> None:
+    def _check_startup_valuation(self, intent: Dict[str, Any], report: Dict[str, Any]) -> TaxDiagnosticResult:
         if not self._supports_startup_valuation(intent):
-            report["allowed"] = False
-            report["blocks"].append(
+            reason = (
                 'investment_round must be exactly "convertible_note": startup valuation is only '
                 "verified for convertible notes, so other rounds and spellings are blocked."
             )
-            return
+            report["allowed"] = False
+            report["blocks"].append(reason)
+            return self._refused("Conversion", reason)
         val_check = self.valuation.verify_conversion(
             intent["investment_amount"],
             intent["cap_price"],
@@ -445,80 +738,102 @@ class TaxPreFlight:
             claimed_price=intent.get("claimed_price"),
             claimed_shares=intent["claimed_shares"],
         )
-        refusal = self._admission_refusal(val_check, ValuationGuard.to_diagnostic, "Conversion")
-        if refusal is not None:
-            report["allowed"] = False
-            report["blocks"].append(refusal)
+        return self._admit(report, val_check, ValuationGuard.to_diagnostic, "Conversion")
 
-    def _check_international_remittance(self, intent: Dict[str, Any], report: Dict[str, Any]) -> None:
+    def _check_international_remittance(self, intent: Dict[str, Any], report: Dict[str, Any]) -> TaxDiagnosticResult:
         remit_check = self.remittance.verify_lrs_limit(
             intent["remittance_amount_usd"],
             intent["purpose"],
             intent["fy_usage"]
         )
-        if not remit_check["verified"]:
-            report["allowed"] = False
-            report["blocks"].append(remit_check["error"])
+        return self._admit(report, remit_check, RemittanceGuard.to_diagnostic, "Remittance")
 
-    def _check_expense_itc(self, intent: Dict[str, Any], report: Dict[str, Any]) -> None:
+    def _check_expense_itc(self, intent: Dict[str, Any], report: Dict[str, Any]) -> TaxDiagnosticResult:
         itc_check = self.indirect_tax.verify_itc_eligibility(
             intent["expense_category"],
             intent["amount"],
             intent["tax_paid"]
         )
-        if not itc_check["verified"]:
-            report["allowed"] = False
-            report["blocks"].append(itc_check["reason"])
+        return self._admit(
+            report, itc_check, InputCreditGuard.to_diagnostic, "Input tax credit", itc_check.get("reason")
+        )
 
-    @staticmethod
-    def _admission_refusal(
+    @classmethod
+    def _admission(
+        cls,
         result: Dict[str, Any],
         to_diagnostic: Callable[[Dict[str, Any]], Any],
         label: str,
-    ) -> Optional[str]:
-        """Why a guard result cannot admit the action, or None if it can.
+        block: Optional[str] = None,
+    ) -> tuple[TaxDiagnosticResult, Optional[str]]:
+        """A guard result's diagnostic, and why it cannot admit the action
+        (None if it can).
 
         Follows qwed-verification's admission rule (core/attestation.py,
         _admission_refusal): only a result that is VERIFIED, verified=True and
         has a proof bound to it is admitted. Computed-only, UNVERIFIABLE,
-        mismatched and proof-less results all block.
+        mismatched and proof-less results all block. block is the refusal
+        text for a result with verified other than True; by default its
+        "error". The diagnostic is BLOCKED whenever the result is refused
+        but to_diagnostic() gave VERIFIED, or raised.
         """
-        if result.get("verified") is not True:
-            return result.get("error") or f"{label} was not verified."
         try:
             diagnostic = to_diagnostic(result)
         except (ValueError, TypeError, KeyError, AttributeError):
             # A malformed result cannot carry a proof: refuse, never raise.
-            return f"{label} was not verified: no proof could be bound to the result."
-        if diagnostic.status is not TaxDiagnosticStatus.VERIFIED or not diagnostic.is_authoritative:
-            return f"{label} was not verified against a claim with a proof."
-        return None
+            diagnostic = None
+        if result.get("verified") is not True:
+            refusal = block or result.get("error") or f"{label} was not verified."
+        elif diagnostic is None:
+            refusal = f"{label} was not verified: no proof could be bound to the result."
+        elif diagnostic.status is not TaxDiagnosticStatus.VERIFIED or not diagnostic.is_authoritative:
+            refusal = f"{label} was not verified against a claim with a proof."
+        else:
+            refusal = None
+        if diagnostic is None or (refusal is not None and diagnostic.status is TaxDiagnosticStatus.VERIFIED):
+            diagnostic = cls._refused(label, refusal)
+        return diagnostic, refusal
+
+    @classmethod
+    def _admission_refusal(
+        cls,
+        result: Dict[str, Any],
+        to_diagnostic: Callable[[Dict[str, Any]], Any],
+        label: str,
+    ) -> Optional[str]:
+        """Why a guard result cannot admit the action, or None if it can
+        (see _admission)."""
+        return cls._admission(result, to_diagnostic, label)[1]
 
     @classmethod
     def _tds_admission_refusal(cls, tds_check: Dict[str, Any]) -> Optional[str]:
         """The admission rule applied to a TDS result."""
         return cls._admission_refusal(tds_check, TDSGuard.to_diagnostic, "TDS deduction")
 
-    def _check_invoice_tds(self, intent: Dict[str, Any], report: Dict[str, Any]) -> None:
+    def _check_invoice_tds(self, intent: Dict[str, Any], report: Dict[str, Any]) -> TaxDiagnosticResult:
         tds_check = self.withholding.calculate_deduction(
             intent["service_type"],
             intent["amount"],
             intent["ytd_payment"],
             claimed_deduction=intent["claimed_deduction"],
         )
-        refusal = self._tds_admission_refusal(tds_check)
+        diagnostic, refusal = self._admission(tds_check, TDSGuard.to_diagnostic, "TDS deduction")
         if refusal is not None:
             report["allowed"] = False
             report["blocks"].append(refusal)
-            return
-
-        # The claimed deduction matched the computed one exactly and carries
-        # a proof, so the payment is allowed; the required deduction is
-        # surfaced as advisory.
-        deduction = tds_check["deduction"]
-        if Decimal(deduction) > 0:
-            report["advisories"] = report.get("advisories", [])
-            report["advisories"].append(f"TDS Required: Deduct {deduction} from payment.")
+        else:
+            # The claimed deduction matched the computed one exactly and
+            # carries a proof, so the payment is allowed; the required
+            # deduction is surfaced as advisory. It is written from the
+            # proven trace in canonical form, so equal invoices ("50000",
+            # "5E+4") give the same advisory and the same composite proof
+            # (Devin, cubic on #105).
+            deduction = Decimal(trace_inputs(diagnostic.audit_trace)["deduction"])
+            if deduction > 0:
+                report.setdefault("advisories", []).append(
+                    f"TDS Required: Deduct {decimal_evidence(deduction)} from payment."
+                )
+        return diagnostic
 
 class TaxVerifier:
     """

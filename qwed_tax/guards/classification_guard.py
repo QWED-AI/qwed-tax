@@ -31,7 +31,7 @@ _REQUIRED_FACTS = ("provides_tools", "reimburses_expenses", "indefinite_relation
 
 
 def _canonical_claim(llm_claim: str) -> Optional[WorkerType]:
-    """Map a claim to a WorkerType via the closed alias table, or None."""
+    """Map a claim (plain text) to a WorkerType via the closed alias table, or None."""
     stripped = llm_claim.strip()
     if not _CLAIM_ALLOWED_CHARS.fullmatch(stripped):
         return None
@@ -84,11 +84,17 @@ class ClassificationGuard:
         return WorkerType.CONTRACTOR
 
     @staticmethod
-    def _invalid_facts(facts: Any) -> list:
-        """Return the required fact names that are missing or not bools."""
-        if not isinstance(facts, dict):
-            return list(_REQUIRED_FACTS)
-        return [name for name in _REQUIRED_FACTS if not isinstance(facts.get(name), bool)]
+    def _decision_facts(facts: Any) -> "tuple[Dict[str, Any], list]":
+        """The required facts, each read once, and the names of those that
+        are missing or not bools. The real types are checked, so an object
+        that only claims to be a dict or a bool through __class__ is refused
+        (#60: the facts are now recorded in the trace and hashed). They are
+        read from the dict's own storage, so a subclass's get() cannot
+        supply other values (cubic, CodeRabbit on #105)."""
+        if not issubclass(type(facts), dict):
+            return {}, list(_REQUIRED_FACTS)
+        read = {name: dict.get(facts, name) for name in _REQUIRED_FACTS}
+        return read, [name for name, value in read.items() if type(value) is not bool]
 
     def verify_classification_claim(self, llm_claim: str, facts: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -97,7 +103,7 @@ class ClassificationGuard:
         Fails closed (verified=False) when any required fact is missing or not
         a bool, or when the claim is not in the closed claim vocabulary.
         """
-        invalid_facts = self._invalid_facts(facts)
+        decision_facts, invalid_facts = self._decision_facts(facts)
         if invalid_facts:
             return {
                 "verified": False,
@@ -111,9 +117,9 @@ class ClassificationGuard:
             }
 
         derived_status = self.verify_worker_status(
-            facts["provides_tools"],  # If employer provides tools -> Behavioral Control often implied
-            facts["reimburses_expenses"],  # Financial Control
-            facts["indefinite_relationship"],  # Type of Relationship
+            decision_facts["provides_tools"],  # If employer provides tools -> Behavioral Control often implied
+            decision_facts["reimburses_expenses"],  # Financial Control
+            decision_facts["indefinite_relationship"],  # Type of Relationship
         )
 
         # Mixed signals — cannot conclusively classify
@@ -124,23 +130,28 @@ class ClassificationGuard:
                     "Ambiguous classification: facts contain mixed employee/contractor indicators. "
                     "Cannot deterministically classify — manual review required."
                 ),
+                # The facts decided on, not the caller's whole dict (cubic on #105).
                 "audit_trace": build_trace(
-                    IRS_COMMON_LAW, "AMBIGUOUS", {"facts": facts}
+                    IRS_COMMON_LAW, "AMBIGUOUS", {"facts": decision_facts}
                 ),
             }
 
-        # Type guard — non-string claims must fail closed
-        if not isinstance(llm_claim, str) or not llm_claim.strip():
+        # Type guard — non-string claims must fail closed. The claim is read
+        # once as its plain text, by its real type, and that text is both
+        # matched and recorded: a str subclass whose strip() lied was
+        # matched as one claim and recorded as another (CodeRabbit on #105).
+        claim = str.__str__(llm_claim) if issubclass(type(llm_claim), str) else None
+        if claim is None or not claim.strip():
             return {
                 "verified": False,
                 "error": "Invalid worker classification claim. Expected a non-empty string.",
                 "audit_trace": build_trace(
-                    IRS_COMMON_LAW, "INVALID_CLAIM", {"facts": facts}
+                    IRS_COMMON_LAW, "INVALID_CLAIM", {"facts": decision_facts}
                 ),
             }
 
         # Map the claim through the closed vocabulary; never guess from substrings.
-        claimed_status = _canonical_claim(llm_claim)
+        claimed_status = _canonical_claim(claim)
         if claimed_status is None:
             return {
                 "verified": False,
@@ -148,24 +159,33 @@ class ClassificationGuard:
                     "Unrecognized worker classification claim. Expected W2 / EMPLOYEE "
                     "or 1099 / 1099-NEC / CONTRACTOR / INDEPENDENT CONTRACTOR."
                 ),
+                # Like every other trace after the facts are read, it records
+                # them (Sentry, cubic on #105).
                 "audit_trace": build_trace(
-                    IRS_COMMON_LAW, "INVALID_CLAIM", {"derived": derived_status.value, "claimed": llm_claim}
+                    IRS_COMMON_LAW, "INVALID_CLAIM",
+                    {"derived": derived_status.value, "claimed": claim, "facts": decision_facts},
                 ),
             }
 
         if derived_status is not claimed_status:
             return {
                 "verified": False,
-                "error": f"Misclassification Risk: Facts indicate {derived_status.value}, but AI claimed {llm_claim}. This creates IRS liability.",
+                "error": f"Misclassification Risk: Facts indicate {derived_status.value}, but AI claimed {claim}. This creates IRS liability.",
+                # The claim as the vocabulary reads it, so "W-2", "w2" and
+                # "EMPLOYEE" give one proof (#105).
                 "audit_trace": build_trace(
-                    IRS_COMMON_LAW, "MISCLASSIFICATION", {"derived": derived_status.value, "claimed": llm_claim}
+                    IRS_COMMON_LAW, "MISCLASSIFICATION",
+                    {"derived": derived_status.value, "claimed": claimed_status.value, "facts": decision_facts},
                 ),
             }
 
         return {
             "verified": True,
+            # The facts the classification was derived from are recorded,
+            # so the proof covers them and not only the result (#60).
             "audit_trace": build_trace(
-                IRS_COMMON_LAW, "CLASSIFICATION_VERIFIED", {"derived": derived_status.value, "claimed": llm_claim}
+                IRS_COMMON_LAW, "CLASSIFICATION_VERIFIED",
+                {"derived": derived_status.value, "claimed": claimed_status.value, "facts": decision_facts},
             ),
         }
 

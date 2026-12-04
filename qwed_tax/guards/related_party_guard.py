@@ -17,6 +17,38 @@ from qwed_tax.numeric import decimal_evidence, decimal_text, parse_decimal_field
 # into a merely unknown one.
 _PROHIBITED_MARKERS = ("DIRECTOR", "PARTNER", "BOARD", "RELATIVE")
 
+
+# A trace with no canonical form: it cannot be read, let alone verified.
+_UNREADABLE = object()
+
+
+def _snapshot(audit_trace: Any) -> Any:
+    """audit_trace read back from its canonical JSON, or _UNREADABLE.
+
+    The converter takes this once, before it reads anything: the status,
+    the replay and the evidence all come from it, never from the caller's
+    object, so a dict subclass's own get() decides nothing (CodeRabbit on
+    #105).
+    """
+    try:
+        return json.loads(canonical_json(audit_trace))
+    except ValueError:
+        return _UNREADABLE
+
+
+def _outcome(trace: Any, audit_trace: Any) -> Optional[str]:
+    """The outcome the status is decided on, or None.
+
+    It is read from the snapshot. A trace with no canonical form cannot be
+    verified, but its outcome still says whether the guard could decide at
+    all, so it is read from the dict's own storage, never through a
+    subclass's get(). Only text is an outcome: a list or dict cannot be
+    tested against the outcome set (CodeRabbit on #105).
+    """
+    source = audit_trace if trace is _UNREADABLE else trace
+    outcome = dict.get(source, "outcome") if issubclass(type(source), dict) else None
+    return outcome if type(outcome) is str else None
+
 # Borrowers the guard can treat as outside Section 185 (closed vocabulary,
 # #66). Any other role is UNKNOWN_BORROWER_ROLE and fails closed: it is never
 # verified by default. A plain "subsidiary" is deliberately absent: Section
@@ -167,22 +199,18 @@ class RelatedPartyGuard:
     _UNVERIFIABLE_OUTCOMES: frozenset[str] = frozenset({"UNKNOWN_BORROWER_ROLE"})
 
     @staticmethod
-    def _verified_trace(result: Dict[str, Any], audit_trace: Any) -> "tuple[Optional[Dict[str, Any]], Optional[str]]":
+    def _verified_trace(result: Dict[str, Any], trace: Any) -> "tuple[Optional[Dict[str, Any]], Optional[str]]":
         """The trace a verified=True result can be VERIFIED on, or (None, reason).
 
-        A hand-edited dict must not pass. The trace is snapshotted once, as
-        its canonical JSON read back, and only that snapshot is checked and
-        returned, so a dict subclass's own methods decide nothing and cannot
-        change it afterwards (CodeRabbit on #105). verify_loan_compliance()
-        is run again on the role and rates it records: it must verify and
-        give exactly this trace, so a role outside the vocabulary, a rate
-        outside the guard's range or below the market rate is refused
-        (CodeRabbit, cubic, CodeAnt on #105). The result must repeat the
-        trace's role.
+        trace is the converter's snapshot (_snapshot), so a hand-edited or
+        self-editing dict decides nothing (CodeRabbit on #105).
+        verify_loan_compliance() is run again on the role and rates it
+        records: it must verify and give exactly this trace, so a role
+        outside the vocabulary, a rate outside the guard's range or below
+        the market rate is refused (CodeRabbit, cubic, CodeAnt on #105). The
+        result must repeat the trace's role.
         """
-        try:
-            trace = json.loads(canonical_json(audit_trace))
-        except ValueError:
+        if trace is _UNREADABLE:
             return None, "Audit trace has no canonical form."
         inputs = trace.get("inputs") if type(trace) is dict else None
         if trace_constraint_id(trace, "") != LOAN_COMPLIANT.rule_id or type(inputs) is not dict:
@@ -208,13 +236,10 @@ class RelatedPartyGuard:
         186 violation and an invalid rate are BLOCKED.
         """
         audit_trace = result.get("audit_trace")
-        outcome = audit_trace.get("outcome") if issubclass(type(audit_trace), dict) else None
-        if type(outcome) is not str:
-            # Only text is an outcome; a dict cannot be tested against the
-            # outcome set (CodeRabbit on #105).
-            outcome = None
+        trace = _snapshot(audit_trace)
+        outcome = _outcome(trace, audit_trace)
         fields = {
-            "constraint_id": trace_constraint_id(audit_trace, LOAN_SECTION_185.rule_id),
+            "constraint_id": trace_constraint_id(trace, LOAN_SECTION_185.rule_id),
             "audit_trace": audit_trace,
             "risk": result.get("risk"),
             "error": result.get("message"),
@@ -232,7 +257,7 @@ class RelatedPartyGuard:
                 developer_fields=fields,
             )
 
-        trace, failure = RelatedPartyGuard._verified_trace(result, audit_trace)
+        trace, failure = RelatedPartyGuard._verified_trace(result, trace)
         if failure is not None:
             return TaxDiagnosticResult.blocked(
                 agent_message="Related-party loan verification could not be completed.",

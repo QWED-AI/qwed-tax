@@ -25,6 +25,38 @@ def _count_text(count: int) -> str:
     return format(Decimal(count), "f")
 
 
+# A trace with no canonical form: it cannot be read, let alone verified.
+_UNREADABLE = object()
+
+
+def _snapshot(audit_trace: Any) -> Any:
+    """audit_trace read back from its canonical JSON, or _UNREADABLE.
+
+    The converter takes this once, before it reads anything: the status,
+    the replay and the evidence all come from it, never from the caller's
+    object, so a dict subclass's own get() decides nothing (CodeRabbit on
+    #105).
+    """
+    try:
+        return json.loads(canonical_json(audit_trace))
+    except ValueError:
+        return _UNREADABLE
+
+
+def _outcome(trace: Any, audit_trace: Any) -> Optional[str]:
+    """The outcome the status is decided on, or None.
+
+    It is read from the snapshot. A trace with no canonical form cannot be
+    verified, but its outcome still says whether the guard could decide at
+    all, so it is read from the dict's own storage, never through a
+    subclass's get(). Only text is an outcome: a list or dict cannot be
+    tested against the outcome set (CodeRabbit on #105).
+    """
+    source = audit_trace if trace is _UNREADABLE else trace
+    outcome = dict.get(source, "outcome") if issubclass(type(source), dict) else None
+    return outcome if type(outcome) is str else None
+
+
 def _refusal(outcome: str, error: str, inputs: Dict[str, Any], **extra: Any) -> Dict[str, Any]:
     """A failed check_nexus_liability() result with its audit trace."""
     return {
@@ -197,21 +229,17 @@ class NexusGuard:
     _UNVERIFIABLE_OUTCOMES: frozenset[str] = frozenset({"UNKNOWN_STATE", "COMPUTED_ONLY"})
 
     @staticmethod
-    def _verified_trace(result: Dict[str, Any], audit_trace: Any) -> "tuple[Optional[Dict[str, Any]], Optional[str]]":
+    def _verified_trace(result: Dict[str, Any], trace: Any) -> "tuple[Optional[Dict[str, Any]], Optional[str]]":
         """The trace a verified=True result can be VERIFIED on, or (None, reason).
 
-        A hand-edited dict must not pass. The trace is snapshotted once, as
-        its canonical JSON read back, and only that snapshot is checked and
-        returned, so a dict subclass's own methods decide nothing and cannot
-        change it afterwards (cubic, CodeRabbit on #105).
+        trace is the converter's snapshot (_snapshot), so a hand-edited or
+        self-editing dict decides nothing (cubic, CodeRabbit on #105).
         check_nexus_liability() is run again on the state, sales, count and
         claim it records: it must verify and give exactly this trace,
         thresholds and nexus included (CodeRabbit, cubic, CodeAnt on #105).
         The result must repeat the trace's nexus and claim.
         """
-        try:
-            trace = json.loads(canonical_json(audit_trace))
-        except ValueError:
+        if trace is _UNREADABLE:
             return None, "Audit trace has no canonical form."
         inputs = trace.get("inputs") if type(trace) is dict else None
         if trace_constraint_id(trace, "") != ECONOMIC_NEXUS.rule_id or type(inputs) is not dict:
@@ -244,13 +272,10 @@ class NexusGuard:
         invalid claim and a claim the computed nexus refutes are BLOCKED.
         """
         audit_trace = result.get("audit_trace")
-        outcome = audit_trace.get("outcome") if issubclass(type(audit_trace), dict) else None
-        if type(outcome) is not str:
-            # Only text is an outcome; a list cannot be tested against the
-            # outcome set (CodeRabbit on #105).
-            outcome = None
+        trace = _snapshot(audit_trace)
+        outcome = _outcome(trace, audit_trace)
         fields = {
-            "constraint_id": trace_constraint_id(audit_trace, ECONOMIC_NEXUS.rule_id),
+            "constraint_id": trace_constraint_id(trace, ECONOMIC_NEXUS.rule_id),
             "audit_trace": audit_trace,
             "error": result.get("error"),
             "has_nexus": result.get("has_nexus"),
@@ -268,7 +293,7 @@ class NexusGuard:
                 developer_fields=fields,
             )
 
-        trace, failure = NexusGuard._verified_trace(result, audit_trace)
+        trace, failure = NexusGuard._verified_trace(result, trace)
         if failure is not None:
             return TaxDiagnosticResult.blocked(
                 agent_message="Sales tax nexus verification could not be completed.",

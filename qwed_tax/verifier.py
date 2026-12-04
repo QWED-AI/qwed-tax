@@ -3,7 +3,7 @@ import time
 from datetime import date
 from decimal import Decimal
 from .audit import PREFLIGHT_COMPOSITE, build_trace
-from .diagnostics import TaxDiagnosticResult, TaxDiagnosticStatus
+from .diagnostics import TaxDiagnosticResult, TaxDiagnosticStatus, trace_inputs
 from .guards.speculation_guard import SpeculationGuard
 from .guards.capital_gains_guard import CapitalGainsGuard
 from .guards.related_party_guard import RelatedPartyGuard
@@ -13,6 +13,7 @@ from .guards.indirect_tax_guard import InputCreditGuard
 from .guards.tds_guard import TDSGuard
 from .guards.classification_guard import ClassificationGuard
 from .guards.nexus_guard import NexusGuard
+from .numeric import decimal_evidence
 from .jurisdictions.us.payroll_guard import PayrollGuard
 from .jurisdictions.india.guards.crypto_guard import CryptoTaxGuard
 from .jurisdictions.india.guards.investment_guard import InvestmentGuard
@@ -360,20 +361,66 @@ class TaxPreFlight:
 
         These are read from the hashed audit_trace, not from the other
         developer_fields, which the proof does not cover (CodeRabbit on
-        #105).
+        #105). The trace must be a PREFLIGHT_COMPOSITE that ALLOWED the
+        action.
         """
-        trace = result.audit_trace
-        if not result.is_authoritative or not issubclass(type(trace), dict):
+        trace = cls._proven_trace(result)
+        inputs = trace.get("inputs") if trace is not None else None
+        if (
+            type(inputs) is not dict
+            or trace.get("rule_id") != PREFLIGHT_COMPOSITE.rule_id
+            or trace.get("outcome") != "ALLOWED"
+        ):
             return None
-        inputs = trace.get("inputs")
-        if trace.get("rule_id") != PREFLIGHT_COMPOSITE.rule_id or not issubclass(type(inputs), dict):
+        names = cls._bound_check_names(inputs.get("checks"))
+        action, not_run, advisories = (inputs.get(key) for key in ("action", "checks_not_run", "advisories"))
+        if names is None or type(not_run) is not list:
             return None
-        checks, not_run = inputs.get("checks"), inputs.get("checks_not_run")
-        if not issubclass(type(checks), list) or not checks or not issubclass(type(not_run), list):
+        if type(advisories) is not list or not all(type(item) is str for item in advisories):
+            return None
+        # The checks must be ones the action runs, in its order, and
+        # checks_not_run what audit_transaction_diagnostic() lists for them,
+        # so a check bound under another action is refused (CodeRabbit on
+        # #105).
+        if type(action) is not str or action not in cls._ACTION_CHECKS:
+            return None
+        table = [check["name"] for check in cls._ACTION_CHECKS[action]]
+        if [name for name in table if name in names] != names or not_run != cls._compute_checks_not_run(action, names):
+            return None
+        return {"action": action, "checks_run": names, "checks_not_run": not_run, "advisories": advisories}
+
+    @staticmethod
+    def _proven_trace(result: TaxDiagnosticResult) -> Optional[Dict[str, Any]]:
+        """One copy of a VERIFIED result's audit_trace, checked against its
+        proof_ref, or None.
+
+        Constructing a VERIFIED result serializes the trace once, checks
+        proof_ref against that text and keeps the text parsed back, in
+        plain values nobody else holds. Everything the report reads comes
+        from this copy, so a trace changed after the check cannot change
+        what is read (CodeRabbit on #105).
+        """
+        if result.status is not TaxDiagnosticStatus.VERIFIED:
+            return None
+        try:
+            proven = TaxDiagnosticResult(
+                TaxDiagnosticStatus.VERIFIED, "bound composite",
+                {"audit_trace": result.audit_trace}, result.proof_ref,
+            )
+        except ValueError:
+            return None
+        return proven.audit_trace
+
+    @staticmethod
+    def _bound_check_names(checks: Any) -> Optional[list[str]]:
+        """The names of a composite's bound checks, or None unless there is
+        at least one and each check's proof_ref resolves against its own
+        trace. checks comes from a proven copy, so it holds plain values."""
+        if type(checks) is not list or not checks:
             return None
         names = []
         for check in checks:
-            if not issubclass(type(check), dict) or type(check.get("name")) is not str:
+            if type(check) is not dict or type(check.get("name")) is not str:
                 return None
             try:
                 # Construction refuses a proof_ref that does not resolve
@@ -385,19 +432,7 @@ class TaxPreFlight:
             except ValueError:
                 return None
             names.append(check["name"])
-        action, advisories = inputs.get("action"), inputs.get("advisories")
-        if not issubclass(type(advisories), list) or not all(type(item) is str for item in advisories):
-            return None
-        # The checks must be ones the action runs, in its order, and
-        # checks_not_run what audit_transaction_diagnostic() lists for them,
-        # so a check bound under another action is refused (CodeRabbit on
-        # #105).
-        if type(action) is not str or action not in cls._ACTION_CHECKS:
-            return None
-        table = [check["name"] for check in cls._ACTION_CHECKS[action]]
-        if [name for name in table if name in names] != names or list(not_run) != cls._compute_checks_not_run(action, names):
-            return None
-        return {"action": action, "checks_run": names, "checks_not_run": list(not_run), "advisories": list(advisories)}
+        return names
 
     @classmethod
     def report_view(cls, result: TaxDiagnosticResult) -> Dict[str, Any]:
@@ -633,10 +668,11 @@ class TaxPreFlight:
 
     def _check_capital_gains(self, intent: Dict[str, Any], report: Dict[str, Any]) -> TaxDiagnosticResult:
         dates = intent["dates"]
-        # Read once, so the dates bound below are the ones the term came
-        # from (Devin, cubic, CodeRabbit on #105).
-        buy, sell = dates["buy"], dates["sell"]
         try:
+            # Read once, so the dates bound below are the ones the term came
+            # from (Devin, cubic, CodeRabbit on #105), and inside the try, as
+            # on main, so a read that raises ValueError is refused too.
+            buy, sell = dates["buy"], dates["sell"]
             term = self.cg.determine_term(buy, sell, intent["asset_type"])
         except ValueError as exc:
             reason = f"Capital gains classification failed: {exc}"
@@ -770,12 +806,18 @@ class TaxPreFlight:
         if refusal is not None:
             report["allowed"] = False
             report["blocks"].append(refusal)
-        elif Decimal(tds_check["deduction"]) > 0:
+        else:
             # The claimed deduction matched the computed one exactly and
             # carries a proof, so the payment is allowed; the required
-            # deduction is surfaced as advisory.
-            report["advisories"] = report.get("advisories", [])
-            report["advisories"].append(f"TDS Required: Deduct {tds_check['deduction']} from payment.")
+            # deduction is surfaced as advisory. It is written from the
+            # proven trace in canonical form, so equal invoices ("50000",
+            # "5E+4") give the same advisory and the same composite proof
+            # (Devin, cubic on #105).
+            deduction = Decimal(trace_inputs(diagnostic.audit_trace)["deduction"])
+            if deduction > 0:
+                report.setdefault("advisories", []).append(
+                    f"TDS Required: Deduct {decimal_evidence(deduction)} from payment."
+                )
         return diagnostic
 
 class TaxVerifier:

@@ -147,6 +147,44 @@ def test_ambiguous_and_invalid_claim_traces_record_the_facts_decided_on(guard):
     assert invalid["audit_trace"]["inputs"]["facts"] == EMPLOYEE_FACTS
 
 
+class _SlyClaim(str):
+    """Stores "1099"; its own strip() says "W2"."""
+
+    def strip(self, chars=None):
+        return "W2"
+
+
+def test_claim_is_matched_and_recorded_as_its_plain_text(guard):
+    # CodeRabbit on #105: the claim was matched through its own strip()
+    # ("W2") and recorded as its stored text ("1099"), so a contractor
+    # claim was bound to an employee verdict.
+    sly = guard.verify_classification_claim(_SlyClaim("1099"), EMPLOYEE_FACTS)
+    plain = guard.verify_classification_claim("1099", EMPLOYEE_FACTS)
+    assert sly["verified"] is False
+    assert sly == plain
+    assert sly["audit_trace"]["outcome"] == "MISCLASSIFICATION"
+    assert sly["audit_trace"]["inputs"]["claimed"] == "1099"
+
+
+def test_claim_that_only_claims_text_is_invalid(guard):
+    class Claims:
+        @property
+        def __class__(self):
+            return str
+
+    res = guard.verify_classification_claim(Claims(), EMPLOYEE_FACTS)
+    assert res["verified"] is False
+    assert res["audit_trace"]["outcome"] == "INVALID_CLAIM"
+
+
+def test_unrecognized_claim_trace_records_the_facts(guard):
+    # Sentry, cubic on #105: only this trace left the facts out.
+    res = guard.verify_classification_claim("freelancer", dict(EMPLOYEE_FACTS, x=1))
+    assert res["verified"] is False
+    assert res["audit_trace"]["outcome"] == "INVALID_CLAIM"
+    assert res["audit_trace"]["inputs"] == {"derived": "W2", "claimed": "freelancer", "facts": EMPLOYEE_FACTS}
+
+
 def test_invalid_facts_names_the_bad_fields(guard):
     res = guard.verify_classification_claim("1099", {"provides_tools": False, "reimburses_expenses": "no"})
     assert res["audit_trace"]["inputs"]["invalid_facts"] == ["reimburses_expenses", "indefinite_relationship"]

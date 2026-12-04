@@ -107,7 +107,8 @@ class TDSGuard:
             "service_type": rule_key,
             "invoice_amount": decimal_evidence(inv_amt),
             "ytd_payment": decimal_evidence(ytd_amt),
-            "total_exposure": decimal_text(aggregate),
+            # Canonical, like the amounts it sums (Devin, cubic on #105).
+            "total_exposure": decimal_evidence(aggregate),
             "rate": decimal_evidence(rule["rate"]),
             "table": TDS_TABLE,
             "effective_from": TDS_TABLE_EFFECTIVE_FROM,

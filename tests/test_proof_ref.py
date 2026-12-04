@@ -1255,8 +1255,6 @@ _RAISES_ON_MAIN = {
     ("trader_setoff", ("loss_head",), "_LookAlike"): (AttributeError, "speculation_guard.py"),
     ("trader_setoff", ("offset_head",), "_Claims"): (AttributeError, "speculation_guard.py"),
     ("trader_setoff", ("offset_head",), "_LookAlike"): (AttributeError, "speculation_guard.py"),
-    ("worker_classification", ("worker_type",), "_Claims"): (AttributeError, "classification_guard.py"),
-    ("worker_classification", ("worker_type",), "_LookAlike"): (TypeError, "classification_guard.py"),
 }
 
 

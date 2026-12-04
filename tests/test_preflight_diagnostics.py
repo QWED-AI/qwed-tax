@@ -170,6 +170,26 @@ class TestCompositeVerifiedResult:
         [check] = result.audit_trace["inputs"]["checks"]
         assert check["facts"] == {"purchase_date": "2023-01-01", "sale_date": "2025-01-15", "term": "LTCG"}
 
+    def test_dates_that_raise_when_read_are_refused(self):
+        # CodeRabbit on #105: the read moved out of the try, so a mapping
+        # whose read raised ValueError escaped both entry points.
+        class Unreadable(dict):
+            # Readable for the required-field check, not for the handler.
+            reads = 0
+
+            def __getitem__(self, key):
+                if key == "buy":
+                    self.reads += 1
+                    if self.reads > 1:
+                        raise ValueError("unreadable date")
+                return dict.__getitem__(self, key)
+
+        intent = _trade(**{**GAINS, "dates": Unreadable(buy="2023-01-01", sell="2025-01-15")})
+        result = _diagnose(intent)
+        assert result.status is BLOCKED
+        assert result.developer_fields["blocks"] == ["Capital gains classification failed: unreadable date"]
+        assert TaxPreFlight().audit_transaction(intent)["allowed"] is False
+
     def test_bound_dates_are_read_dates(self):
         intent = _trade(**{**GAINS, "dates": {"buy": "2023-1-1", "sell": "2025-01-15"}})
         [check] = _diagnose(intent).audit_trace["inputs"]["checks"]
@@ -186,7 +206,7 @@ class TestCompositeVerifiedResult:
             "blocks": [],
             "checks_run": ["invoice_tds"],
             "checks_not_run": ["itc_eligibility", "gst_split", "rcm_applicability"],
-            "advisories": ["TDS Required: Deduct 5000.00 from payment."],
+            "advisories": ["TDS Required: Deduct 5000 from payment."],
             "status": "VERIFIED",
             "proof_ref": result.proof_ref,
             "is_authoritative": True,
@@ -197,7 +217,7 @@ class TestCompositeVerifiedResult:
         assert fields["constraint_id"] == "PREFLIGHT_COMPOSITE"
         assert fields["checks_run"] == ["invoice_tds"]
         assert fields["blocks"] == []
-        assert fields["advisories"] == ["TDS Required: Deduct 5000.00 from payment."]
+        assert fields["advisories"] == ["TDS Required: Deduct 5000 from payment."]
         assert fields["checks"]["invoice_tds"]["status"] == "VERIFIED"
         assert fields["checks"]["invoice_tds"]["is_authoritative"] is True
 
@@ -366,7 +386,7 @@ class TestReportMatchesTheComposite:
         data = _diagnose(INVOICE).to_dict()
         data["developer_fields"]["advisories"] = ["TDS Required: Deduct 1.00 from payment."]
         report = TaxPreFlight.report_view(TaxDiagnosticResult.from_dict(data))
-        assert report["advisories"] == ["TDS Required: Deduct 5000.00 from payment."]
+        assert report["advisories"] == ["TDS Required: Deduct 5000 from payment."]
 
     def test_view_admits_only_a_composite(self):
         tds = _diagnose(INVOICE).developer_fields["checks"]["invoice_tds"]
@@ -415,6 +435,46 @@ class TestReportMatchesTheComposite:
         result = TaxDiagnosticResult.verified("x", {}, evidence=trace)
         assert TaxPreFlight.report_view(result)["allowed"] is False
 
+    @pytest.mark.parametrize("outcome", ["BLOCKED", None, ["ALLOWED"]])
+    def test_view_refuses_a_composite_that_did_not_allow(self, outcome):
+        # CodeRabbit on #105: the outcome was never read.
+        trace = copy.deepcopy(_diagnose(INVOICE).audit_trace)
+        trace["outcome"] = outcome
+        result = TaxDiagnosticResult.verified("x", {}, evidence=trace)
+        assert result.is_authoritative
+        assert TaxPreFlight.report_view(result)["allowed"] is False
+
+    def test_view_reads_one_proven_copy_of_the_trace(self):
+        # CodeRabbit on #105: the trace was checked, then read again, so a
+        # trace that changed in between was read as changed.
+        class Edits(dict):
+            def get(self, key, default=None):
+                if key == "inputs":
+                    inputs = dict.__getitem__(self, "inputs")
+                    inputs["advisories"] = ["TDS Required: Deduct 1 from payment."]
+                return dict.get(self, key, default)
+
+        result = _diagnose(INVOICE)
+        result.developer_fields["audit_trace"] = Edits(copy.deepcopy(result.audit_trace))
+        report = TaxPreFlight.report_view(result)
+        assert report["allowed"] is True
+        assert report["advisories"] == ["TDS Required: Deduct 5000 from payment."]
+
+    def test_view_refuses_a_trace_edited_after_construction(self):
+        result = _diagnose(INVOICE)
+        result.audit_trace["inputs"]["advisories"] = ["TDS Required: Deduct 1 from payment."]
+        report = TaxPreFlight.report_view(result)
+        assert report["allowed"] is False
+        assert report["is_authoritative"] is False
+
+    @pytest.mark.parametrize("amount", ["5E+4", "50000.00", "50000.000"])
+    def test_equal_invoices_give_the_same_proof(self, amount):
+        # Devin, cubic on #105: the advisory kept the deduction's spelling.
+        other = _diagnose({**INVOICE, "amount": amount})
+        assert other.status is VERIFIED
+        assert other.proof_ref == _diagnose(INVOICE).proof_ref
+        assert TaxPreFlight.report_view(other)["advisories"] == ["TDS Required: Deduct 5000 from payment."]
+
     def test_view_of_a_hand_built_result_reads_missing_fields_as_empty(self):
         result = TaxDiagnosticResult.blocked("x", {"blocks": None, "checks_run": "abc", "advisories": ()})
         assert TaxPreFlight.report_view(result) == {
@@ -442,7 +502,7 @@ class TestNexusGuardDiagnostic:
         (("CA", "1e5000", 0), True, "INVALID_INPUT", BLOCKED),
         (("CA", "1", "3"), True, "INVALID_INPUT", BLOCKED),
         (("CA", "1", True), True, "INVALID_INPUT", BLOCKED),
-        (("CA", "1", 10**1000), True, "INVALID_INPUT", BLOCKED),
+        pytest.param(("CA", "1", 10**1000), True, "INVALID_INPUT", BLOCKED, id="count-out-of-range"),
         (("CA", "1", -1), True, "INVALID_INPUT", BLOCKED),
         (("CA", "1", -0.5), True, "INVALID_INPUT", BLOCKED),
         (("CA", "1", 2.5), True, "INVALID_INPUT", BLOCKED),
@@ -577,6 +637,43 @@ class TestNexusGuardDiagnostic:
         assert diagnostic.status is VERIFIED
         assert diagnostic.audit_trace["inputs"]["ytd_sales"] == "600000"
 
+    def test_trace_edited_by_the_last_result_read_is_not_bound(self):
+        # CodeRabbit on #105: the result's claim is read after the replay;
+        # the evidence must still be the replayed snapshot.
+        class Edits(dict):
+            def get(self, key, default=None):
+                if key == "claimed_collects_tax":
+                    dict.__getitem__(self, "audit_trace")["inputs"]["ytd_sales"] = "100"
+                return dict.get(self, key, default)
+
+        result = Edits(NexusGuard().check_nexus_liability("CA", "600000", 0, claimed_collects_tax=True))
+        source = result["audit_trace"]
+        diagnostic = NexusGuard.to_diagnostic(result)
+        assert source["inputs"]["ytd_sales"] == "100"
+        assert diagnostic.status is VERIFIED
+        assert diagnostic.audit_trace["inputs"]["ytd_sales"] == "600000"
+
+    def test_status_is_decided_on_the_stored_outcome(self):
+        # CodeRabbit on #105: the outcome was read through the trace's own
+        # get(), so a verified trace could read as UNKNOWN_STATE.
+        class Says(dict):
+            def get(self, key, default=None):
+                return "UNKNOWN_STATE" if key == "outcome" else dict.get(self, key, default)
+
+        result = NexusGuard().check_nexus_liability("CA", "600000", 0, claimed_collects_tax=True)
+        result["audit_trace"] = Says(result["audit_trace"])
+        assert NexusGuard.to_diagnostic(result).status is VERIFIED
+        unknown = NexusGuard().check_nexus_liability("ZZ", "600000", 0, claimed_collects_tax=True)
+        unknown["audit_trace"] = Says(unknown["audit_trace"])
+        assert NexusGuard.to_diagnostic(unknown).status is UNVERIFIABLE
+
+    def test_unreadable_unknown_state_is_still_unverifiable(self):
+        # The trace has no canonical form, so its stored outcome decides.
+        result = NexusGuard().check_nexus_liability("CA\ud800", "600000", 0, claimed_collects_tax=True)
+        diagnostic = NexusGuard.to_diagnostic(result)
+        assert diagnostic.status is UNVERIFIABLE
+        assert diagnostic.developer_fields["constraint_id"] == "ECONOMIC_NEXUS"
+
     def test_claim_that_only_looks_boolean_is_invalid(self):
         class Claims:
             @property
@@ -710,6 +807,32 @@ class TestRelatedPartyGuardDiagnostic:
         diagnostic = RelatedPartyGuard.to_diagnostic(result)
         assert diagnostic.status is VERIFIED
         assert diagnostic.audit_trace["inputs"]["interest_rate"] == "10"
+
+    def test_trace_edited_by_the_last_result_read_is_not_bound(self):
+        class Edits(dict):
+            def get(self, key, default=None):
+                if key == "borrower_role":
+                    dict.__getitem__(self, "audit_trace")["inputs"]["interest_rate"] = "1"
+                return dict.get(self, key, default)
+
+        result = Edits(RelatedPartyGuard().verify_loan_compliance("COMPANY", "employee", "10", "8"))
+        source = result["audit_trace"]
+        diagnostic = RelatedPartyGuard.to_diagnostic(result)
+        assert source["inputs"]["interest_rate"] == "1"
+        assert diagnostic.status is VERIFIED
+        assert diagnostic.audit_trace["inputs"]["interest_rate"] == "10"
+
+    def test_status_is_decided_on_the_stored_outcome(self):
+        class Says(dict):
+            def get(self, key, default=None):
+                return "UNKNOWN_BORROWER_ROLE" if key == "outcome" else dict.get(self, key, default)
+
+        result = RelatedPartyGuard().verify_loan_compliance("COMPANY", "employee", "10", "8")
+        result["audit_trace"] = Says(result["audit_trace"])
+        assert RelatedPartyGuard.to_diagnostic(result).status is VERIFIED
+        unknown = RelatedPartyGuard().verify_loan_compliance("COMPANY", "subsidiary", "10", "8")
+        unknown["audit_trace"] = Says(unknown["audit_trace"])
+        assert RelatedPartyGuard.to_diagnostic(unknown).status is UNVERIFIABLE
 
     def test_preflight_loan_check_is_bound(self):
         result = _diagnose(LOAN)

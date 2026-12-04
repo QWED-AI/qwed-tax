@@ -31,7 +31,7 @@ _REQUIRED_FACTS = ("provides_tools", "reimburses_expenses", "indefinite_relation
 
 
 def _canonical_claim(llm_claim: str) -> Optional[WorkerType]:
-    """Map a claim to a WorkerType via the closed alias table, or None."""
+    """Map a claim (plain text) to a WorkerType via the closed alias table, or None."""
     stripped = llm_claim.strip()
     if not _CLAIM_ALLOWED_CHARS.fullmatch(stripped):
         return None
@@ -136,8 +136,12 @@ class ClassificationGuard:
                 ),
             }
 
-        # Type guard — non-string claims must fail closed
-        if not isinstance(llm_claim, str) or not llm_claim.strip():
+        # Type guard — non-string claims must fail closed. The claim is read
+        # once as its plain text, by its real type, and that text is both
+        # matched and recorded: a str subclass whose strip() lied was
+        # matched as one claim and recorded as another (CodeRabbit on #105).
+        claim = str.__str__(llm_claim) if issubclass(type(llm_claim), str) else None
+        if claim is None or not claim.strip():
             return {
                 "verified": False,
                 "error": "Invalid worker classification claim. Expected a non-empty string.",
@@ -147,7 +151,7 @@ class ClassificationGuard:
             }
 
         # Map the claim through the closed vocabulary; never guess from substrings.
-        claimed_status = _canonical_claim(llm_claim)
+        claimed_status = _canonical_claim(claim)
         if claimed_status is None:
             return {
                 "verified": False,
@@ -155,18 +159,21 @@ class ClassificationGuard:
                     "Unrecognized worker classification claim. Expected W2 / EMPLOYEE "
                     "or 1099 / 1099-NEC / CONTRACTOR / INDEPENDENT CONTRACTOR."
                 ),
+                # Like every other trace after the facts are read, it records
+                # them (Sentry, cubic on #105).
                 "audit_trace": build_trace(
-                    IRS_COMMON_LAW, "INVALID_CLAIM", {"derived": derived_status.value, "claimed": llm_claim}
+                    IRS_COMMON_LAW, "INVALID_CLAIM",
+                    {"derived": derived_status.value, "claimed": claim, "facts": decision_facts},
                 ),
             }
 
         if derived_status is not claimed_status:
             return {
                 "verified": False,
-                "error": f"Misclassification Risk: Facts indicate {derived_status.value}, but AI claimed {llm_claim}. This creates IRS liability.",
+                "error": f"Misclassification Risk: Facts indicate {derived_status.value}, but AI claimed {claim}. This creates IRS liability.",
                 "audit_trace": build_trace(
                     IRS_COMMON_LAW, "MISCLASSIFICATION",
-                    {"derived": derived_status.value, "claimed": llm_claim, "facts": decision_facts},
+                    {"derived": derived_status.value, "claimed": claim, "facts": decision_facts},
                 ),
             }
 
@@ -176,7 +183,7 @@ class ClassificationGuard:
             # so the proof covers them and not only the result (#60).
             "audit_trace": build_trace(
                 IRS_COMMON_LAW, "CLASSIFICATION_VERIFIED",
-                {"derived": derived_status.value, "claimed": llm_claim, "facts": decision_facts},
+                {"derived": derived_status.value, "claimed": claim, "facts": decision_facts},
             ),
         }
 

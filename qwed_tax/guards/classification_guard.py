@@ -94,11 +94,6 @@ class ClassificationGuard:
         read = {name: facts.get(name) for name in _REQUIRED_FACTS}
         return read, [name for name, value in read.items() if type(value) is not bool]
 
-    @staticmethod
-    def _invalid_facts(facts: Any) -> list:
-        """Return the required fact names that are missing or not bools."""
-        return ClassificationGuard._decision_facts(facts)[1]
-
     def verify_classification_claim(self, llm_claim: str, facts: Dict[str, Any]) -> Dict[str, Any]:
         """
         Verifies if the LLM's classification matches the deterministic facts.

@@ -502,12 +502,16 @@ class TestTaxPreFlightAudit:
     def test_nexus_verifies_explicit_boolean_claim(self):
         guard = NexusGuard()
         result = guard.check_nexus_liability("CA", 900000, 0, claimed_collects_tax=True)
+        # #60 adds the audit trace; the other keys are unchanged.
+        trace = result.pop("audit_trace")
         assert result == {
             "verified": True,
             "has_nexus": True,
             "claimed_collects_tax": True,
             "error": None,
         }
+        assert trace["rule_id"] == "ECONOMIC_NEXUS"
+        assert trace["outcome"] == "NEXUS_COLLECTS"
 
     def test_nexus_rejects_mismatched_boolean_claim(self):
         guard = NexusGuard()

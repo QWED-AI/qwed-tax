@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **TaxPreFlight composite diagnostic (#60).** `TaxPreFlight.audit_transaction_diagnostic(intent)` returns the pre-flight verdict as one `TaxDiagnosticResult`. Each check that runs is converted with its guard's `to_diagnostic()`, and the status is the worst of theirs (BLOCKED, then UNVERIFIABLE, then VERIFIED). An intent that runs no check is BLOCKED. The result is VERIFIED only when every check that ran is VERIFIED with a resolving `proof_ref`. Its audit trace records the action, each check's `proof_ref` and audit trace, and `checks_not_run`, and its `proof_ref` is the hash of that trace. `developer_fields` carries the report fields and each check's diagnostic under `checks`.
+- **`NexusGuard.to_diagnostic()` and `RelatedPartyGuard.to_diagnostic()` (#60).** Both guards now attach an `audit_trace` to every result, under new rules `ECONOMIC_NEXUS`, `LOAN_SECTION_185`, `LOAN_SECTION_186` and `LOAN_COMPLIANT`. A matched nexus claim and a compliant loan are VERIFIED. A computed-only nexus result, a state with no threshold and an unrecognised borrower role are UNVERIFIABLE. Other refusals are BLOCKED.
+
+### Behaviour change
+- `TaxPreFlight.audit_transaction()` returns a view of the composite result. `allowed` is the result's authority bit, so a check is admitted only when its guard's `to_diagnostic()` gives VERIFIED with a resolving `proof_ref`, not on `verified=True` alone. The report keeps its keys and adds `status`, `proof_ref` and `is_authoritative`. A refused check with no error text is now reported as "<check> was not verified." instead of `None`.
+- `RelatedPartyGuard` reads `borrower_role` and `lender_type` as their plain text, and `NexusGuard` reads `state`, `transaction_count` and `claimed_collects_tax` by their real type and plain value. A `str` subclass whose own iterator hid "director" from the Section 185 scan, while its `strip()` returned `"EMPLOYEE"`, was verified as a compliant loan; it is now a Section 185 violation. Objects that only claim `str`, `int` or `bool` through `__class__` are refused instead of raising.
+- `TaxPreFlight` reads `action` as its plain text and checks the intent's real type, so an object that only claims to be a dict or a string is blocked instead of raising.
+
 ## [0.2.1] - 2026-10-10
 
 Security patch release. Upgrading is recommended for all users of `NexusGuard` (Python and npm) and `ClassificationGuard`. A security advisory will be published alongside this release.

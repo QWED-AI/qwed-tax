@@ -163,9 +163,36 @@ W4_EXEMPT_PUB505 = RuleRef(
 )
 
 
+# Sales tax (US)
+ECONOMIC_NEXUS = RuleRef(
+    "ECONOMIC_NEXUS",
+    "State economic nexus thresholds (South Dakota v. Wayfair, 2018)",
+    JURISDICTION_US,
+)
+
+
+# Related-party loans (Companies Act 2013)
+LOAN_SECTION_185 = RuleRef(
+    "LOAN_SECTION_185", "Companies Act 2013, Section 185 (Loans to directors)"
+)
+LOAN_SECTION_186 = RuleRef(
+    "LOAN_SECTION_186", "Companies Act 2013, Section 186(7) (Rate of interest on loans)"
+)
+LOAN_COMPLIANT = RuleRef(
+    "LOAN_COMPLIANT", "Companies Act 2013, Sections 185 and 186(7)"
+)
+
+
 # Valuation (no statute — convertible note/SAFE math)
 SAFE_CONVERSION = RuleRef(
     "SAFE_CONVERSION", "Convertible Note/SAFE Valuation", "GENERIC"
+)
+
+
+# TaxPreFlight's composite result (#60): no statute of its own, it binds
+# the proofs of the checks it ran.
+PREFLIGHT_COMPOSITE = RuleRef(
+    "PREFLIGHT_COMPOSITE", "QWED-Tax pre-flight (every check run is verified)", "GENERIC"
 )
 
 

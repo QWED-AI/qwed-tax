@@ -2,7 +2,20 @@ from decimal import Decimal
 import math
 from typing import Any, Dict, Optional, Union
 
-from qwed_tax.numeric import EXACT_DIGITS, decimal_text, parse_bounded_decimal_field
+from qwed_tax.audit import ECONOMIC_NEXUS, build_trace
+from qwed_tax.diagnostics import TaxDiagnosticResult, trace_constraint_id, trace_inputs
+from qwed_tax.numeric import EXACT_DIGITS, decimal_text, parse_bounded_decimal_field, safe_text
+
+
+def _refusal(outcome: str, error: str, inputs: Dict[str, Any], **extra: Any) -> Dict[str, Any]:
+    """A failed check_nexus_liability() result with its audit trace."""
+    return {
+        "verified": False,
+        **extra,
+        "error": error,
+        "audit_trace": build_trace(ECONOMIC_NEXUS, outcome, inputs),
+    }
+
 
 class NexusGuard:
     """
@@ -39,69 +52,39 @@ class NexusGuard:
         longer interpreted: free-form model output cannot be a verification
         substrate. Callers must provide ``claimed_collects_tax`` to obtain a
         verified result; otherwise this method returns a computed-only result.
+
+        Every result carries an ``audit_trace`` (#60); ``to_diagnostic()``
+        turns the result into a TaxDiagnosticResult.
         """
-        if not isinstance(state, str):
-            return {
-                "verified": False,
-                "error": "state must be a string.",
-            }
-        state_code = state.upper()
+        # The real type and the plain text, so a str subclass's own upper()
+        # cannot change which state is checked.
+        if not issubclass(type(state), str):
+            return _refusal("INVALID_INPUT", "state must be a string.", {"invalid_field": "state"})
+        state_code = str.__str__(state).upper()
         if state_code not in self.state_thresholds:
-            return {
-                "verified": False,
-                "error": f"State {state_code} not in configured nexus threshold table. Cannot verify nexus liability — block pending rule configuration.",
-            }
+            return _refusal(
+                "UNKNOWN_STATE",
+                f"State {state_code} not in configured nexus threshold table. Cannot verify nexus liability — block pending rule configuration.",
+                {"state": safe_text(state_code)},
+            )
 
         parsed_sales, sales_reason = parse_bounded_decimal_field(ytd_sales, "ytd_sales")
         if sales_reason is not None:
-            return {"verified": False, "error": sales_reason}
+            return _refusal("INVALID_INPUT", sales_reason, {"invalid_field": "ytd_sales"})
         if parsed_sales < 0:
-            return {
-                "verified": False,
-                "error": "ytd_sales must be a non-negative numeric value.",
-            }
-        # transaction_count must be a finite non-negative number — a
-        # negative count is a malformed fact, not "below threshold"
-        # (Sentry review on #65). Non-numeric values previously raised
-        # an unhandled TypeError at the threshold comparison.
-        if isinstance(transaction_count, bool) or not isinstance(transaction_count, (int, float)):
-            return {
-                "verified": False,
-                "error": "transaction_count must be a numeric value.",
-            }
-        # math.isfinite() raises OverflowError for an int too large for a
-        # float, and a huge int cannot be echoed as text (#69), so ints are
-        # bounded instead.
-        if isinstance(transaction_count, float) and not math.isfinite(transaction_count):
-            return {
-                "verified": False,
-                "error": "transaction_count must be a finite numeric value.",
-            }
-        if isinstance(transaction_count, int) and abs(transaction_count) >= 10 ** EXACT_DIGITS:
-            return {
-                "verified": False,
-                "error": "transaction_count is outside the supported numeric range.",
-            }
-        if transaction_count < 0:
-            return {
-                "verified": False,
-                "error": "transaction_count must be a non-negative numeric value.",
-            }
-        # A count of transactions is a whole number: 2.5 is a malformed fact,
-        # not a count below the threshold (#76). An integral float such as
-        # 200.0 is still a count.
-        if isinstance(transaction_count, float):
-            if not transaction_count.is_integer():
-                return {
-                    "verified": False,
-                    "error": "transaction_count must be a whole number.",
-                }
-            transaction_count = int(transaction_count)
+            return _refusal(
+                "INVALID_INPUT",
+                "ytd_sales must be a non-negative numeric value.",
+                {"invalid_field": "ytd_sales"},
+            )
+        count, count_reason = self._transaction_count(transaction_count)
+        if count_reason is not None:
+            return _refusal("INVALID_INPUT", count_reason, {"invalid_field": "transaction_count"})
         threshold = self.state_thresholds[state_code]
 
         # Check if threshold crossed
         amount_crossed = parsed_sales >= threshold["amount"]
-        tx_crossed = transaction_count >= threshold["transactions"] if threshold["transactions"] > 0 else False
+        tx_crossed = count >= threshold["transactions"] if threshold["transactions"] > 0 else False
 
         has_nexus = amount_crossed or tx_crossed
 
@@ -111,24 +94,41 @@ class NexusGuard:
                 f"YTD Sales ${decimal_text(parsed_sales)} >= ${decimal_text(threshold['amount'])}"
             )
         if tx_crossed:
-            reason.append(f"Transactions {transaction_count} >= {threshold['transactions']}")
+            reason.append(f"Transactions {count} >= {threshold['transactions']}")
+
+        # The decision's inputs, normalised. The count is recorded as text,
+        # since it can be larger than a JSON number holds exactly.
+        facts = {
+            "state": state_code,
+            "ytd_sales": decimal_text(parsed_sales),
+            "transaction_count": str(count),
+            "amount_threshold": decimal_text(threshold["amount"]),
+            "transaction_threshold": threshold["transactions"],
+            "has_nexus": has_nexus,
+        }
 
         if claimed_collects_tax is None:
-            return {
-                "verified": False,
-                "computed_only": True,
-                "has_nexus": has_nexus,
-                "error": "Computed nexus liability only. Provide claimed_collects_tax as a boolean for deterministic verification.",
-            }
+            return _refusal(
+                "COMPUTED_ONLY",
+                "Computed nexus liability only. Provide claimed_collects_tax as a boolean for deterministic verification.",
+                facts,
+                computed_only=True,
+                has_nexus=has_nexus,
+            )
 
-        if not isinstance(claimed_collects_tax, bool):
-            return {
-                "verified": False,
-                "has_nexus": has_nexus,
-                "error": "Invalid claimed_collects_tax. Expected a boolean true/false for deterministic verification.",
-            }
+        if type(claimed_collects_tax) is not bool:
+            return _refusal(
+                "INVALID_CLAIM",
+                "Invalid claimed_collects_tax. Expected a boolean true/false for deterministic verification.",
+                facts,
+                has_nexus=has_nexus,
+            )
 
         verified = claimed_collects_tax is has_nexus
+        if verified:
+            outcome = "NEXUS_COLLECTS" if has_nexus else "NO_NEXUS"
+        else:
+            outcome = "NEXUS_NOT_COLLECTED" if has_nexus else "COLLECTS_WITHOUT_NEXUS"
         return {
             "verified": verified,
             "has_nexus": has_nexus,
@@ -138,4 +138,111 @@ class NexusGuard:
                 if has_nexus
                 else f"Nexus claim mismatch: {state_code} is below its configured threshold, but tax collection was claimed."
             ),
+            "audit_trace": build_trace(
+                ECONOMIC_NEXUS, outcome, {**facts, "claimed_collects_tax": claimed_collects_tax}
+            ),
         }
+
+    @staticmethod
+    def _transaction_count(value: Any) -> tuple[Optional[int], Optional[str]]:
+        """The count as a plain int, or (None, reason).
+
+        The count must be a finite, non-negative whole number: a negative
+        count is a malformed fact, not "below threshold" (Sentry review on
+        #65), and 2.5 is not a count (#76); an integral float such as 200.0
+        is still one. The real type is checked and its plain value read, so
+        an int or float subclass's own methods decide nothing.
+        """
+        kind = type(value)
+        if kind is bool or not issubclass(kind, (int, float)):
+            return None, "transaction_count must be a numeric value."
+        if issubclass(kind, int):
+            count = int.__int__(value)
+            # A huge int cannot be echoed as text (#69), so ints are bounded.
+            if abs(count) >= 10 ** EXACT_DIGITS:
+                return None, "transaction_count is outside the supported numeric range."
+        else:
+            number = float.__float__(value)
+            if not math.isfinite(number):
+                return None, "transaction_count must be a finite numeric value."
+            if number < 0:
+                return None, "transaction_count must be a non-negative numeric value."
+            if not number.is_integer():
+                return None, "transaction_count must be a whole number."
+            count = int(number)
+        if count < 0:
+            return None, "transaction_count must be a non-negative numeric value."
+        return count, None
+
+    _UNVERIFIABLE_OUTCOMES: frozenset[str] = frozenset({"UNKNOWN_STATE", "COMPUTED_ONLY"})
+
+    @staticmethod
+    def _claim_failure(result: Dict[str, Any], audit_trace: Any) -> Optional[str]:
+        """Why a verified=True result cannot be VERIFIED, or None.
+
+        A hand-edited dict must not pass: the trace must name the nexus rule
+        and the verified outcome for its nexus, and the claim must equal the
+        computed nexus in both the trace and the result.
+        """
+        if trace_constraint_id(audit_trace, "") != ECONOMIC_NEXUS.rule_id:
+            return "Audit trace is missing or names another rule."
+        inputs = trace_inputs(audit_trace)
+        has_nexus = inputs.get("has_nexus")
+        claimed = inputs.get("claimed_collects_tax")
+        if type(has_nexus) is not bool or type(claimed) is not bool or has_nexus is not claimed:
+            return "Claimed tax collection does not match the computed nexus."
+        if audit_trace.get("outcome") != ("NEXUS_COLLECTS" if has_nexus else "NO_NEXUS"):
+            return "Audit trace outcome is not one a verified nexus claim can have."
+        if result.get("has_nexus") is not has_nexus or result.get("claimed_collects_tax") is not claimed:
+            return "Result does not match its audit trace."
+        return None
+
+    @staticmethod
+    def to_diagnostic(result: Dict[str, Any]) -> TaxDiagnosticResult:
+        """Convert a legacy check_nexus_liability() dict to TaxDiagnosticResult (#60).
+
+        VERIFIED (with proof_ref) only for a boolean claimed_collects_tax
+        that matches the computed nexus. A computed-only result, or a state
+        with no configured threshold, is UNVERIFIABLE. Invalid input, an
+        invalid claim and a claim the computed nexus refutes are BLOCKED.
+        """
+        audit_trace = result.get("audit_trace")
+        outcome = audit_trace.get("outcome") if issubclass(type(audit_trace), dict) else None
+        fields = {
+            "constraint_id": trace_constraint_id(audit_trace, ECONOMIC_NEXUS.rule_id),
+            "audit_trace": audit_trace,
+            "error": result.get("error"),
+            "has_nexus": result.get("has_nexus"),
+        }
+
+        if result.get("computed_only") or outcome in NexusGuard._UNVERIFIABLE_OUTCOMES:
+            return TaxDiagnosticResult.unverifiable(
+                agent_message="Sales tax nexus could not be verified from the inputs given.",
+                developer_fields=fields,
+            )
+
+        if result.get("verified") is not True:
+            return TaxDiagnosticResult.blocked(
+                agent_message="Sales tax nexus verification could not be completed.",
+                developer_fields=fields,
+            )
+
+        failure = NexusGuard._claim_failure(result, audit_trace)
+        if failure is not None:
+            return TaxDiagnosticResult.blocked(
+                agent_message="Sales tax nexus verification could not be completed.",
+                developer_fields={**fields, "error": failure},
+            )
+
+        return TaxDiagnosticResult.verified(
+            agent_message="Sales tax nexus claim verified.",
+            developer_fields={
+                "constraint_id": ECONOMIC_NEXUS.rule_id,
+                "statute": audit_trace.get("statute"),
+                "jurisdiction": audit_trace.get("jurisdiction"),
+                "audit_trace": audit_trace,
+                "has_nexus": result.get("has_nexus"),
+                "claimed_collects_tax": result.get("claimed_collects_tax"),
+            },
+            evidence=audit_trace,
+        )

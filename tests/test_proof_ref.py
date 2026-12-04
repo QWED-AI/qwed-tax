@@ -30,7 +30,9 @@ from qwed_tax.diagnostics import TaxDiagnosticResult, TaxDiagnosticStatus, compu
 from qwed_tax.guards.capital_gains_guard import CapitalGainsGuard
 from qwed_tax.guards.classification_guard import ClassificationGuard
 from qwed_tax.guards.indirect_tax_guard import InputCreditGuard
+from qwed_tax.guards.nexus_guard import NexusGuard
 from qwed_tax.guards.poem_guard import PoEMGuard
+from qwed_tax.guards.related_party_guard import RelatedPartyGuard
 from qwed_tax.guards.remittance_guard import RemittanceGuard
 from qwed_tax.guards.speculation_guard import SpeculationGuard
 from qwed_tax.guards.tds_guard import TDSGuard
@@ -1035,6 +1037,15 @@ _BASELINES = {
                     [Decimal("100000"), Decimal("30000")], {}),
     "interhead": (lambda: InterHeadAdjustmentGuard().verify_setoff, InterHeadAdjustmentGuard.to_diagnostic,
                   [TaxHead.HOUSE_PROPERTY, TaxHead.SALARY], {}),
+    # #60: both guards build a trace and convert now.
+    "nexus_by_amount": (lambda: NexusGuard().check_nexus_liability, NexusGuard.to_diagnostic,
+                        ["CA", "600000", 0], {"claimed_collects_tax": True}),
+    "nexus_by_count": (lambda: NexusGuard().check_nexus_liability, NexusGuard.to_diagnostic,
+                       ["NY", "1", 150], {"claimed_collects_tax": True}),
+    "nexus_none": (lambda: NexusGuard().check_nexus_liability, NexusGuard.to_diagnostic,
+                   ["IL", "1", 3.0], {"claimed_collects_tax": False}),
+    "related_party": (lambda: RelatedPartyGuard().verify_loan_compliance, RelatedPartyGuard.to_diagnostic,
+                      ["COMPANY", "wholly owned subsidiary", "10", "8"], {}),
 }
 
 
@@ -1042,16 +1053,34 @@ _BASELINES = {
 _SWEPT_ELSEWHERE = {
     # W4Form validates its fields; see TestGuardsRefuseTextWithoutACanonicalForm.
     "WithholdingGuard.verify_exempt_status",
+    # Return the composite (#60); see TestPreFlightCompositeSweep.
+    "TaxPreFlight.audit_transaction",
+    "TaxPreFlight.audit_transaction_diagnostic",
 }
 
 
 def _trace_building_methods():
-    """Public guard methods that build an audit trace, directly or through
-    another method of their class, found from the package source."""
+    """Public guard methods that build an audit trace, directly, through
+    another method of their class or through a function of their module,
+    found from the package source."""
     found = set()
     package = pathlib.Path(inspect.getfile(canonical_json)).parent  # qwed_tax/
     for module in sorted(package.rglob("*.py")):
         tree = ast.parse(module.read_text(encoding="utf-8"))
+        # Module functions that build a trace (#60: _refusal, _result).
+        helpers = {
+            fn.name: {call.func.id for call in ast.walk(fn)
+                      if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)}
+            for fn in tree.body if isinstance(fn, ast.FunctionDef)
+        }
+        builders = {"build_trace"}
+        grew = True
+        while grew:
+            grew = False
+            for name, names in helpers.items():
+                if name not in builders and names & builders:
+                    builders.add(name)
+                    grew = True
         for cls in (node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)):
             calls = {}
             for fn in (node for node in cls.body if isinstance(node, ast.FunctionDef)):
@@ -1063,7 +1092,7 @@ def _trace_building_methods():
                           and call.func.value.id in ("self", "cls", cls.name)):
                         names.add(call.func.attr)
                 calls[fn.name] = names
-            builds = {name for name, names in calls.items() if "build_trace" in names}
+            builds = {name for name, names in calls.items() if names & builders}
             grew = True
             while grew:
                 grew = False
@@ -1124,6 +1153,8 @@ class TestVerifiedResultsAlwaysConvert:
         swept = {getattr(method(), "__func__", method()).__qualname__ for method, _, _, _ in _BASELINES.values()}
         builders = _trace_building_methods()
         assert "GSTGuard.verify_gst_split" in builders
+        # Found through the module helper that builds its trace (#60).
+        assert "RelatedPartyGuard.verify_loan_compliance" in builders
         assert builders - swept - _SWEPT_ELSEWHERE == set()
 
     @pytest.mark.parametrize("name", sorted(_BASELINES))
@@ -1156,7 +1187,93 @@ _PLAIN_TEXT_CASES = [
     ("poem_domestic", ("kw", "company_name")),
     ("poem_domestic", ("kw", "key_management_location")),
     ("poem_foreign", ("kw", "key_management_location")),
+    ("nexus_by_amount", ("arg", 0)),
+    ("related_party", ("arg", 1)),
 ]
+
+
+# An intent per TaxPreFlight check that the composite admits (#60).
+_PREFLIGHT_BASELINES = {
+    "worker_classification": {"action": "hire", "worker_type": "W2", "worker_facts": dict(_FACTS)},
+    "economic_nexus": {"action": "economic_nexus", "state": "CA",
+                       "sales_data": {"amount": "600000", "transactions": 0}, "claimed_collects_tax": True},
+    "trader_setoff": {"action": "trade_tax", "loss_head": "f&o", "offset_head": "capital_gains",
+                      "loss_amount": "5000"},
+    "capital_gains": {"action": "trade_tax", "asset_type": "equity",
+                      "dates": {"buy": "2023-01-01", "sell": "2025-01-15"}, "claimed_rate": "12.5%"},
+    "corporate_loans": {"action": "corporate_action", "lender_type": "COMPANY", "borrower_role": "employee",
+                        "interest_rate": "10", "market_rate": "8"},
+    "startup_valuation": {"action": "corporate_action", "investment_round": "convertible_note",
+                          "investment_amount": "100000", "cap_price": "10", "discount": "0.2",
+                          "next_round_price": "5", "claimed_shares": "25000"},
+    "international_remittance": {"action": "remit_money", "remittance_amount_usd": "50000",
+                                 "purpose": "EDUCATION", "fy_usage": "100000"},
+    "expense_itc": {"action": "expense_claim", "expense_category": "OFFICE_SUPPLIES", "amount": "1000",
+                    "tax_paid": "180"},
+    "invoice_tds": {"action": "pay_invoice", "service_type": "PROFESSIONAL_FEES", "amount": "50000",
+                    "ytd_payment": "60000", "claimed_deduction": "5000"},
+}
+
+
+def _intent_paths(value, prefix=()):
+    """The path of every value in an intent, nested dicts included."""
+    for key, item in value.items():
+        yield prefix + (key,), item
+        if isinstance(item, dict):
+            yield from _intent_paths(item, prefix + (key,))
+
+
+def _with_value(intent, path, value):
+    changed = copy.deepcopy(intent)
+    target = changed
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    return changed
+
+
+def _preflight_sweep_cases():
+    for name, intent in _PREFLIGHT_BASELINES.items():
+        for path, value in _intent_paths(intent):
+            for variant in _unhashable_variants(value):
+                yield name, path, variant
+
+
+class TestPreFlightCompositeSweep:
+    """#60: TaxPreFlight's verdict is its composite TaxDiagnosticResult. For
+    every field of an admitted intent, swapped for an input the hasher
+    refuses (or one that only claims its type, or a str subclass whose own
+    methods lie), the report agrees with the composite and a VERIFIED
+    composite always resolves."""
+
+    def test_every_check_has_a_baseline(self):
+        names = {check["name"] for checks in TaxPreFlight._ACTION_CHECKS.values() for check in checks}
+        assert set(_PREFLIGHT_BASELINES) == names
+
+    @pytest.mark.parametrize("name", sorted(_PREFLIGHT_BASELINES))
+    def test_baseline_is_admitted(self, name):
+        result = TaxPreFlight().audit_transaction_diagnostic(copy.deepcopy(_PREFLIGHT_BASELINES[name]))
+        assert result.status is VERIFIED
+        assert result.developer_fields["checks_run"] == [name]
+        assert resolve_proof_ref(json.loads(json.dumps(result.to_dict())))
+
+    @pytest.mark.parametrize("name, path, variant", list(_preflight_sweep_cases()), ids=repr)
+    def test_report_agrees_with_a_composite_that_resolves(self, name, path, variant):
+        preflight = TaxPreFlight()
+        intent = _with_value(_PREFLIGHT_BASELINES[name], path, variant)
+        try:
+            result = preflight.audit_transaction_diagnostic(intent)
+        except (AttributeError, TypeError, ValueError):
+            return  # a guard refused the value by raising, as on main
+        report = TaxPreFlight.report_view(result)
+        assert report["allowed"] is result.is_authoritative
+        assert report["status"] == result.status.value
+        if result.status is VERIFIED:
+            assert result.is_authoritative
+            assert resolve_proof_ref(json.loads(json.dumps(result.to_dict())))
+        else:
+            assert report["allowed"] is False
+            assert report["proof_ref"] is None
 
 
 class TestStrSubclassInputsAreReadAsPlainText:

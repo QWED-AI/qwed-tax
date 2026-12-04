@@ -201,10 +201,11 @@ class TaxPreFlight:
         BLOCKED. Only when every check that ran is VERIFIED with a resolving
         proof_ref is the result VERIFIED: its audit_trace records the
         action, each check's proof_ref and audit_trace (and, for capital
-        gains, the dates read and the term derived from them), and
-        checks_not_run, and its proof_ref is the hash of that trace. So the
-        proof covers what was checked and what was not; it does not cover
-        the checks in checks_not_run.
+        gains, the asset type and dates read and the term derived from
+        them), checks_not_run, and the advisories (the TDS deduction to
+        make), and its proof_ref is the hash of that trace. So the proof
+        covers what was checked and what was not; it does not cover the
+        checks in checks_not_run.
 
         developer_fields carries the report fields (action, checks_run,
         checks_not_run, blocks, advisories) and each check's diagnostic, as
@@ -666,28 +667,41 @@ class TaxPreFlight:
         """A date determine_term() has read ("%Y-%m-%d"), as ISO text."""
         return date(*time.strptime(text, "%Y-%m-%d")[:3]).isoformat()
 
+    @staticmethod
+    def _plain(value: Any) -> Any:
+        """Text as its plain value, by its real type, so a str subclass's
+        own methods (strip, lower, len) cannot answer differently to the
+        calls that read it. Anything else is passed on for the guard to
+        refuse."""
+        return str.__str__(value) if issubclass(type(value), str) else value
+
     def _check_capital_gains(self, intent: Dict[str, Any], report: Dict[str, Any]) -> TaxDiagnosticResult:
         dates = intent["dates"]
         try:
-            # Read once, so the dates bound below are the ones the term came
-            # from (Devin, cubic, CodeRabbit on #105), and inside the try, as
-            # on main, so a read that raises ValueError is refused too. The
-            # asset type too: the term and the rate check get the same one.
-            buy, sell, asset_type = dates["buy"], dates["sell"], intent["asset_type"]
+            # Read once, as plain text, inside the try (as on main, so a read
+            # that raises ValueError is refused too). The dates bound below
+            # are the ones the term came from (Devin, cubic, CodeRabbit on
+            # #105), and the term and the rate check get one asset type,
+            # folded as determine_term() folds it, so "Equity" and "equity"
+            # give one proof (CodeRabbit on #105).
+            buy, sell, asset_type = (self._plain(value) for value in (dates["buy"], dates["sell"], intent["asset_type"]))
             term = self.cg.determine_term(buy, sell, asset_type)
+            asset_type = asset_type.strip().lower()
+            facts = {
+                "asset_type": asset_type,
+                "purchase_date": self._iso_date(buy),
+                "sale_date": self._iso_date(sell),
+                "term": term,
+            }
         except ValueError as exc:
             reason = f"Capital gains classification failed: {exc}"
             report["allowed"] = False
             report["blocks"].append(reason)
             return self._refused("Capital gains", reason)
         # verify_tax_rate() sees the term, not the dates it came from, so
-        # the composite binds the dates read and the term derived from them
-        # (Devin, CodeAnt on #105).
-        report.setdefault("bound_facts", {})["capital_gains"] = {
-            "purchase_date": self._iso_date(buy),
-            "sale_date": self._iso_date(sell),
-            "term": term,
-        }
+        # the composite binds the asset type and dates read and the term
+        # derived from them (Devin, CodeAnt on #105).
+        report.setdefault("bound_facts", {})["capital_gains"] = facts
         rate_check = self.cg.verify_tax_rate(asset_type, term, intent["claimed_rate"])
         block = None
         if rate_check.get("verified") is not True:

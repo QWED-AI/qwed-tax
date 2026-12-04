@@ -171,9 +171,11 @@ class ClassificationGuard:
             return {
                 "verified": False,
                 "error": f"Misclassification Risk: Facts indicate {derived_status.value}, but AI claimed {claim}. This creates IRS liability.",
+                # The claim as the vocabulary reads it, so "W-2", "w2" and
+                # "EMPLOYEE" give one proof (#105).
                 "audit_trace": build_trace(
                     IRS_COMMON_LAW, "MISCLASSIFICATION",
-                    {"derived": derived_status.value, "claimed": claim, "facts": decision_facts},
+                    {"derived": derived_status.value, "claimed": claimed_status.value, "facts": decision_facts},
                 ),
             }
 
@@ -183,7 +185,7 @@ class ClassificationGuard:
             # so the proof covers them and not only the result (#60).
             "audit_trace": build_trace(
                 IRS_COMMON_LAW, "CLASSIFICATION_VERIFIED",
-                {"derived": derived_status.value, "claimed": claim, "facts": decision_facts},
+                {"derived": derived_status.value, "claimed": claimed_status.value, "facts": decision_facts},
             ),
         }
 

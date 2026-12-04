@@ -164,6 +164,10 @@ class RelatedPartyGuard:
             parsed, reason = parse_decimal_field(raw, field)
             if reason is None and not within_exact_range(parsed):
                 reason = f"{field} is outside the supported numeric range."
+            if reason is None and parsed < 0:
+                # A negative rate is not a rate a loan can be benchmarked on;
+                # -5% against -10% was verified as compliant (#105).
+                reason = f"{field} must not be negative."
             if reason is not None:
                 return _result(
                     False, LOAN_SECTION_186, "INVALID_RATE_INPUT",

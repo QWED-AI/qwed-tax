@@ -166,6 +166,26 @@ def test_claim_is_matched_and_recorded_as_its_plain_text(guard):
     assert sly["audit_trace"]["inputs"]["claimed"] == "1099"
 
 
+@pytest.mark.parametrize("facts, claims", [
+    (EMPLOYEE_FACTS, ["W2", "w2", "W-2", "W 2", " W2 ", "w_2", "EMPLOYEE", "employee", "Employee"]),
+    (CONTRACTOR_FACTS, ["1099", "1099-NEC", "1099 nec", "CONTRACTOR", "contractor", "Independent Contractor"]),
+])
+def test_equal_claims_give_the_same_proof(guard, facts, claims):
+    # Gap check on #105: the trace recorded the claim as written, so seven
+    # spellings of W2 gave seven proofs. It records the claim the
+    # vocabulary reads.
+    refs = {ClassificationGuard.to_diagnostic(guard.verify_classification_claim(c, facts)).proof_ref for c in claims}
+    assert len(refs) == 1
+    assert None not in refs
+
+
+def test_mismatched_claims_record_the_claim_read(guard):
+    res = guard.verify_classification_claim("independent contractor", EMPLOYEE_FACTS)
+    assert res["audit_trace"]["outcome"] == "MISCLASSIFICATION"
+    assert res["audit_trace"]["inputs"]["claimed"] == "1099"
+    assert "independent contractor" in res["error"]
+
+
 def test_claim_that_only_claims_text_is_invalid(guard):
     class Claims:
         @property

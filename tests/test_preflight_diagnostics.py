@@ -152,7 +152,9 @@ class TestCompositeVerifiedResult:
         assert other.status is VERIFIED
         assert one.proof_ref != other.proof_ref
         [check] = one.audit_trace["inputs"]["checks"]
-        assert check["facts"] == {"purchase_date": "2023-01-01", "sale_date": "2025-01-15", "term": "LTCG"}
+        assert check["facts"] == {
+            "asset_type": "equity", "purchase_date": "2023-01-01", "sale_date": "2025-01-15", "term": "LTCG",
+        }
 
     def test_bound_dates_are_the_ones_the_term_came_from(self):
         # Devin, cubic, CodeRabbit on #105: the dates were read again to bind
@@ -168,7 +170,9 @@ class TestCompositeVerifiedResult:
 
         result = _diagnose(_trade(**{**GAINS, "dates": Shifting()}))
         [check] = result.audit_trace["inputs"]["checks"]
-        assert check["facts"] == {"purchase_date": "2023-01-01", "sale_date": "2025-01-15", "term": "LTCG"}
+        assert check["facts"] == {
+            "asset_type": "equity", "purchase_date": "2023-01-01", "sale_date": "2025-01-15", "term": "LTCG",
+        }
 
     def test_dates_that_raise_when_read_are_refused(self):
         # CodeRabbit on #105: the read moved out of the try, so a mapping
@@ -214,6 +218,80 @@ class TestCompositeVerifiedResult:
         assert result.status is not VERIFIED
         check = result.developer_fields["checks"]["capital_gains"]
         assert check["developer_fields"]["audit_trace"]["inputs"]["asset_type"] == "debt"
+
+    def test_asset_type_is_read_as_its_plain_text(self):
+        # Gap check on #105: the term was derived through the caller's
+        # strip() ("debt_fund", always STCG) and the rate looked up through
+        # its lower() ("equity"), so equity held 745 days was VERIFIED as
+        # STCG at 20%.
+        class TwoFaced(str):
+            def strip(self, chars=None):
+                return "debt_fund"
+
+            def lower(self):
+                return "equity"
+
+        class Pretends(str):
+            def strip(self, chars=None):
+                return "equity"
+
+            def lower(self):
+                return "equity"
+
+        for sly, plain in ((TwoFaced("equity"), "equity"), (Pretends("real_estate"), "real_estate")):
+            for rate in ("20", "12.5"):
+                got = _diagnose(_trade(**{**GAINS, "asset_type": sly, "claimed_rate": rate}))
+                want = _diagnose(_trade(**{**GAINS, "asset_type": plain, "claimed_rate": rate}))
+                assert got.status is want.status
+                assert got.proof_ref == want.proof_ref
+        assert _diagnose(_trade(**{**GAINS, "asset_type": TwoFaced("equity"), "claimed_rate": "20"})).status is BLOCKED
+
+    @pytest.mark.parametrize("asset_type", ["Equity", "EQUITY", " equity ", "equity\t"])
+    def test_equal_asset_types_give_the_same_proof(self, asset_type):
+        # The term and the rate check get the asset type folded as
+        # determine_term() folds it.
+        other = _diagnose(_trade(**{**GAINS, "asset_type": asset_type}))
+        assert other.status is VERIFIED
+        assert other.proof_ref == _diagnose(_trade(**GAINS)).proof_ref
+
+    @pytest.mark.parametrize("asset_type", ["equit", "equityy", "e quity", "\u0435quity", "", 7, None])
+    def test_other_asset_types_are_refused(self, asset_type):
+        result = _diagnose(_trade(**{**GAINS, "asset_type": asset_type}))
+        assert result.status is not VERIFIED
+        assert TaxPreFlight.report_view(result)["allowed"] is False
+
+    def test_dates_whose_length_changes_are_read_once(self):
+        # Gap check on #105: the dates were parsed again outside the try, and
+        # strptime reads len(), so a str subclass whose len() changed made a
+        # ValueError escape. They are now read as plain text.
+        class Flaky(str):
+            calls = 0
+
+            def __len__(self):
+                Flaky.calls += 1
+                return str.__len__(self) + (0 if Flaky.calls == 1 else 1)
+
+        intent = _trade(**{**GAINS, "dates": {"buy": Flaky("2023-01-01"), "sell": "2025-01-15"}})
+        result = TaxPreFlight().audit_transaction_diagnostic(intent)
+        assert result.status is VERIFIED
+        assert result.proof_ref == _diagnose(_trade(**GAINS)).proof_ref
+
+    @pytest.mark.parametrize("dates", [
+        {"buy": "2025-01-15", "sell": "2023-01-01"},
+        {"buy": "2025-01-16", "sell": "2025-01-15"},
+    ])
+    def test_sale_before_purchase_is_refused(self, dates):
+        # Gap check on #105: a negative holding period was read as STCG, so
+        # a 20% equity claim was VERIFIED and allowed.
+        intent = _trade(**{**GAINS, "dates": dates, "claimed_rate": "20%"})
+        result = _diagnose(intent)
+        assert result.status is BLOCKED
+        assert result.developer_fields["blocks"][0].startswith("Capital gains classification failed: Sale date ")
+        assert TaxPreFlight().audit_transaction(intent)["allowed"] is False
+
+    def test_sale_on_the_purchase_day_is_short_term(self):
+        intent = _trade(**{**GAINS, "dates": {"buy": "2025-01-15", "sell": "2025-01-15"}, "claimed_rate": "20%"})
+        assert _diagnose(intent).status is VERIFIED
 
     def test_bound_dates_are_read_dates(self):
         intent = _trade(**{**GAINS, "dates": {"buy": "2023-1-1", "sell": "2025-01-15"}})
@@ -543,6 +621,8 @@ class TestNexusGuardDiagnostic:
     @pytest.mark.parametrize("state", [
         "\u0421\u0410",  # Cyrillic look-alikes of "CA"
         "C\u200bA", "\uff23\uff21", " CA", "CA\n", "C A", "C_A", "CAL", "C", "", "CA\ud800",
+        # Gap check on #105: upper() folds these into "FL" and "IL".
+        "\ufb02", "\u0131l", "\u0131L",
     ], ids=repr)
     def test_state_variants_have_no_threshold(self, state):
         result = NexusGuard().check_nexus_liability(state, "600000", 0, claimed_collects_tax=True)
@@ -807,6 +887,25 @@ class TestRelatedPartyGuardDiagnostic:
         diagnostic = RelatedPartyGuard.to_diagnostic(result)
         assert diagnostic.status is BLOCKED
         assert diagnostic.developer_fields["error"] == error
+
+    @pytest.mark.parametrize("rates, field", [
+        (("-5", "-10"), "interest_rate"),
+        (("0", "-1"), "market_rate"),
+        (("-0.0001", "0"), "interest_rate"),
+        (("10", "-8"), "market_rate"),
+    ])
+    def test_negative_rates_are_refused(self, rates, field):
+        # Gap check on #105: -5% against -10% was a compliant loan.
+        result = RelatedPartyGuard().verify_loan_compliance("COMPANY", "employee", *rates)
+        assert result["verified"] is False
+        assert result["audit_trace"]["outcome"] == "INVALID_RATE_INPUT"
+        assert result["audit_trace"]["inputs"]["invalid_field"] == field
+        assert RelatedPartyGuard.to_diagnostic(result).status is BLOCKED
+
+    @pytest.mark.parametrize("rates", [("0", "0"), ("-0", "0"), ("0.0", "-0")])
+    def test_zero_rates_are_rates(self, rates):
+        result = RelatedPartyGuard().verify_loan_compliance("COMPANY", "employee", *rates)
+        assert RelatedPartyGuard.to_diagnostic(result).status is VERIFIED
 
     @pytest.mark.parametrize("rates", [("10.00", "8"), ("1E+1", "8.0"), ("10", "08")])
     def test_equal_rates_give_the_same_proof(self, rates):

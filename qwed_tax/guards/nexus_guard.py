@@ -107,10 +107,14 @@ class NexusGuard:
         turns the result into a TaxDiagnosticResult.
         """
         # The real type and the plain text, so a str subclass's own upper()
-        # cannot change which state is checked.
+        # cannot change which state is checked. Only ASCII is upper-cased:
+        # upper() folds look-alikes such as the fl ligature (U+FB02) into
+        # "FL" and a dotless i (U+0131) into "I" (#105), so other text
+        # matches no state, as the borrower-role vocabulary already requires.
         if not issubclass(type(state), str):
             return _refusal("INVALID_INPUT", "state must be a string.", {"invalid_field": "state"})
-        state_code = str.__str__(state).upper()
+        state_text = str.__str__(state)
+        state_code = state_text.upper() if state_text.isascii() else state_text
         if state_code not in self.state_thresholds:
             return _refusal(
                 "UNKNOWN_STATE",

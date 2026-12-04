@@ -15,6 +15,7 @@ from qwed_tax.audit import (
     RuleRef,
     build_trace,
 )
+from qwed_tax.canonical import has_unpaired_surrogate
 from qwed_tax.diagnostics import TaxDiagnosticResult
 from qwed_tax.jurisdictions.india.gst_limits import MAX_GST_RATE_PERCENT
 from qwed_tax.numeric import (
@@ -367,6 +368,30 @@ class GSTGuard:
             return "IGST claimed on an intra-state supply"
         return ""
 
+    @classmethod
+    def _location_reason(cls, supplier_state: Any, place_of_supply: Any) -> Optional[str]:
+        """Why supplier_state or place_of_supply is refused, or None."""
+        locations = (("supplier_state", supplier_state), ("place_of_supply", place_of_supply))
+        for name, location in locations:
+            # The real type, not __class__: an object that only claims to be
+            # text (a Mock(spec=str) does) is not one (CodeRabbit on #103).
+            # Read as plain text, so a str subclass's own strip() cannot
+            # change what is checked (cubic on #103).
+            if not issubclass(type(location), str) or not str.__str__(location).strip():
+                return f"{name} is required."
+        # The compared locations go into the trace in full, so they are
+        # bounded rather than truncated there (cubic on #102). The longest
+        # state or union territory name is 40 characters.
+        for name, location in locations:
+            stripped = str.__str__(location).strip()
+            if len(stripped) > cls._MAX_LOCATION_LENGTH:
+                return f"{name} must be a state code or name of at most {cls._MAX_LOCATION_LENGTH} characters."
+            # The stripped text, within the bound, is what the trace keeps.
+            # Surrogates are not whitespace, so padding hides none of them.
+            if has_unpaired_surrogate(stripped):
+                return f"{name} must be text without unpaired surrogates."
+        return None
+
     def verify_gst_split(
         self,
         supplier_state: str,
@@ -391,22 +416,13 @@ class GSTGuard:
         the rate notified for the goods or services.
         Each leg is rounded to the nearest paisa, half up, and the claim must
         match it exactly (SPLIT_ROUNDING_POLICY, recorded in audit_trace).
-        Fails closed on missing states, non-finite/negative numeric inputs,
-        and a gst_rate above 40.
+        Fails closed on missing states, a state with an unpaired surrogate
+        (it has no canonical form for the trace's proof_ref, #58),
+        non-finite/negative numeric inputs, and a gst_rate above 40.
         """
-        if not isinstance(supplier_state, str) or not supplier_state.strip():
-            return {"verified": False, "error": "supplier_state is required."}
-        if not isinstance(place_of_supply, str) or not place_of_supply.strip():
-            return {"verified": False, "error": "place_of_supply is required."}
-        # The compared locations go into the trace in full, so they are
-        # bounded rather than truncated there (cubic on #102). The longest
-        # state or union territory name is 40 characters.
-        for name, location in (("supplier_state", supplier_state), ("place_of_supply", place_of_supply)):
-            if len(location.strip()) > self._MAX_LOCATION_LENGTH:
-                return {
-                    "verified": False,
-                    "error": f"{name} must be a state code or name of at most {self._MAX_LOCATION_LENGTH} characters.",
-                }
+        location_reason = self._location_reason(supplier_state, place_of_supply)
+        if location_reason is not None:
+            return {"verified": False, "error": location_reason}
 
         parsed, input_reason = self._parse_split_inputs(
             {
@@ -420,8 +436,10 @@ class GSTGuard:
         if input_reason is not None:
             return {"verified": False, "error": input_reason}
 
-        supplier_code = supplier_state.strip().upper()
-        supply_code = place_of_supply.strip().upper()
+        # The plain text decides, the same text the trace records: a str
+        # subclass's own strip() or upper() cannot pick the split (#103).
+        supplier_code = str.__str__(supplier_state).strip().upper()
+        supply_code = str.__str__(place_of_supply).strip().upper()
         is_interstate = supplier_code != supply_code
         claimed = {
             "cgst": parsed["claimed_cgst"],

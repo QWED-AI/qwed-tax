@@ -13,6 +13,7 @@ from decimal import (
 from typing import Any, Dict, List, Optional, Tuple
 
 from qwed_tax.audit import POEM_CBDT_6_2017, POEM_SECTION_6_3, build_trace
+from qwed_tax.canonical import has_unpaired_surrogate
 from qwed_tax.claims import canonical_claim_token
 from qwed_tax.diagnostics import TaxDiagnosticResult, trace_constraint_id, trace_inputs
 from qwed_tax.numeric import (
@@ -161,15 +162,24 @@ class PoEMGuard:
         company: ``company_name`` must be text (the domestic proof binds it),
         ``key_management_in_india`` must be a boolean or omitted,
         ``key_management_location`` must be text or omitted, and text naming
-        India contradicts ``key_management_in_india=False``.
+        India contradicts ``key_management_in_india=False``. Text in either
+        field must also be valid Unicode: an unpaired surrogate has no
+        canonical form, so the proof could not bind it (#58).
         """
 
         if not isinstance(is_foreign_incorp, bool):
             return self._unverifiable("is_foreign_incorp must be a boolean.")
-        if not isinstance(company_name, str):
+        if not issubclass(type(company_name), str):
             # The domestic proof binds the company name; a non-text name
             # would be recorded as null and shared by every such company.
+            # The real type, not __class__: an object that only claims to
+            # be text (a Mock(spec=str) does) is not text (CodeRabbit on #103).
             return self._unverifiable("company_name must be text.")
+        # Plain text from here on, so a str subclass's own methods cannot
+        # change what is checked or recorded (cubic on #103).
+        company_name = str.__str__(company_name)
+        if has_unpaired_surrogate(company_name):
+            return self._unverifiable("company_name must be text without unpaired surrogates.")
         if key_management_in_india is not None and not isinstance(key_management_in_india, bool):
             return self._unverifiable(
                 "key_management_in_india must be a boolean.",
@@ -361,7 +371,8 @@ class PoEMGuard:
     def _location_kind(location: Any) -> str:
         """Classify key_management_location text.
 
-        "absent" (None or blank), "invalid" (not a string), "india" (exactly
+        "absent" (None or blank), "invalid" (not a string), "malformed" (text
+        with an unpaired surrogate), "india" (exactly
         India, ASCII), "mentions_india" (India or Bharat as a token, spaced or
         punctuated, in any text including non-ASCII text such as "Mumbai,
         India — HQ"; IN, IND or 356 as the whole text; or an assigned India
@@ -370,8 +381,13 @@ class PoEMGuard:
         """
         if location is None:
             return "absent"
-        if not isinstance(location, str):
+        # The real type, then the plain text: neither a look-alike nor a
+        # str subclass's own methods decide the class (#103 review).
+        if not issubclass(type(location), str):
             return "invalid"
+        location = str.__str__(location)
+        if has_unpaired_surrogate(location):
+            return "malformed"
         if not location.strip():
             return "absent"
         normalized = PoEMGuard._collapse_spaces(location)
@@ -491,6 +507,8 @@ class PoEMGuard:
         """Malformed or self-contradictory location inputs, on any path."""
         if kind == "invalid":
             return "key_management_location must be text, or omitted."
+        if kind == "malformed":
+            return "key_management_location must be text without unpaired surrogates."
         if in_india is False and kind in ("india", "mentions_india"):
             return "key_management_in_india is false, but key_management_location names India."
         return None
@@ -512,8 +530,12 @@ class PoEMGuard:
     @staticmethod
     def _trace_text(value: Any) -> Optional[str]:
         """A free-text input for the hashed trace: the text, or None when it
-        is not a string (an object would make the proof unhashable)."""
-        return value if isinstance(value, str) else None
+        is not a string or has an unpaired surrogate (either would make the
+        proof unhashable). A str subclass is recorded as its plain text."""
+        if not issubclass(type(value), str):
+            return None
+        text = str.__str__(value)
+        return None if has_unpaired_surrogate(text) else text
 
     @staticmethod
     def to_diagnostic(result: Dict[str, Any]) -> TaxDiagnosticResult:

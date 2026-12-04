@@ -18,9 +18,11 @@ Implements the 3-layer TaxDiagnosticResult model (Issue #39):
 
     Layer 3 — Proof Diagnostics
         proof_ref: Optional[str]
-        sha256 hash of retained proof artifact (audit_trace output).
-        Present only when status == VERIFIED and proof was established.
-        None for UNVERIFIABLE / BLOCKED — this is the authority bit.
+        sha256 over the RFC 8785 canonical JSON of the retained proof
+        artifact, developer_fields["audit_trace"] (#58). Present only when
+        status == VERIFIED and proof was established, and it must resolve
+        against that audit_trace. None for UNVERIFIABLE / BLOCKED — this is
+        the authority bit.
 
 Constraints (non-negotiable, per #39):
 - Diagnostics are NOT explainability — no confidence scores, no chain-of-thought.
@@ -29,6 +31,9 @@ Constraints (non-negotiable, per #39):
 - Agent-safe diagnostics must never expose detection logic, rule IDs, statute
   sections, or security bypass guidance.
 - VERIFIED requires proof_ref is not None — structurally enforced.
+- VERIFIED requires a non-empty developer_fields["audit_trace"] that its
+  proof_ref resolves against — structurally enforced, so a proof_ref moved
+  onto another audit_trace is refused (#58).
 - Non-VERIFIED rejects proof_ref — structurally enforced.
 - Frozen dataclass — prevents post-construction mutation.
 - Advisory checks (advisory_only=True) never set status or proof_ref.
@@ -37,6 +42,23 @@ This module does NOT depend on qwed-verification — QWED-Tax is a separate
 package. The model follows the same 3-layer pattern but uses tax-specific
 developer_fields and leverages the existing audit.py RuleRef + build_trace()
 foundation.
+
+What proof_ref covers (#58):
+- It covers developer_fields["audit_trace"]: the rule, the outcome and the
+  canonical inputs the verdict rests on. The other developer_fields (for
+  example deduction or eligible_itc) are convenience copies that can echo
+  how the caller spelled a number, so they are not covered, and the same
+  decision gets the same proof_ref however its inputs were spelled. Read
+  proven values from the audit_trace.
+- It is an unkeyed hash: it shows that the audit_trace has not changed
+  since the proof_ref was computed, and anyone holding the result can
+  recompute it (resolve_proof_ref). It does not show who computed it, so
+  code that can build a TaxDiagnosticResult can build a VERIFIED one.
+  Authenticating the issuer needs a key, and QWED-Tax holds none, so do
+  not admit a VERIFIED result read from storage or another service on its
+  proof_ref alone. The core server's signed attestations
+  (qwed-verification #319) do not cover these results; issuer
+  authentication here is tracked in #104.
 """
 
 from __future__ import annotations
@@ -46,6 +68,8 @@ import json
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
+
+from .canonical import canonical_json
 
 
 class TaxDiagnosticStatus(str, Enum):
@@ -127,34 +151,92 @@ class TaxAdvisoryCheck:
         )
 
 
-def compute_proof_ref(evidence: Dict[str, Any]) -> str:
+def compute_proof_ref(evidence: Any) -> str:
     """Compute a deterministic proof reference hash from retained evidence.
 
     The proof_ref binds the verdict (status=VERIFIED) to the specific evidence
     that justified it. If the evidence changes, the hash changes — making
     verdict/evidence drift structurally detectable.
 
-    For audit_trace-based guards: pass the build_trace() output as evidence.
-    For Decimal guards: pass the computed + claimed values + comparison result.
-    For Z3 guards: pass the assertion stack + solver result.
+    The hash is sha256 over the RFC 8785 canonical JSON of evidence
+    (qwed_tax.canonical), the one hasher every proof_ref in the package
+    uses (#58): key order does not matter, and 1 and 1.0 hash the same.
+    Guards pass their build_trace() output, which they also retain as
+    developer_fields["audit_trace"].
 
     Args:
-        evidence: The proof artifact dict (must be JSON-serializable).
+        evidence: The proof artifact (JSON values: dict, list, str, int,
+            float, bool, None).
 
     Returns:
         sha256-prefixed hex digest string, e.g. "sha256:abcdef...".
 
     Raises:
-        ValueError: If evidence is not JSON-serializable (fail-closed).
+        ValueError: If evidence has no canonical JSON form (fail-closed):
+            NaN or Infinity, an integer a double cannot hold exactly, a
+            non-string key, an unpaired surrogate, another type, or a
+            cycle or nesting deeper than canonical.MAX_DEPTH.
     """
+    return _proof_ref_of(_canonical_payload(evidence))
+
+
+def _canonical_payload(evidence: Any) -> str:
+    """The canonical JSON compute_proof_ref hashes, or ValueError."""
     try:
-        payload = json.dumps(evidence, sort_keys=True)
-    except (TypeError, ValueError) as exc:
+        return canonical_json(evidence)
+    except ValueError as exc:
         raise ValueError(
             f"Proof evidence must be JSON-serializable for proof_ref hashing: {exc}"
         ) from exc
+
+
+def _parse_canonical(payload: str) -> Any:
+    """payload parsed into new plain JSON values (see
+    TaxDiagnosticResult._checked_evidence), or ValueError unless they
+    serialize back to exactly payload."""
+    parsed = json.loads(payload, parse_int=_canonical_int_value)
+    if canonical_json(parsed) != payload:
+        raise ValueError("Proof evidence does not survive a canonical JSON round trip.")
+    return parsed
+
+
+def _canonical_int_value(text: str) -> int:
+    """The exact integer an RFC 8785 integer literal spells (see _checked_evidence)."""
+    return int(float(text))
+
+
+def _proof_ref_of(payload: str) -> str:
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     return f"sha256:{digest}"
+
+
+def _is_dict(value: Any) -> bool:
+    """True when value's type is dict or a subclass of it. The type itself
+    is read, never the object's own __class__, which isinstance falls back
+    to: that attribute can raise, or claim a type the object does not have
+    (a Mock does). CodeRabbit on #103."""
+    return issubclass(type(value), dict)
+
+
+def _detached_trace(trace: Dict[str, Any]) -> Any:
+    """A copy of a VERIFIED result's audit_trace for to_dict(), parsed from
+    its canonical JSON, so no copy hook runs. A trace edited after
+    construction into one with no canonical form is returned as it is; the
+    result then no longer resolves."""
+    try:
+        return _parse_canonical(_canonical_payload(trace))
+    except ValueError:
+        return trace
+
+
+def _retained_evidence(developer_fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """developer_fields["audit_trace"] when it is a non-empty dict, else None."""
+    trace = developer_fields.get("audit_trace")
+    # dict's own length, so a subclass's __bool__ or __len__ cannot raise
+    # here (CodeRabbit on #103).
+    if _is_dict(trace) and dict.__len__(trace):
+        return trace
+    return None
 
 
 @dataclass(frozen=True)
@@ -170,11 +252,15 @@ class TaxDiagnosticResult:
         3. proof_ref         — Layer 3 (cryptographic proof artifact hash)
 
     Authority contract:
-        proof_ref is not None  → authoritative, admissible for control flow
+        proof_ref resolves     → authoritative, admissible for control flow
         proof_ref is None      → non-authoritative, NOT admissible for control flow
 
     Constraints enforced in __post_init__:
         - status == VERIFIED  requires proof_ref is not None
+        - status == VERIFIED  requires a non-empty developer_fields["audit_trace"]
+          and proof_ref == compute_proof_ref(that audit_trace); the result
+          keeps that audit_trace as plain JSON parsed from the canonical
+          text that was hashed (see _checked_evidence)
         - status == UNVERIFIABLE or BLOCKED  requires proof_ref is None
         - agent_message must be non-empty
     """
@@ -211,6 +297,77 @@ class TaxDiagnosticResult:
                 "non-VERIFIED states are non-authoritative by construction."
             )
 
+        if self.status is TaxDiagnosticStatus.VERIFIED:
+            object.__setattr__(
+                self,
+                "developer_fields",
+                {**self.developer_fields, "audit_trace": self._checked_evidence()},
+            )
+
+    def _checked_evidence(self) -> Dict[str, Any]:
+        """The audit_trace a VERIFIED result keeps, or ValueError.
+
+        The caller's audit_trace is serialized to canonical JSON once; the
+        proof_ref must be the hash of that text, and the result keeps the
+        text parsed back. So the kept trace is exactly what was hashed, in
+        new plain JSON values (dict, list, str, int, float, bool, None) that
+        share nothing with the caller's dict, and no copy hook of the
+        caller's objects runs (Sentry, cubic on #103). Parsing canonical
+        JSON and serializing it again gives the same text, and that is
+        checked, so the kept trace resolves. It equals the caller's trace,
+        with keys in canonical order; tuples come back as lists and 1.0 as
+        1, which hash the same.
+
+        Every number in canonical JSON is the shortest spelling of a
+        double, so an integer above 2**53 is written rounded (2**68 as
+        295147905179352830000). Integers are therefore read through float,
+        which gives back the exact value that was hashed.
+        """
+        evidence = _retained_evidence(self.developer_fields)
+        if evidence is None:
+            raise ValueError(
+                "VERIFIED status requires the evidence it rests on, retained as a "
+                "non-empty developer_fields['audit_trace']."
+            )
+        # The type is checked before comparing, so an object with its own
+        # __eq__ cannot pass as a matching proof_ref.
+        if type(self.proof_ref) is not str:
+            raise ValueError(
+                "VERIFIED proof_ref does not resolve against developer_fields['audit_trace']."
+            )
+        payload = _canonical_payload(evidence)
+        if self.proof_ref != _proof_ref_of(payload):
+            raise ValueError(
+                "VERIFIED proof_ref does not resolve against developer_fields['audit_trace']."
+            )
+        kept = _parse_canonical(payload)
+        # A dict subclass can be non-empty and still read as {} (CodeRabbit).
+        if not kept:
+            raise ValueError(
+                "VERIFIED status requires the evidence it rests on, retained as a "
+                "non-empty developer_fields['audit_trace']."
+            )
+        return kept
+
+    def resolves(self) -> bool:
+        """True when the result is VERIFIED and its proof_ref still resolves
+        against developer_fields["audit_trace"].
+
+        Recomputed on every call, so an audit_trace changed after
+        construction is caught. Never raises.
+        """
+        if self.status is not TaxDiagnosticStatus.VERIFIED:
+            return False
+        evidence = _retained_evidence(self.developer_fields)
+        if evidence is None:
+            return False
+        if type(self.proof_ref) is not str:
+            return False
+        try:
+            return self.proof_ref == compute_proof_ref(evidence)
+        except ValueError:
+            return False
+
     @property
     def is_verified(self) -> bool:
         """True only when status is VERIFIED (which implies proof_ref is not None)."""
@@ -218,8 +375,9 @@ class TaxDiagnosticResult:
 
     @property
     def is_authoritative(self) -> bool:
-        """Authority bit — True when proof_ref is present (admissible for control flow)."""
-        return self.proof_ref is not None
+        """Authority bit — True only when proof_ref resolves against the retained
+        audit_trace (admissible for control flow). See resolves()."""
+        return self.resolves()
 
     @property
     def is_fail_closed(self) -> bool:
@@ -254,8 +412,16 @@ class TaxDiagnosticResult:
         return result
 
     def to_dict(self) -> Dict[str, Any]:
-        """Serialize to dict for API/SDK responses."""
+        """Serialize to dict for API/SDK responses.
+
+        A VERIFIED result's audit_trace is returned as a new copy, so
+        editing the dict leaves the result and its proof unchanged. Other
+        developer_fields values are returned as they are.
+        """
         fields = dict(self.developer_fields)
+        trace = fields.get("audit_trace")
+        if self.status is TaxDiagnosticStatus.VERIFIED and _is_dict(trace):
+            fields["audit_trace"] = _detached_trace(trace)
         checks = fields.get("advisory_checks")
         if isinstance(checks, list):
             fields["advisory_checks"] = [
@@ -272,7 +438,12 @@ class TaxDiagnosticResult:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "TaxDiagnosticResult":
-        """Deserialize from dict."""
+        """Deserialize from dict.
+
+        A VERIFIED dict whose proof_ref does not resolve against its own
+        developer_fields["audit_trace"] raises ValueError. The dict's
+        is_authoritative key is ignored; it is derived.
+        """
         status = data.get("status", "UNVERIFIABLE")
         if isinstance(status, str):
             try:
@@ -315,12 +486,31 @@ class TaxDiagnosticResult:
         developer_fields: Dict[str, Any],
         evidence: Dict[str, Any],
     ) -> "TaxDiagnosticResult":
-        """Construct a VERIFIED result with proof_ref computed from evidence."""
+        """Construct a VERIFIED result with proof_ref computed from evidence.
+
+        evidence is retained as developer_fields["audit_trace"] (added to a
+        copy of developer_fields when absent; kept as plain JSON, see
+        _checked_evidence), so the proof can be resolved from the result
+        alone. It must be a non-empty dict, and when
+        developer_fields already has an audit_trace the two must be equal
+        in canonical JSON. Raises ValueError otherwise.
+        """
+        if not _is_dict(evidence) or not dict.__len__(evidence):
+            raise ValueError("VERIFIED evidence must be a non-empty dict.")
+        proof_ref = compute_proof_ref(evidence)
+        fields = dict(developer_fields)
+        retained = fields.setdefault("audit_trace", evidence)
+        if retained is not evidence and (
+            not _is_dict(retained) or compute_proof_ref(retained) != proof_ref
+        ):
+            raise ValueError(
+                "VERIFIED evidence must be the result's developer_fields['audit_trace']."
+            )
         return cls(
             status=TaxDiagnosticStatus.VERIFIED,
             agent_message=agent_message,
-            developer_fields=developer_fields,
-            proof_ref=compute_proof_ref(evidence),
+            developer_fields=fields,
+            proof_ref=proof_ref,
         )
 
     @classmethod
@@ -352,6 +542,40 @@ class TaxDiagnosticResult:
         )
 
 
+def resolve_proof_ref(result: Any) -> bool:
+    """True only when result is VERIFIED and its proof_ref resolves (#58).
+
+    result may be a TaxDiagnosticResult or the dict to_dict() produced (for
+    example one read back from storage or another service). The proof_ref is
+    recomputed from the result's developer_fields["audit_trace"] and
+    compared, so a proof_ref moved onto another audit_trace, or an
+    audit_trace changed after hashing, returns False. Never raises.
+
+    This checks integrity, not origin: proof_ref is an unkeyed hash, so a
+    result built with TaxDiagnosticResult.verified() by any code resolves
+    (issuer authentication: #104). Only the audit_trace is covered; see the
+    module docstring.
+
+    Transport: a result serialized with json.dumps and read back with
+    json.loads resolves. A consumer that parses JSON numbers some other
+    way must read them as binary64 doubles or keep integer digits exactly;
+    an integer above 2**53 in the audit_trace otherwise stops resolving
+    (see qwed_tax.canonical). The guards' traces hold no such integers.
+    """
+    try:
+        if _is_dict(result):
+            result = TaxDiagnosticResult.from_dict(result)
+    except Exception:
+        # A caller's dict subclass, or a value in it, can raise anything
+        # while it is read (CodeRabbit on #103); that does not resolve.
+        return False
+    # The type itself, so an object that only claims to be a result
+    # through its __class__ (a Mock does) is not taken for one.
+    if not issubclass(type(result), TaxDiagnosticResult):
+        return False
+    return result.resolves()
+
+
 def trace_constraint_id(audit_trace: Any, fallback: str) -> str:
     """The audit trace's rule_id, or fallback when the trace is missing,
     malformed or has no rule_id. Never raises (hand-built results)."""
@@ -374,4 +598,5 @@ __all__ = [
     "TaxDiagnosticResult",
     "TaxAdvisoryCheck",
     "compute_proof_ref",
+    "resolve_proof_ref",
 ]

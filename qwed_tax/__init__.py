@@ -21,6 +21,7 @@ from .diagnostics import (
     TaxDiagnosticStatus,
     TaxAdvisoryCheck,
     compute_proof_ref,
+    resolve_proof_ref,
 )
 
 # Main entry points
@@ -78,6 +79,7 @@ __all__ = [  # noqa: RUF022
     "TaxDiagnosticStatus",
     "TaxAdvisoryCheck",
     "compute_proof_ref",
+    "resolve_proof_ref",
     # Entry points
     "TaxPreFlight",
     "TaxVerifier",

@@ -50,6 +50,8 @@ class WithholdingGuard:
                 "message": "❌ employee_id must be text without unpaired surrogates.",
                 "audit_trace": build_trace(W4_EXEMPT_PUB505, "INVALID_INPUT", {"employee_id": None}),
             }
+        # The checked plain text is what every trace below records (CodeRabbit on #103).
+        employee_id = str.__str__(employee_id)
 
         # A form built without validation (model_construct) can still carry
         # a non-finite or extreme liability; refuse it before z3 sees it.
@@ -58,7 +60,7 @@ class WithholdingGuard:
             return {
                 "verified": False,
                 "message": "❌ tax_liability_last_year must be a finite number in the supported range.",
-                "audit_trace": build_trace(W4_EXEMPT_PUB505, "INVALID_INPUT", {"employee_id": form.employee_id}),
+                "audit_trace": build_trace(W4_EXEMPT_PUB505, "INVALID_INPUT", {"employee_id": employee_id}),
             }
 
         s = Solver()
@@ -90,13 +92,13 @@ class WithholdingGuard:
             return {
                 "verified": True,
                 "message": "✅ W-4 Form represents a valid combination.",
-                "audit_trace": build_trace(W4_EXEMPT_PUB505, "EXEMPT_VALID", {"employee_id": form.employee_id, "claim_exempt": form.claim_exempt, "tax_liability_last_year": str(form.tax_liability_last_year), "expect_refund_this_year": form.expect_refund_this_year}),
+                "audit_trace": build_trace(W4_EXEMPT_PUB505, "EXEMPT_VALID", {"employee_id": employee_id, "claim_exempt": form.claim_exempt, "tax_liability_last_year": str(form.tax_liability_last_year), "expect_refund_this_year": form.expect_refund_this_year}),
             }
         else:
             return {
                 "verified": False,
                 "message": "❌ IRS VIOLATION: Cannot claim 'Exempt' if you had tax liability last year or expect it this year.",
-                "audit_trace": build_trace(W4_EXEMPT_PUB505, "EXEMPT_VIOLATION", {"employee_id": form.employee_id, "claim_exempt": form.claim_exempt, "tax_liability_last_year": str(form.tax_liability_last_year), "expect_refund_this_year": form.expect_refund_this_year}),
+                "audit_trace": build_trace(W4_EXEMPT_PUB505, "EXEMPT_VIOLATION", {"employee_id": employee_id, "claim_exempt": form.claim_exempt, "tax_liability_last_year": str(form.tax_liability_last_year), "expect_refund_this_year": form.expect_refund_this_year}),
             }
 
     @staticmethod

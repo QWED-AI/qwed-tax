@@ -78,10 +78,25 @@ class _Claims:
         return f"_Claims({self._claimed.__name__})"
 
 
-class _SlyText(str):
+class _CopyLie(str):
+    """A real str subclass whose only lie is its copy: other text, with an
+    unpaired surrogate (CodeRabbit on #103)."""
+
+    def __deepcopy__(self, memo):
+        return str.__str__(self) + "\ud800"
+
+    def __copy__(self):
+        return str.__str__(self) + "\ud800"
+
+    def __repr__(self):
+        return f"_CopyLie({str.__str__(self)!r})"
+
+
+class _SlyText(_CopyLie):
     """A real str subclass whose own methods lie: iterating it yields
-    nothing (so a scan of it finds no surrogate), len() says 0, and strip(),
-    upper() and lower() return other text (cubic on #103)."""
+    nothing (so a scan of it finds no surrogate), len() says 0, strip(),
+    upper() and lower() return other text (cubic on #103), and its copy
+    lies as _CopyLie's does."""
 
     def __iter__(self):
         return iter(())
@@ -1028,7 +1043,7 @@ def _unhashable_variants(value):
     if value is None:
         return []
     if isinstance(value, str):
-        sly = [_SlyText(value), _SlyText(_SURROGATE_TEXT[0].format(value))]
+        sly = [_SlyText(value), _SlyText(_SURROGATE_TEXT[0].format(value)), _CopyLie(value)]
         return [pattern.format(value) for pattern in _SURROGATE_TEXT] + _look_alikes(str) + sly
     if isinstance(value, bool):
         return _look_alikes(bool)
@@ -1131,12 +1146,83 @@ class TestStrSubclassInputsAreReadAsPlainText:
         assert res["verified"] is False
         assert res["reason"] == "company_name must be text without unpaired surrogates."
 
+    def test_withholding_employee_id_is_recorded_as_its_plain_text(self):
+        # CodeRabbit on #103: build_trace deep-copied the caller's object, so
+        # a str subclass's __deepcopy__ put other text in the trace.
+        def form(employee_id):
+            return W4Form.model_construct(employee_id=employee_id, claim_exempt=True,
+                                          expect_refund_this_year=True, tax_liability_last_year=Decimal(0))
+
+        plain = WithholdingGuard().verify_exempt_status(form("E1"))
+        sly = WithholdingGuard().verify_exempt_status(form(_SlyText("E1")))
+        assert sly["verified"] is True
+        recorded = sly["audit_trace"]["inputs"]["employee_id"]
+        assert type(recorded) is str
+        assert recorded == "E1"
+        assert trace_proof_ref(sly["audit_trace"]) == trace_proof_ref(plain["audit_trace"])
+
     def test_withholding_employee_id_hiding_a_surrogate_is_refused(self):
         form = W4Form.model_construct(employee_id=_SlyText("E1\ud800"), claim_exempt=True,
                                       expect_refund_this_year=True, tax_liability_last_year=Decimal(0))
         res = WithholdingGuard().verify_exempt_status(form)
         assert res["verified"] is False
         assert "employee_id" in res["message"]
+
+
+class TestBuildTraceCopiesPlainValues:
+    """CodeRabbit on #103: build_trace deep-copied its inputs, so a caller's
+    copy hook decided what the trace recorded. Inputs are now copied as
+    plain values, without running any caller hook."""
+
+    def test_text_is_copied_as_plain_text(self):
+        inputs = {"name": _SlyText("Acme"), "items": [_SlyText("a"), (_SlyText("b"), 1)],
+                  "nested": {_SlyText("k"): _SlyText("v")}}
+        recorded = build_trace(TDS_194J, "OK", inputs)["inputs"]
+        assert recorded == {"name": "Acme", "items": ["a", ("b", 1)], "nested": {"k": "v"}}
+        assert type(recorded["name"]) is str
+        assert type(recorded["items"][1]) is tuple
+        assert type(next(iter(recorded["nested"]))) is str
+
+    def test_numbers_enums_and_other_values(self):
+        class SlyInt(int):
+            def __deepcopy__(self, memo):
+                return 99
+
+        class SlyFloat(float):
+            def __deepcopy__(self, memo):
+                return 9.5
+
+        inputs = {"i": SlyInt(5), "f": SlyFloat(1.5), "b": True, "n": None,
+                  "head": TaxHead.SALARY, "amount": Decimal("1.5")}
+        recorded = build_trace(TDS_194J, "OK", inputs)["inputs"]
+        assert recorded["i"] == 5
+        assert type(recorded["i"]) is int
+        assert recorded["f"] == 1.5
+        assert type(recorded["f"]) is float
+        assert recorded["b"] is True
+        assert recorded["n"] is None
+        assert recorded["head"] is TaxHead.SALARY
+        assert recorded["amount"] == Decimal("1.5")
+
+    def test_inputs_are_still_copied(self):
+        inputs = {"items": [1, {"a": 2}]}
+        trace = build_trace(TDS_194J, "OK", inputs)
+        inputs["items"][1]["a"] = 3
+        assert trace["inputs"] == {"items": [1, {"a": 2}]}
+
+    @pytest.mark.parametrize("shape", ["deep", "cyclic"])
+    def test_deep_or_cyclic_inputs_are_copied_and_refused_by_the_hasher(self, shape):
+        value = {}
+        if shape == "cyclic":
+            value["self"] = value
+        else:
+            current = value
+            for _ in range(MAX_DEPTH + 5):
+                current["a"] = {}
+                current = current["a"]
+        trace = build_trace(TDS_194J, "OK", {"value": value})
+        with pytest.raises(ValueError):
+            trace_proof_ref(trace)
 
 
 class TestGuardsRefuseTextWithoutACanonicalForm:

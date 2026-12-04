@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any, Dict, Optional
 
+from .canonical import MAX_DEPTH
 from .diagnostics import compute_proof_ref
 
 JURISDICTION_INDIA = "INDIA"
@@ -190,8 +192,36 @@ def build_trace(
         "statute": rule.statute,
         "jurisdiction": rule.jurisdiction,
         "outcome": outcome,
-        "inputs": copy.deepcopy(inputs) if inputs else {},
+        "inputs": _plain_copy(inputs, 0) if inputs else {},
     }
+
+
+def _plain_copy(value: Any, depth: int) -> Any:
+    """A copy of trace inputs that records what the guard read.
+
+    A str, int or float subclass becomes its plain value, and dicts, lists
+    and tuples are rebuilt from their own storage, so no copy hook of a
+    caller's object runs: a str subclass whose __deepcopy__ returned other
+    text put that text in the trace (CodeRabbit on #103). Enum members and
+    other values are deep-copied as before; so is anything nested deeper
+    than the hasher accepts, which it then refuses.
+    """
+    kind = type(value)
+    if value is None or kind is bool or issubclass(kind, Enum) or depth > MAX_DEPTH:
+        return copy.deepcopy(value)
+    if issubclass(kind, str):
+        return str.__str__(value)
+    if issubclass(kind, int):
+        return int.__int__(value)
+    if issubclass(kind, float):
+        return float.__float__(value)
+    if issubclass(kind, dict):
+        return {_plain_copy(key, depth + 1): _plain_copy(item, depth + 1) for key, item in dict.items(value)}
+    if issubclass(kind, list):
+        return [_plain_copy(item, depth + 1) for item in list.__iter__(value)]
+    if issubclass(kind, tuple):
+        return tuple(_plain_copy(item, depth + 1) for item in tuple.__iter__(value))
+    return copy.deepcopy(value)
 
 
 def trace_proof_ref(trace: Dict[str, Any]) -> str:

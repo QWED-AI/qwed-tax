@@ -16,7 +16,7 @@ from qwed_tax.numeric import (
 )
 
 # A count as the trace records it: plain decimal digits.
-_COUNT_TEXT = re.compile(r"0|[1-9][0-9]*")
+_COUNT_TEXT = re.compile(r"0|[1-9]\d*", re.ASCII)
 
 
 def _count_text(count: int) -> str:
@@ -197,27 +197,28 @@ class NexusGuard:
     _UNVERIFIABLE_OUTCOMES: frozenset[str] = frozenset({"UNKNOWN_STATE", "COMPUTED_ONLY"})
 
     @staticmethod
-    def _claim_failure(result: Dict[str, Any], audit_trace: Any) -> Optional[str]:
-        """Why a verified=True result cannot be VERIFIED, or None.
+    def _verified_trace(result: Dict[str, Any], audit_trace: Any) -> "tuple[Optional[Dict[str, Any]], Optional[str]]":
+        """The trace a verified=True result can be VERIFIED on, or (None, reason).
 
-        A hand-edited dict must not pass. The trace is read from its
-        canonical JSON, so a dict subclass's own methods decide nothing
-        (cubic on #105), and check_nexus_liability() is run again on the
-        state, sales, count and claim it records: it must verify and give
-        exactly this trace, thresholds and nexus included (CodeRabbit,
-        cubic, CodeAnt on #105). The result must repeat the trace's nexus
-        and claim.
+        A hand-edited dict must not pass. The trace is snapshotted once, as
+        its canonical JSON read back, and only that snapshot is checked and
+        returned, so a dict subclass's own methods decide nothing and cannot
+        change it afterwards (cubic, CodeRabbit on #105).
+        check_nexus_liability() is run again on the state, sales, count and
+        claim it records: it must verify and give exactly this trace,
+        thresholds and nexus included (CodeRabbit, cubic, CodeAnt on #105).
+        The result must repeat the trace's nexus and claim.
         """
         try:
             trace = json.loads(canonical_json(audit_trace))
         except ValueError:
-            return "Audit trace has no canonical form."
+            return None, "Audit trace has no canonical form."
         inputs = trace.get("inputs") if type(trace) is dict else None
         if trace_constraint_id(trace, "") != ECONOMIC_NEXUS.rule_id or type(inputs) is not dict:
-            return "Audit trace is missing or names another rule."
+            return None, "Audit trace is missing or names another rule."
         count = inputs.get("transaction_count")
         if type(count) is not str or not _COUNT_TEXT.fullmatch(count) or len(count) > EXACT_DIGITS:
-            return "Audit trace does not record a transaction count."
+            return None, "Audit trace does not record a transaction count."
         redone = NexusGuard().check_nexus_liability(
             inputs.get("state"),
             inputs.get("ytd_sales"),
@@ -225,13 +226,13 @@ class NexusGuard:
             claimed_collects_tax=inputs.get("claimed_collects_tax"),
         )
         if redone["verified"] is not True or canonical_json(redone["audit_trace"]) != canonical_json(trace):
-            return "Audit trace is not the one its inputs give."
+            return None, "Audit trace is not the one its inputs give."
         if (
             result.get("has_nexus") is not redone["has_nexus"]
             or result.get("claimed_collects_tax") is not redone["claimed_collects_tax"]
         ):
-            return "Result does not match its audit trace."
-        return None
+            return None, "Result does not match its audit trace."
+        return trace, None
 
     @staticmethod
     def to_diagnostic(result: Dict[str, Any]) -> TaxDiagnosticResult:
@@ -244,6 +245,10 @@ class NexusGuard:
         """
         audit_trace = result.get("audit_trace")
         outcome = audit_trace.get("outcome") if issubclass(type(audit_trace), dict) else None
+        if type(outcome) is not str:
+            # Only text is an outcome; a list cannot be tested against the
+            # outcome set (CodeRabbit on #105).
+            outcome = None
         fields = {
             "constraint_id": trace_constraint_id(audit_trace, ECONOMIC_NEXUS.rule_id),
             "audit_trace": audit_trace,
@@ -263,22 +268,23 @@ class NexusGuard:
                 developer_fields=fields,
             )
 
-        failure = NexusGuard._claim_failure(result, audit_trace)
+        trace, failure = NexusGuard._verified_trace(result, audit_trace)
         if failure is not None:
             return TaxDiagnosticResult.blocked(
                 agent_message="Sales tax nexus verification could not be completed.",
                 developer_fields={**fields, "error": failure},
             )
 
+        inputs = trace["inputs"]
         return TaxDiagnosticResult.verified(
             agent_message="Sales tax nexus claim verified.",
             developer_fields={
                 "constraint_id": ECONOMIC_NEXUS.rule_id,
-                "statute": audit_trace.get("statute"),
-                "jurisdiction": audit_trace.get("jurisdiction"),
-                "audit_trace": audit_trace,
-                "has_nexus": result.get("has_nexus"),
-                "claimed_collects_tax": result.get("claimed_collects_tax"),
+                "statute": trace["statute"],
+                "jurisdiction": trace["jurisdiction"],
+                "audit_trace": trace,
+                "has_nexus": inputs["has_nexus"],
+                "claimed_collects_tax": inputs["claimed_collects_tax"],
             },
-            evidence=audit_trace,
+            evidence=trace,
         )

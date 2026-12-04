@@ -148,9 +148,26 @@ class TestCompositeVerifiedResult:
         # two holding periods with the same term gave the same proof.
         one = _diagnose(_trade(**GAINS))
         other = _diagnose(_trade(**{**GAINS, "dates": {"buy": "2022-01-01", "sell": "2025-01-15"}}))
-        assert one.status is VERIFIED and other.status is VERIFIED
+        assert one.status is VERIFIED
+        assert other.status is VERIFIED
         assert one.proof_ref != other.proof_ref
         [check] = one.audit_trace["inputs"]["checks"]
+        assert check["facts"] == {"purchase_date": "2023-01-01", "sale_date": "2025-01-15", "term": "LTCG"}
+
+    def test_bound_dates_are_the_ones_the_term_came_from(self):
+        # Devin, cubic, CodeRabbit on #105: the dates were read again to bind
+        # them, so a mapping returning other dates on a later read put a
+        # holding period in the proof that the term did not come from.
+        class Shifting(dict):
+            def __init__(self):
+                super().__init__(buy="2023-01-01", sell="2025-01-15")
+                self.buys = iter(["2023-01-01", "2023-01-01", "2024-12-25"])
+
+            def __getitem__(self, key):
+                return next(self.buys) if key == "buy" else dict.__getitem__(self, key)
+
+        result = _diagnose(_trade(**{**GAINS, "dates": Shifting()}))
+        [check] = result.audit_trace["inputs"]["checks"]
         assert check["facts"] == {"purchase_date": "2023-01-01", "sale_date": "2025-01-15", "term": "LTCG"}
 
     def test_bound_dates_are_read_dates(self):
@@ -344,6 +361,13 @@ class TestReportMatchesTheComposite:
         assert report["checks_not_run"] == ["itc_eligibility", "gst_split", "rcm_applicability"]
         assert report["blocks"] == []
 
+    def test_view_reads_the_advisory_from_the_hashed_trace(self):
+        # CodeRabbit on #105: the deduction instruction sat outside the proof.
+        data = _diagnose(INVOICE).to_dict()
+        data["developer_fields"]["advisories"] = ["TDS Required: Deduct 1.00 from payment."]
+        report = TaxPreFlight.report_view(TaxDiagnosticResult.from_dict(data))
+        assert report["advisories"] == ["TDS Required: Deduct 5000.00 from payment."]
+
     def test_view_admits_only_a_composite(self):
         tds = _diagnose(INVOICE).developer_fields["checks"]["invoice_tds"]
         report = TaxPreFlight.report_view(TaxDiagnosticResult.from_dict(tds))
@@ -358,13 +382,32 @@ class TestReportMatchesTheComposite:
         lambda i: i.update(checks=["invoice_tds"]),
         lambda i: i.update(checks={}),
         lambda i: i.update(checks_not_run=None),
-    ], ids=["child-proof", "child-trace", "child-name", "no-checks", "check-text", "checks-dict", "not-run"])
+        # CodeRabbit on #105: the checks must be a run of the action's checks.
+        lambda i: i.update(action="hire"),
+        lambda i: i.update(action="nope"),
+        lambda i: i.update(action=None),
+        lambda i: i["checks"].append(dict(i["checks"][0])),
+        lambda i: i["checks"][0].update(name="economic_nexus"),
+        lambda i: i.update(checks_not_run=[]),
+        lambda i: i.update(checks_not_run=["gst_split", "itc_eligibility", "rcm_applicability"]),
+        lambda i: i.update(advisories=None),
+        lambda i: i.update(advisories=[1]),
+    ], ids=["child-proof", "child-trace", "child-name", "no-checks", "check-text", "checks-dict", "not-run",
+            "other-action", "unknown-action", "no-action", "duplicate-check", "foreign-check", "not-run-empty",
+            "not-run-order", "no-advisories", "advisory-type"])
     def test_view_refuses_a_composite_whose_checks_do_not_resolve(self, edit):
         trace = copy.deepcopy(_diagnose(INVOICE).audit_trace)
         edit(trace["inputs"])
         result = TaxDiagnosticResult.verified("x", {}, evidence=trace)
         assert result.is_authoritative
         assert TaxPreFlight.report_view(result)["allowed"] is False
+
+    def test_view_takes_checks_in_the_action_order(self):
+        both = _diagnose(_trade(**SETOFF, **GAINS))
+        assert TaxPreFlight.report_view(both)["checks_run"] == ["trader_setoff", "capital_gains"]
+        trace = copy.deepcopy(both.audit_trace)
+        trace["inputs"]["checks"].reverse()
+        assert TaxPreFlight.report_view(TaxDiagnosticResult.verified("x", {}, evidence=trace))["allowed"] is False
 
     def test_view_refuses_a_verified_result_of_another_rule(self):
         trace = copy.deepcopy(_diagnose(INVOICE).audit_trace)
@@ -510,6 +553,30 @@ class TestNexusGuardDiagnostic:
         assert diagnostic.status is BLOCKED
         assert diagnostic.developer_fields["error"] == error
 
+    def test_outcome_that_is_not_text_is_blocked(self):
+        # CodeRabbit on #105: a list outcome raised TypeError against the
+        # outcome set.
+        result = NexusGuard().check_nexus_liability("CA", "100", 0, claimed_collects_tax=None)
+        result["audit_trace"]["outcome"] = ["COMPUTED_ONLY"]
+        result.pop("computed_only")
+        assert NexusGuard.to_diagnostic(result).status is BLOCKED
+
+    def test_trace_that_changes_after_the_replay_is_not_bound(self):
+        # CodeRabbit on #105: the converter read statute and jurisdiction
+        # from the caller's trace after the replay, and hashed that object,
+        # so a trace whose get() edited itself was bound as edited.
+        class Edits(dict):
+            def get(self, key, default=None):
+                if key in ("statute", "jurisdiction"):
+                    dict.__getitem__(self, "inputs")["ytd_sales"] = "100"
+                return dict.get(self, key, default)
+
+        result = NexusGuard().check_nexus_liability("CA", "600000", 0, claimed_collects_tax=True)
+        result["audit_trace"] = Edits(result["audit_trace"])
+        diagnostic = NexusGuard.to_diagnostic(result)
+        assert diagnostic.status is VERIFIED
+        assert diagnostic.audit_trace["inputs"]["ytd_sales"] == "600000"
+
     def test_claim_that_only_looks_boolean_is_invalid(self):
         class Claims:
             @property
@@ -625,6 +692,24 @@ class TestRelatedPartyGuardDiagnostic:
         plain = RelatedPartyGuard.to_diagnostic(guard.verify_loan_compliance("COMPANY", "employee", "10", "8"))
         other = RelatedPartyGuard.to_diagnostic(guard.verify_loan_compliance("COMPANY", "employee", *rates))
         assert other.proof_ref == plain.proof_ref
+
+    def test_outcome_that_is_not_text_is_blocked(self):
+        result = RelatedPartyGuard().verify_loan_compliance("COMPANY", "subsidiary", "10", "8")
+        result["audit_trace"]["outcome"] = {"UNKNOWN_BORROWER_ROLE": True}
+        assert RelatedPartyGuard.to_diagnostic(result).status is BLOCKED
+
+    def test_trace_that_changes_after_the_replay_is_not_bound(self):
+        class Edits(dict):
+            def get(self, key, default=None):
+                if key in ("statute", "jurisdiction"):
+                    dict.__getitem__(self, "inputs")["interest_rate"] = "1"
+                return dict.get(self, key, default)
+
+        result = RelatedPartyGuard().verify_loan_compliance("COMPANY", "employee", "10", "8")
+        result["audit_trace"] = Edits(result["audit_trace"])
+        diagnostic = RelatedPartyGuard.to_diagnostic(result)
+        assert diagnostic.status is VERIFIED
+        assert diagnostic.audit_trace["inputs"]["interest_rate"] == "10"
 
     def test_preflight_loan_check_is_bound(self):
         result = _diagnose(LOAN)

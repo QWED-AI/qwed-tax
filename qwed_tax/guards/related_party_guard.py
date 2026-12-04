@@ -167,34 +167,36 @@ class RelatedPartyGuard:
     _UNVERIFIABLE_OUTCOMES: frozenset[str] = frozenset({"UNKNOWN_BORROWER_ROLE"})
 
     @staticmethod
-    def _compliance_failure(result: Dict[str, Any], audit_trace: Any) -> Optional[str]:
-        """Why a verified=True result cannot be VERIFIED, or None.
+    def _verified_trace(result: Dict[str, Any], audit_trace: Any) -> "tuple[Optional[Dict[str, Any]], Optional[str]]":
+        """The trace a verified=True result can be VERIFIED on, or (None, reason).
 
-        A hand-edited dict must not pass. The trace is read from its
-        canonical JSON, so a dict subclass's own methods decide nothing, and
-        verify_loan_compliance() is run again on the role and rates it
-        records: it must verify and give exactly this trace, so a role
-        outside the vocabulary, a rate outside the guard's range or below
-        the market rate is refused (CodeRabbit, cubic, CodeAnt on #105). The
-        result must repeat the trace's role.
+        A hand-edited dict must not pass. The trace is snapshotted once, as
+        its canonical JSON read back, and only that snapshot is checked and
+        returned, so a dict subclass's own methods decide nothing and cannot
+        change it afterwards (CodeRabbit on #105). verify_loan_compliance()
+        is run again on the role and rates it records: it must verify and
+        give exactly this trace, so a role outside the vocabulary, a rate
+        outside the guard's range or below the market rate is refused
+        (CodeRabbit, cubic, CodeAnt on #105). The result must repeat the
+        trace's role.
         """
         try:
             trace = json.loads(canonical_json(audit_trace))
         except ValueError:
-            return "Audit trace has no canonical form."
+            return None, "Audit trace has no canonical form."
         inputs = trace.get("inputs") if type(trace) is dict else None
         if trace_constraint_id(trace, "") != LOAN_COMPLIANT.rule_id or type(inputs) is not dict:
-            return "Audit trace is missing or names another rule."
+            return None, "Audit trace is missing or names another rule."
         role, interest_rate, market_rate = (inputs.get(name) for name in ("borrower_role", "interest_rate", "market_rate"))
         if not all(type(value) is str for value in (role, interest_rate, market_rate)):
-            return "Audit trace does not record a role and two rates."
+            return None, "Audit trace does not record a role and two rates."
         # The lender only appears in the message; it decides nothing.
         redone = RelatedPartyGuard().verify_loan_compliance("LENDER", role, interest_rate, market_rate)
         if redone["verified"] is not True or canonical_json(redone["audit_trace"]) != canonical_json(trace):
-            return "Audit trace is not the one its inputs give."
+            return None, "Audit trace is not the one its inputs give."
         if result.get("borrower_role") != redone["borrower_role"]:
-            return "Result does not match its audit trace."
-        return None
+            return None, "Result does not match its audit trace."
+        return trace, None
 
     @staticmethod
     def to_diagnostic(result: Dict[str, Any]) -> TaxDiagnosticResult:
@@ -207,6 +209,10 @@ class RelatedPartyGuard:
         """
         audit_trace = result.get("audit_trace")
         outcome = audit_trace.get("outcome") if issubclass(type(audit_trace), dict) else None
+        if type(outcome) is not str:
+            # Only text is an outcome; a dict cannot be tested against the
+            # outcome set (CodeRabbit on #105).
+            outcome = None
         fields = {
             "constraint_id": trace_constraint_id(audit_trace, LOAN_SECTION_185.rule_id),
             "audit_trace": audit_trace,
@@ -226,7 +232,7 @@ class RelatedPartyGuard:
                 developer_fields=fields,
             )
 
-        failure = RelatedPartyGuard._compliance_failure(result, audit_trace)
+        trace, failure = RelatedPartyGuard._verified_trace(result, audit_trace)
         if failure is not None:
             return TaxDiagnosticResult.blocked(
                 agent_message="Related-party loan verification could not be completed.",
@@ -237,10 +243,10 @@ class RelatedPartyGuard:
             agent_message="Related-party loan verified.",
             developer_fields={
                 "constraint_id": LOAN_COMPLIANT.rule_id,
-                "statute": audit_trace.get("statute"),
-                "jurisdiction": audit_trace.get("jurisdiction"),
-                "audit_trace": audit_trace,
-                "borrower_role": result.get("borrower_role"),
+                "statute": trace["statute"],
+                "jurisdiction": trace["jurisdiction"],
+                "audit_trace": trace,
+                "borrower_role": trace["inputs"]["borrower_role"],
             },
-            evidence=audit_trace,
+            evidence=trace,
         )

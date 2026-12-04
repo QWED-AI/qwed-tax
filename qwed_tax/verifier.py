@@ -329,6 +329,9 @@ class TaxPreFlight:
                 "action": report["action"],
                 "checks": checks,
                 "checks_not_run": list(report["checks_not_run"]),
+                # Bound too, so a stored result cannot change the deduction
+                # it tells the caller to make (CodeRabbit on #105).
+                "advisories": list(report.get("advisories", [])),
             })
             return TaxDiagnosticResult.verified(
                 agent_message="Transaction pre-flight checks verified.",
@@ -348,11 +351,12 @@ class TaxPreFlight:
             developer_fields=fields,
         )
 
-    @staticmethod
-    def _bound_scope(result: TaxDiagnosticResult) -> Optional[Dict[str, Any]]:
-        """The action, checks_run and checks_not_run a composite result's
-        proof covers, or None unless it is an authoritative composite whose
-        bound checks' own proofs resolve.
+    @classmethod
+    def _bound_scope(cls, result: TaxDiagnosticResult) -> Optional[Dict[str, Any]]:
+        """The action, checks_run, checks_not_run and advisories a composite
+        result's proof covers, or None unless it is an authoritative
+        composite whose bound checks' own proofs resolve and whose checks
+        are a run of its action's checks.
 
         These are read from the hashed audit_trace, not from the other
         developer_fields, which the proof does not cover (CodeRabbit on
@@ -381,15 +385,28 @@ class TaxPreFlight:
             except ValueError:
                 return None
             names.append(check["name"])
-        return {"action": inputs.get("action"), "checks_run": names, "checks_not_run": list(not_run)}
+        action, advisories = inputs.get("action"), inputs.get("advisories")
+        if not issubclass(type(advisories), list) or not all(type(item) is str for item in advisories):
+            return None
+        # The checks must be ones the action runs, in its order, and
+        # checks_not_run what audit_transaction_diagnostic() lists for them,
+        # so a check bound under another action is refused (CodeRabbit on
+        # #105).
+        if type(action) is not str or action not in cls._ACTION_CHECKS:
+            return None
+        table = [check["name"] for check in cls._ACTION_CHECKS[action]]
+        if [name for name in table if name in names] != names or list(not_run) != cls._compute_checks_not_run(action, names):
+            return None
+        return {"action": action, "checks_run": names, "checks_not_run": list(not_run), "advisories": list(advisories)}
 
-    @staticmethod
-    def report_view(result: TaxDiagnosticResult) -> Dict[str, Any]:
+    @classmethod
+    def report_view(cls, result: TaxDiagnosticResult) -> Dict[str, Any]:
         """The audit_transaction() report dict for a composite result.
 
         allowed is True only for an authoritative composite (VERIFIED, its
-        proof_ref resolves, and so does each bound check's); its action,
-        checks_run and checks_not_run are then read from the hashed trace,
+        proof_ref resolves, so does each bound check's, and its checks are
+        a run of its action's checks); its action, checks_run,
+        checks_not_run and advisories are then read from the hashed trace,
         and it has no blocks. Otherwise these fields are read from
         developer_fields (a field that is not a list reads as []).
         advisories is present only when there are any.
@@ -400,10 +417,11 @@ class TaxPreFlight:
             value = fields.get(name)
             return list(value) if issubclass(type(value), list) else []
 
-        scope = TaxPreFlight._bound_scope(result)
+        scope = cls._bound_scope(result)
         if scope is not None:
             report = {"allowed": True, "action": scope["action"], "blocks": [],
                       "checks_run": scope["checks_run"], "checks_not_run": scope["checks_not_run"]}
+            advisories = scope["advisories"]
         else:
             report = {
                 "allowed": False,
@@ -412,7 +430,7 @@ class TaxPreFlight:
                 "checks_run": listed("checks_run"),
                 "checks_not_run": listed("checks_not_run"),
             }
-        advisories = listed("advisories")
+            advisories = listed("advisories")
         if advisories:
             report["advisories"] = advisories
         report["status"] = result.status.value
@@ -504,10 +522,11 @@ class TaxPreFlight:
             f"Supported claim shapes: {'; '.join(options)}."
         )
 
-    def _compute_checks_not_run(self, action: str, run_names: list[str]) -> list[str]:
-        all_names = [c["name"] for c in self._ACTION_CHECKS[action]]
+    @classmethod
+    def _compute_checks_not_run(cls, action: str, run_names: list[str]) -> list[str]:
+        all_names = [c["name"] for c in cls._ACTION_CHECKS[action]]
         not_run = [name for name in all_names if name not in run_names]
-        not_run.extend(self._KNOWN_GAPS.get(action, []))
+        not_run.extend(cls._KNOWN_GAPS.get(action, []))
         return list(dict.fromkeys(not_run))
 
     def _missing_fields(self, payload: Dict[str, Any], fields: tuple[str, ...]) -> list[str]:
@@ -614,8 +633,11 @@ class TaxPreFlight:
 
     def _check_capital_gains(self, intent: Dict[str, Any], report: Dict[str, Any]) -> TaxDiagnosticResult:
         dates = intent["dates"]
+        # Read once, so the dates bound below are the ones the term came
+        # from (Devin, cubic, CodeRabbit on #105).
+        buy, sell = dates["buy"], dates["sell"]
         try:
-            term = self.cg.determine_term(dates["buy"], dates["sell"], intent["asset_type"])
+            term = self.cg.determine_term(buy, sell, intent["asset_type"])
         except ValueError as exc:
             reason = f"Capital gains classification failed: {exc}"
             report["allowed"] = False
@@ -625,8 +647,8 @@ class TaxPreFlight:
         # the composite binds the dates read and the term derived from them
         # (Devin, CodeAnt on #105).
         report.setdefault("bound_facts", {})["capital_gains"] = {
-            "purchase_date": self._iso_date(dates["buy"]),
-            "sale_date": self._iso_date(dates["sell"]),
+            "purchase_date": self._iso_date(buy),
+            "sale_date": self._iso_date(sell),
             "term": term,
         }
         rate_check = self.cg.verify_tax_rate(intent["asset_type"], term, intent["claimed_rate"])

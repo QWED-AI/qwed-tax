@@ -94,15 +94,19 @@ class _ClaimsBool:
 
 
 class _LyingFacts(dict):
-    """Its own __getitem__ disagrees with what get() returned."""
+    """Its own get() and __getitem__ disagree with what it stores."""
+
+    def get(self, key, default=None):
+        raise AssertionError("the guard read the facts through the subclass's get()")
 
     def __getitem__(self, key):
-        return False
+        return True
 
 
 def test_facts_that_only_claim_bool_are_invalid(guard):
     facts = {"provides_tools": _ClaimsBool(), "reimburses_expenses": True, "indefinite_relationship": True}
     res = guard.verify_classification_claim("W2", facts)
+    assert res["verified"] is False
     assert res["audit_trace"]["outcome"] == "INVALID_FACTS"
     assert res["audit_trace"]["inputs"]["invalid_facts"] == ["provides_tools"]
 
@@ -110,18 +114,37 @@ def test_facts_that_only_claim_bool_are_invalid(guard):
 @pytest.mark.parametrize("facts", [None, [], "facts", type("Claims", (), {"__class__": property(lambda self: dict)})()])
 def test_facts_that_are_not_a_dict_are_invalid(guard, facts):
     res = guard.verify_classification_claim("W2", facts)
+    assert res["verified"] is False
     assert res["audit_trace"]["outcome"] == "INVALID_FACTS"
     assert res["audit_trace"]["inputs"]["invalid_facts"] == [
         "provides_tools", "reimburses_expenses", "indefinite_relationship",
     ]
 
 
-def test_facts_are_read_once(guard):
-    # The facts that were checked are the ones classified and recorded.
-    facts = _LyingFacts(provides_tools=True, reimburses_expenses=True, indefinite_relationship=True)
+def test_facts_are_read_from_storage_once(guard):
+    # cubic, CodeRabbit on #105: the facts are read from the dict's own
+    # storage, never through its get() or __getitem__, and the values read
+    # are the ones classified and recorded. It stores three False values,
+    # so a W2 claim is a misclassification.
+    facts = _LyingFacts(provides_tools=False, reimburses_expenses=False, indefinite_relationship=False)
     res = guard.verify_classification_claim("W2", facts)
-    assert res["verified"] is True
-    assert res["audit_trace"]["inputs"]["facts"]["provides_tools"] is True
+    assert res["verified"] is False
+    assert res["audit_trace"]["outcome"] == "MISCLASSIFICATION"
+    assert res["audit_trace"]["inputs"]["facts"] == {
+        "provides_tools": False, "reimburses_expenses": False, "indefinite_relationship": False,
+    }
+
+
+def test_ambiguous_and_invalid_claim_traces_record_the_facts_decided_on(guard):
+    # cubic on #105: these traces recorded the caller's whole dict.
+    mixed = {"provides_tools": True, "reimburses_expenses": False, "indefinite_relationship": False, "x": 1}
+    ambiguous = guard.verify_classification_claim("W2", mixed)
+    assert ambiguous["audit_trace"]["inputs"]["facts"] == {
+        "provides_tools": True, "reimburses_expenses": False, "indefinite_relationship": False,
+    }
+    invalid = guard.verify_classification_claim(7, dict(EMPLOYEE_FACTS, x=1))
+    assert invalid["audit_trace"]["outcome"] == "INVALID_CLAIM"
+    assert invalid["audit_trace"]["inputs"]["facts"] == EMPLOYEE_FACTS
 
 
 def test_invalid_facts_names_the_bad_fields(guard):

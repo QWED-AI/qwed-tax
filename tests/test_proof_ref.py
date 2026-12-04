@@ -1234,28 +1234,29 @@ def _with_value(intent, path, value):
 
 # Inputs that raise inside a guard's own type checks, on main as well:
 # objects that only claim str through __class__ (cubic, CodeRabbit on #105).
-# Any other exception fails the sweep.
+# Each maps to its exception type and the package module it is raised in;
+# any other exception, or one raised elsewhere, fails the sweep.
 _RAISES_ON_MAIN = {
-    ("capital_gains", ("asset_type",), "_Claims"): AttributeError,
-    ("capital_gains", ("claimed_rate",), "_Claims"): AttributeError,
-    ("capital_gains", ("claimed_rate",), "_LookAlike"): AttributeError,
-    ("economic_nexus", ("sales_data", "amount"), "_Claims"): TypeError,
-    ("expense_itc", ("expense_category",), "_Claims"): AttributeError,
-    ("expense_itc", ("expense_category",), "_LookAlike"): TypeError,
-    ("international_remittance", ("purpose",), "_Claims"): TypeError,
-    ("international_remittance", ("purpose",), "_LookAlike"): TypeError,
-    ("invoice_tds", ("claimed_deduction",), "_Claims"): TypeError,
-    ("invoice_tds", ("claimed_deduction",), "_LookAlike"): TypeError,
-    ("invoice_tds", ("service_type",), "_Claims"): AttributeError,
-    ("startup_valuation", ("claimed_shares",), "_Claims"): TypeError,
-    ("startup_valuation", ("claimed_shares",), "_LookAlike"): TypeError,
-    ("trader_setoff", ("loss_amount",), "_Claims"): TypeError,
-    ("trader_setoff", ("loss_head",), "_Claims"): AttributeError,
-    ("trader_setoff", ("loss_head",), "_LookAlike"): AttributeError,
-    ("trader_setoff", ("offset_head",), "_Claims"): AttributeError,
-    ("trader_setoff", ("offset_head",), "_LookAlike"): AttributeError,
-    ("worker_classification", ("worker_type",), "_Claims"): AttributeError,
-    ("worker_classification", ("worker_type",), "_LookAlike"): TypeError,
+    ("capital_gains", ("asset_type",), "_Claims"): (AttributeError, "capital_gains_guard.py"),
+    ("capital_gains", ("claimed_rate",), "_Claims"): (AttributeError, "capital_gains_guard.py"),
+    ("capital_gains", ("claimed_rate",), "_LookAlike"): (AttributeError, "numeric.py"),
+    ("economic_nexus", ("sales_data", "amount"), "_Claims"): (TypeError, "numeric.py"),
+    ("expense_itc", ("expense_category",), "_Claims"): (AttributeError, "indirect_tax_guard.py"),
+    ("expense_itc", ("expense_category",), "_LookAlike"): (TypeError, "indirect_tax_guard.py"),
+    ("international_remittance", ("purpose",), "_Claims"): (TypeError, "remittance_guard.py"),
+    ("international_remittance", ("purpose",), "_LookAlike"): (TypeError, "remittance_guard.py"),
+    ("invoice_tds", ("claimed_deduction",), "_Claims"): (TypeError, "claims.py"),
+    ("invoice_tds", ("claimed_deduction",), "_LookAlike"): (TypeError, "claims.py"),
+    ("invoice_tds", ("service_type",), "_Claims"): (AttributeError, "tds_guard.py"),
+    ("startup_valuation", ("claimed_shares",), "_Claims"): (TypeError, "claims.py"),
+    ("startup_valuation", ("claimed_shares",), "_LookAlike"): (TypeError, "claims.py"),
+    ("trader_setoff", ("loss_amount",), "_Claims"): (TypeError, "numeric.py"),
+    ("trader_setoff", ("loss_head",), "_Claims"): (AttributeError, "speculation_guard.py"),
+    ("trader_setoff", ("loss_head",), "_LookAlike"): (AttributeError, "speculation_guard.py"),
+    ("trader_setoff", ("offset_head",), "_Claims"): (AttributeError, "speculation_guard.py"),
+    ("trader_setoff", ("offset_head",), "_LookAlike"): (AttributeError, "speculation_guard.py"),
+    ("worker_classification", ("worker_type",), "_Claims"): (AttributeError, "classification_guard.py"),
+    ("worker_classification", ("worker_type",), "_LookAlike"): (TypeError, "classification_guard.py"),
 }
 
 
@@ -1294,8 +1295,13 @@ class TestPreFlightCompositeSweep:
         intent = _with_value(_PREFLIGHT_BASELINES[name], path, variant)
         expected = _RAISES_ON_MAIN.get((name, path, type(variant).__name__))
         if expected is not None:
-            with pytest.raises(expected):
+            kind, module = expected
+            with pytest.raises(kind) as raised:
                 preflight.audit_transaction_diagnostic(intent)
+            # Raised in that guard or parser, not in the composite or the
+            # report (CodeRabbit on #105).
+            frames = [entry for entry in raised.traceback if "qwed_tax" in pathlib.Path(entry.path).parts]
+            assert pathlib.Path(frames[-1].path).name == module
             return
         result = preflight.audit_transaction_diagnostic(intent)
         report = TaxPreFlight.report_view(result)
@@ -1491,9 +1497,10 @@ class TestBuildTraceCopiesPlainValues:
         assert res["verified"] is False
         assert res["audit_trace"]["outcome"] == "AMBIGUOUS"
 
-    def test_ambiguous_classification_keeps_duplicate_fact_names(self):
-        # The AMBIGUOUS path records the caller's facts; it still returns its
-        # refusal rather than raising.
+    def test_ambiguous_classification_records_only_the_facts_it_decided_on(self):
+        # #103 kept duplicate fact names here because the AMBIGUOUS path
+        # recorded the caller's whole dict. Since #105 (cubic) it records
+        # the three facts it decided on, and still returns its refusal.
         class Key(str):
             __hash__ = object.__hash__
 
@@ -1504,8 +1511,10 @@ class TestBuildTraceCopiesPlainValues:
                  Key("note"): "a", Key("note"): "b"}
         res = ClassificationGuard().verify_classification_claim("W2", facts)
         assert res["verified"] is False
-        recorded = res["audit_trace"]["inputs"]["facts"]
-        assert sorted(v for k, v in recorded.items() if str.__str__(k) == "note") == ["a", "b"]
+        assert res["audit_trace"]["outcome"] == "AMBIGUOUS"
+        assert res["audit_trace"]["inputs"]["facts"] == {
+            "provides_tools": True, "reimburses_expenses": False, "indefinite_relationship": False,
+        }
 
     def test_inputs_whose_truth_test_lies_are_copied(self):
         # cubic on #103: inputs were tested for truth, so a non-empty dict

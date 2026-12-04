@@ -88,10 +88,12 @@ class ClassificationGuard:
         """The required facts, each read once, and the names of those that
         are missing or not bools. The real types are checked, so an object
         that only claims to be a dict or a bool through __class__ is refused
-        (#60: the facts are now recorded in the trace and hashed)."""
+        (#60: the facts are now recorded in the trace and hashed). They are
+        read from the dict's own storage, so a subclass's get() cannot
+        supply other values (cubic, CodeRabbit on #105)."""
         if not issubclass(type(facts), dict):
             return {}, list(_REQUIRED_FACTS)
-        read = {name: facts.get(name) for name in _REQUIRED_FACTS}
+        read = {name: dict.get(facts, name) for name in _REQUIRED_FACTS}
         return read, [name for name, value in read.items() if type(value) is not bool]
 
     def verify_classification_claim(self, llm_claim: str, facts: Dict[str, Any]) -> Dict[str, Any]:
@@ -128,8 +130,9 @@ class ClassificationGuard:
                     "Ambiguous classification: facts contain mixed employee/contractor indicators. "
                     "Cannot deterministically classify — manual review required."
                 ),
+                # The facts decided on, not the caller's whole dict (cubic on #105).
                 "audit_trace": build_trace(
-                    IRS_COMMON_LAW, "AMBIGUOUS", {"facts": facts}
+                    IRS_COMMON_LAW, "AMBIGUOUS", {"facts": decision_facts}
                 ),
             }
 
@@ -139,7 +142,7 @@ class ClassificationGuard:
                 "verified": False,
                 "error": "Invalid worker classification claim. Expected a non-empty string.",
                 "audit_trace": build_trace(
-                    IRS_COMMON_LAW, "INVALID_CLAIM", {"facts": facts}
+                    IRS_COMMON_LAW, "INVALID_CLAIM", {"facts": decision_facts}
                 ),
             }
 

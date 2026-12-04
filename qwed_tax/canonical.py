@@ -13,7 +13,10 @@ tuple and a mapping (an object that only claims one of these through its
 __class__, as a Mock(spec=bool) does, included), and a mapping or sequence
 that raises while it is read.
 Arrays and objects nested more than MAX_DEPTH levels deep, which includes
-any cyclic value, are refused too, so no input can raise RecursionError.
+any cyclic value, are refused too, so no input can raise RecursionError,
+and so is a payload holding more than MAX_VALUES values: one that repeats
+a shared container (a tuple of a tuple of ..., each held twice) has text
+exponentially longer than itself.
 
 Integers are written as the IEEE-754 double they equal, as RFC 8785
 requires. One above 2**53 is accepted only when a double holds it exactly,
@@ -27,6 +30,7 @@ This is a port of the canonicalizer in qwed-verification
 (src/qwed_new/core/verification_context.py, _canonical_json), which hashes
 VerificationContext documents. QWED-Tax does not depend on that package,
 so the code is carried here rather than imported. It adds the depth bound,
+the value budget,
 the duplicate-key check, ValueError for a value that raises while it is
 read, reading each value's type from type(value) rather than its __class__,
 and writing a str, int or float subclass (keys included) as its plain
@@ -44,6 +48,11 @@ from typing import Any, Tuple
 # cyclic value never ends, so it is refused here instead of exhausting the
 # interpreter stack.
 MAX_DEPTH = 100
+
+# Most values (scalars, arrays and objects, each counted) written for one
+# payload. Audit traces hold dozens; the bound keeps hashing a payload
+# that repeats a shared container linear instead of exponential.
+MAX_VALUES = 100_000
 
 
 def has_unpaired_surrogate(text: str) -> bool:
@@ -138,7 +147,21 @@ def _canonical_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _canonical_object(value: Mapping[Any, Any], depth: int) -> str:
+class _Budget:
+    """Values left to write in one payload (MAX_VALUES)."""
+
+    __slots__ = ("left",)
+
+    def __init__(self) -> None:
+        self.left = MAX_VALUES
+
+    def spend(self) -> None:
+        self.left -= 1
+        if self.left < 0:
+            raise ValueError(f"proof_ref payload holds more than {MAX_VALUES} values")
+
+
+def _canonical_object(value: Mapping[Any, Any], depth: int, budget: _Budget) -> str:
     # One read of the mapping, so the keys checked are the keys written.
     entries = []
     names = set()
@@ -155,10 +178,15 @@ def _canonical_object(value: Mapping[Any, Any], depth: int) -> str:
         names.add(name)
         entries.append((name, item))
     entries.sort(key=lambda entry: entry[0].encode("utf-16-be"))
-    return "{" + ",".join(_canonical_string(name) + ":" + _canonical(item, depth) for name, item in entries) + "}"
+    return "{" + ",".join(
+        _canonical_string(name) + ":" + _canonical(item, depth, budget) for name, item in entries
+    ) + "}"
 
 
-def _canonical(value: Any, depth: int) -> str:
+def _canonical(value: Any, depth: int, budget: _Budget) -> str:
+    # Every value counts, so shared containers cannot multiply the work
+    # past MAX_VALUES (Devin, cubic on #103).
+    budget.spend()
     # The type comes from type(value), never from the object's own
     # __class__, which isinstance falls back to: an object that only claims
     # a type (a Mock(spec=bool) does) is not written as that type
@@ -183,15 +211,15 @@ def _canonical(value: Any, depth: int) -> str:
                 f"proof_ref payload is nested more than {MAX_DEPTH} levels deep, or is cyclic"
             )
         if issubclass(kind, Mapping):
-            return _canonical_object(value, depth + 1)
-        return "[" + ",".join(_canonical(item, depth + 1) for item in value) + "]"
+            return _canonical_object(value, depth + 1, budget)
+        return "[" + ",".join(_canonical(item, depth + 1, budget) for item in value) + "]"
     raise ValueError(f"unsupported type in proof_ref payload: {type(value).__name__}")
 
 
 def canonical_json(value: Any) -> str:
     """The RFC 8785 serialization of value, or ValueError if it has none."""
     try:
-        return _canonical(value, 0)
+        return _canonical(value, 0, _Budget())
     except ValueError:
         raise
     except RecursionError:
@@ -204,4 +232,4 @@ def canonical_json(value: Any) -> str:
         raise ValueError(f"proof_ref payload could not be read: {type(exc).__name__}") from exc
 
 
-__all__ = ["MAX_DEPTH", "canonical_json", "has_unpaired_surrogate"]
+__all__ = ["MAX_DEPTH", "MAX_VALUES", "canonical_json", "has_unpaired_surrogate"]

@@ -192,11 +192,13 @@ def build_trace(
         "statute": rule.statute,
         "jurisdiction": rule.jurisdiction,
         "outcome": outcome,
-        "inputs": _plain_copy(inputs, 0) if inputs else {},
+        # Tested against None, not for truth: a dict subclass's own
+        # __bool__ or __len__ decides nothing here (cubic on #103).
+        "inputs": _plain_copy(inputs, 0, {}) if inputs is not None else {},
     }
 
 
-def _plain_copy(value: Any, depth: int) -> Any:
+def _plain_copy(value: Any, depth: int, memo: Dict[int, Any]) -> Any:
     """A copy of trace inputs that records what the guard read.
 
     A str, int or float subclass becomes its plain value, and dicts, lists
@@ -204,24 +206,48 @@ def _plain_copy(value: Any, depth: int) -> Any:
     caller's object runs: a str subclass whose __deepcopy__ returned other
     text put that text in the trace (CodeRabbit on #103). Enum members and
     other values are deep-copied as before; so is anything nested deeper
-    than the hasher accepts, which it then refuses.
+    than the hasher accepts, which it then refuses. memo is shared with
+    those deep copies, so each container is copied once.
     """
     kind = type(value)
     if value is None or kind is bool or issubclass(kind, Enum) or depth > MAX_DEPTH:
-        return copy.deepcopy(value)
+        return copy.deepcopy(value, memo)
     if issubclass(kind, str):
         return str.__str__(value)
     if issubclass(kind, int):
         return int.__int__(value)
     if issubclass(kind, float):
         return float.__float__(value)
-    if issubclass(kind, dict):
-        return {_plain_copy(key, depth + 1): _plain_copy(item, depth + 1) for key, item in dict.items(value)}
-    if issubclass(kind, list):
-        return [_plain_copy(item, depth + 1) for item in list.__iter__(value)]
-    if issubclass(kind, tuple):
-        return tuple(_plain_copy(item, depth + 1) for item in tuple.__iter__(value))
-    return copy.deepcopy(value)
+    if issubclass(kind, (dict, list, tuple)):
+        return _plain_container(value, depth, memo)
+    return copy.deepcopy(value, memo)
+
+
+def _plain_container(value: Any, depth: int, memo: Dict[int, Any]) -> Any:
+    """_plain_copy of a dict, list or tuple, copied once however often it
+    is referenced: without the memo, a list holding itself twice was
+    expanded as a binary tree down to the depth bound (Devin, cubic on
+    #103). A dict or list is registered before its items are copied, so one
+    that contains itself gives a copy that does too, which the hasher
+    refuses."""
+    key = id(value)
+    if key in memo:
+        return memo[key]
+    if isinstance(value, dict):
+        copied_dict: Dict[Any, Any] = {}
+        memo[key] = copied_dict
+        for name, item in dict.items(value):
+            copied_dict[_plain_copy(name, depth + 1, memo)] = _plain_copy(item, depth + 1, memo)
+        return copied_dict
+    if isinstance(value, list):
+        copied_list: list = []
+        memo[key] = copied_list
+        copied_list.extend(_plain_copy(item, depth + 1, memo) for item in list.__iter__(value))
+        return copied_list
+    copied_tuple = tuple(_plain_copy(item, depth + 1, memo) for item in tuple.__iter__(value))
+    # A tuple can only reach itself through a dict or list, which is
+    # registered already; keep the first copy if that happened.
+    return memo.setdefault(key, copied_tuple)
 
 
 def trace_proof_ref(trace: Dict[str, Any]) -> str:

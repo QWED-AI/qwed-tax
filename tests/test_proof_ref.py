@@ -25,7 +25,7 @@ from pydantic import ValidationError
 
 from qwed_tax import TaxPreFlight, resolve_proof_ref
 from qwed_tax.audit import TDS_194J, build_trace, trace_proof_ref
-from qwed_tax.canonical import MAX_DEPTH, canonical_json, has_unpaired_surrogate
+from qwed_tax.canonical import MAX_DEPTH, MAX_VALUES, canonical_json, has_unpaired_surrogate
 from qwed_tax.diagnostics import TaxDiagnosticResult, TaxDiagnosticStatus, compute_proof_ref
 from qwed_tax.guards.capital_gains_guard import CapitalGainsGuard
 from qwed_tax.guards.classification_guard import ClassificationGuard
@@ -348,6 +348,27 @@ class TestCanonicalJson:
         assert has_unpaired_surrogate(_SlyText("Acme")) is False
         assert has_unpaired_surrogate(Raising("Acme\udfff")) is True
         assert has_unpaired_surrogate(Raising("Acme")) is False
+
+    def test_value_budget_bounds(self):
+        # Devin, cubic on #103: every value counts, the list included.
+        under = [0] * (MAX_VALUES - 1)
+        over = [0] * MAX_VALUES
+        assert canonical_json(under).startswith("[0,0")
+        with pytest.raises(ValueError, match="more than 100000 values"):
+            canonical_json(over)
+
+    @pytest.mark.parametrize("kind", [tuple, list])
+    def test_shared_containers_past_the_budget_are_refused_quickly(self, kind):
+        # Sixty levels, each holding the level below twice: far under the
+        # depth bound, but its text would be 2**60 values long.
+        value = kind()
+        for _ in range(60):
+            value = kind([value, value])
+        evidence = {"x": value}
+        with pytest.raises(ValueError, match="more than 100000 values"):
+            canonical_json(evidence)
+        with pytest.raises(ValueError, match="more than 100000 values"):
+            TaxDiagnosticResult.verified("ok", {}, evidence)
 
     def test_native_booleans_are_still_written(self):
         assert canonical_json({"t": True, "f": False, "n": [True, False, None]}) == (
@@ -1203,6 +1224,54 @@ class TestBuildTraceCopiesPlainValues:
         assert recorded["n"] is None
         assert recorded["head"] is TaxHead.SALARY
         assert recorded["amount"] == Decimal("1.5")
+
+    def test_shared_container_is_copied_once(self):
+        shared = [1, 2]
+        recorded = build_trace(TDS_194J, "OK", {"a": shared, "b": (shared, shared)})["inputs"]
+        assert recorded["a"] == [1, 2]
+        assert recorded["a"] is not shared
+        assert recorded["b"][0] is recorded["a"]
+        assert recorded["b"][1] is recorded["a"]
+
+    @pytest.mark.parametrize("shape", ["branching-list", "through-tuple"])
+    def test_cycles_are_copied_once_and_refused_by_the_hasher(self, shape):
+        # Devin, cubic on #103: a list holding itself twice was expanded as a
+        # binary tree down to the depth bound.
+        if shape == "branching-list":
+            value = []
+            value.extend([value, value])
+        else:
+            holder = []
+            value = (holder,)
+            holder.append(value)
+        trace = build_trace(TDS_194J, "OK", {"facts": {"extra": value}})
+        copied = trace["inputs"]["facts"]["extra"]
+        if shape == "branching-list":
+            assert copied[0] is copied
+            assert copied[1] is copied
+        else:
+            assert copied[0][0] is copied
+        with pytest.raises(ValueError, match="nested more than"):
+            trace_proof_ref(trace)
+
+    def test_inputs_whose_truth_test_lies_are_copied(self):
+        # cubic on #103: inputs were tested for truth, so a non-empty dict
+        # subclass saying it was empty was recorded as {}.
+        class SaysEmpty(dict):
+            def __bool__(self):
+                return False
+
+            def __len__(self):
+                return 0
+
+        class TruthRaises(dict):
+            def __bool__(self):
+                raise TypeError("no truth value")
+
+        assert build_trace(TDS_194J, "OK", SaysEmpty(a=1))["inputs"] == {"a": 1}
+        assert build_trace(TDS_194J, "OK", TruthRaises(a=1))["inputs"] == {"a": 1}
+        assert build_trace(TDS_194J, "OK", None)["inputs"] == {}
+        assert build_trace(TDS_194J, "OK", {})["inputs"] == {}
 
     def test_inputs_are_still_copied(self):
         inputs = {"items": [1, {"a": 2}]}

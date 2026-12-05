@@ -7,6 +7,7 @@ a check. A composite result binds that run, and only that run.
 """
 import copy
 import json
+import re
 from decimal import Decimal
 
 import pytest
@@ -648,10 +649,8 @@ def _subclass_pairs(value):
         return []
     if isinstance(value, str):
         pairs = [(_HostileStr(value), value)]
-        try:
+        if re.fullmatch(r"\d+(\.\d+)?", value):
             pairs.append((_HostileDecimal(value), Decimal(value)))
-        except ArithmeticError:
-            pass
         return pairs
     if isinstance(value, int):
         return [(_HostileInt(value), value), (_HostileFloat(value), float(value)), (_HostileDecimal(value), Decimal(value))]

@@ -1,8 +1,8 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/qwed-lockup-white.svg">
-  <img src="assets/qwed-lockup.svg" alt="QWED" height="56">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/QWED-AI/qwed-tax/main/assets/qwed-lockup-white.svg">
+  <img src="https://raw.githubusercontent.com/QWED-AI/qwed-tax/main/assets/qwed-lockup.svg" alt="QWED" height="56">
 </picture>
 
 # 💸 QWED-Tax
@@ -23,7 +23,7 @@ powered by Z3 and Decimal math.
 [![QWED Security](https://img.shields.io/badge/GitHub_Marketplace-QWED_Security_%E2%9C%93-2ea44f?style=flat&logo=github&logoColor=white)](https://github.com/marketplace/qwed-security)
 [![PyPI](https://img.shields.io/pypi/v/qwed-tax?color=blue&logo=pypi&logoColor=white)](https://pypi.org/project/qwed-tax/)
 [![NPM](https://img.shields.io/npm/v/@qwed-ai/tax?color=red&logo=npm&logoColor=white)](https://www.npmjs.com/package/@qwed-ai/tax)
-[![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](https://github.com/QWED-AI/qwed-tax/blob/main/LICENSE)
 
 </div>
 
@@ -221,7 +221,9 @@ if (!result.allowed) {
 }
 ```
 
-> 🔐 **Fail-Closed Contract:** `TaxPreFlight` is strict by design. Missing, ambiguous, or unsupported intent payloads are blocked (`allowed = false`) rather than treated as a successful verification.
+> ⚠️ **The TypeScript SDK does not fail closed yet ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)).** `TaxPreFlight.audit` ignores `action` and runs only the checks whose fields are present: classification when `worker_facts` is given, nexus when `sales_data` is given. An intent with neither, `{}` included, returns `allowed: true` with no check run. Treat `allowed: true` from the TypeScript SDK as "no check failed", not as a verification.
+
+> 🔐 **Fail-Closed Contract (Python):** the Python `TaxPreFlight` is strict by design. Missing, ambiguous, or unsupported intent payloads are blocked (`allowed = false`) rather than treated as a successful verification.
 
 ## ⚡ Usage (Frontend)
 ```python
@@ -259,7 +261,7 @@ Check the `examples/` directory for runnable scripts:
 
 ## 🗺️ Roadmap
 Expanding verification guard coverage to more jurisdictions and tax rules.
-Check out our **[Detailed Roadmap](ROADMAP.md)** for 2026 plans including:
+Check out our **[Detailed Roadmap](https://github.com/QWED-AI/qwed-tax/blob/main/ROADMAP.md)** for 2026 plans including:
 - 🇬🇧 UK (HMRC) & 🇨🇦 Canada (CRA) Verification Guards
 - Transfer Pricing & BEPS Verification Guards
 - ERP Verification Connectors — verify tax decisions before they enter SAP/Oracle
@@ -276,7 +278,7 @@ Check out our **[Detailed Roadmap](ROADMAP.md)** for 2026 plans including:
 
 ## 🤝 Contributing
 We welcome contributions from Tax Experts and Developers!
-See **[CONTRIBUTING.md](CONTRIBUTING.md)** for guidelines.
+See **[CONTRIBUTING.md](https://github.com/QWED-AI/qwed-tax/blob/main/CONTRIBUTING.md)** for guidelines.
 
 ## 📄 License
 Apache 2.0

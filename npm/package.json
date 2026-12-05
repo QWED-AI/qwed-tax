@@ -21,8 +21,8 @@
     "scripts": {
         "build": "tsc",
         "test": "npm run build && node --test test/index.test.js",
-        "prepack": "node -e \"for (const f of ['LICENSE', 'NOTICE', 'README.md']) require('fs').copyFileSync('../' + f, f)\"",
-        "postpack": "node -e \"for (const f of ['LICENSE', 'NOTICE', 'README.md']) require('fs').rmSync(f, { force: true })\""
+        "prepack": "node scripts/pack-extras.js copy",
+        "postpack": "node scripts/pack-extras.js clean"
     },
     "keywords": [
         "tax",

@@ -99,7 +99,7 @@ These false VERIFIED results are closed in this release. Each was reproduced on 
     - **Blocked under Section 17(5):** food and beverage, catering, restaurant service, club membership, health and life insurance, motor vehicle, and personal consumption.
     - **Gifts to employees:** eligible up to ₹50,000 and blocked above it.
     - **Anything else:** outcome `UNKNOWN_CATEGORY` (rule `ITC_UNKNOWN_CATEGORY`, UNVERIFIABLE). A category whose text contains "personal" is blocked as personal consumption first.
-    - **Aliases:** case, spaces, hyphens and underscores are ignored, and `&` reads as "and". These are accepted:
+    - **Aliases:** case is ignored, `&` reads as "and", and a run of spaces, hyphens or underscores counts as one underscore, so `raw materials` and `Raw-Materials` are `RAW_MATERIALS`; `rawmaterials` is not recognised. These are accepted:
       - food and beverages, food beverage(s);
       - catering service(s), outdoor catering;
       - restaurant(s), restaurant services;
@@ -117,7 +117,7 @@ These false VERIFIED results are closed in this release. Each was reproduced on 
   - A `tax_paid` above the exact 40% of `amount` is blocked under rule `ITC_TAX_ABOVE_MAXIMUM_RATE`, with one allowance for invoice rounding: a whole-paise `tax_paid` no greater than the larger of IGST and CGST + SGST, each rounded half up to the paisa, verifies (`400.00` on `999.99`). A sub-paise `tax_paid` above the exact 40% is blocked. `amount` is the taxable value, excluding GST.
 - **Related party (#66).**
   - A role that mentions a director, partner, board or relative is a `SECTION_185_VIOLATION`.
-  - Only these roles pass the Section 185 screen: employee, wholly owned subsidiary, third party and unrelated company. Case, spaces, hyphens and underscores are ignored. These aliases are accepted:
+  - Only these roles pass the Section 185 screen: employee, wholly owned subsidiary, third party and unrelated company. Case is ignored, and a run of spaces, hyphens or underscores counts as one underscore, so `third party` and `Third-Party` are `THIRD_PARTY`; `thirdparty` is not recognised. These aliases are accepted:
     - employees;
     - wholly owned subsidiaries, and wholly owned subsidiary company;
     - third parties;
@@ -151,7 +151,7 @@ These false VERIFIED results are closed in this release. Each was reproduced on 
 ### Documentation and packaging
 - Links and contact addresses moved to qwedai.tech (#91). The PyPI and npm pages pick this up with this release.
 - `NOTICE` and `TRADEMARKS.md` added, and `CONTRIBUTING.md` states the licensing terms (#92). The npm package ships `LICENSE` and `NOTICE` (#93).
-- The README names the three reciprocity pairs `ReciprocityGuard` covers (#94). It also notes claims, proofs, the composite pre-flight result and the ITC category list, and its usage comments show the messages the guards print. It uses the current QWED logo (`assets/qwed-lockup.svg`, with a white version for dark mode), the same as qwed-verification.
+- The README names the three reciprocity pairs `ReciprocityGuard` covers (#94). It also notes claims, proofs, the composite pre-flight result and the ITC category list, and its usage comments show the messages the guards print. It uses the current QWED logo (`assets/qwed-lockup.svg`, with a white version for dark mode), the same as qwed-verification. The logo and the links to `LICENSE`, `ROADMAP.md` and `CONTRIBUTING.md` are absolute URLs, so they work on PyPI and npm too, where relative paths do not resolve. The fail-closed contract note is now scoped to the Python `TaxPreFlight`.
 - The npm package ships the README, and `package.json` names the repository, homepage and issue tracker. It now packs only `dist/`, `LICENSE`, `NOTICE` and the README, without `src/`, `test/` and `tsconfig.json`.
 - PyPI metadata declares classifiers, including `Development Status :: 4 - Beta` (#85).
 - `examples/demo_payroll.py`, `examples/demo_withholding.py` and `examples/demo_advanced.py` run again. They imported modules that no longer exist, or read result keys that are gone (same in 0.2.1).
@@ -165,7 +165,7 @@ These are not fixed in 0.3.0:
 - #72: the set-off guards verify some prohibited set-offs.
 - #59, #74, #77, #86, #87, #88, #89, #90: statutory values and domain rules still to correct.
 - #67: wrong-typed fields can raise instead of blocking in some guards.
-- #71: the npm SDK's `TaxPreFlight.audit` has intake and classification residuals, and still returns `{allowed, blocks}`.
+- #71: the npm SDK's `TaxPreFlight.audit` does not fail closed. It ignores `action` and returns `allowed: true` when none of its checks runs, `{}` included. It also has classification residuals, and it still returns `{allowed, blocks}`. The README says so next to the TypeScript example.
 
 ### Tests
 - Python suite: 3949 passed (0.2.1: 312). npm suite: 31 passed (0.2.1: 25).

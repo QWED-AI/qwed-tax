@@ -131,7 +131,7 @@ These false VERIFIED results are closed in this release. Each was reproduced on 
 ### Documentation and packaging
 - Links and contact addresses moved to qwedai.tech (#91). The PyPI and npm pages pick this up with this release.
 - `NOTICE` and `TRADEMARKS.md` added, and `CONTRIBUTING.md` states the licensing terms (#92). The npm package ships `LICENSE` and `NOTICE` (#93).
-- The README names the three reciprocity pairs `ReciprocityGuard` covers (#94). It also notes claims, proofs, the composite pre-flight result and the ITC category list, and its usage comments show the messages the guards print.
+- The README names the three reciprocity pairs `ReciprocityGuard` covers (#94). It also notes claims, proofs, the composite pre-flight result and the ITC category list, and its usage comments show the messages the guards print. It uses the current QWED logo (`assets/qwed-lockup.svg`, with a white version for dark mode), the same as qwed-verification.
 - `examples/demo_payroll.py`, `examples/demo_withholding.py` and `examples/demo_advanced.py` run again. They imported modules that no longer exist, or read result keys that are gone (same in 0.2.1).
 
 ### Known issues

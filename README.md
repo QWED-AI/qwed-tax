@@ -1,6 +1,9 @@
 <div align="center">
 
-<img src="assets/logo.png" alt="QWED Logo" width="140" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/qwed-lockup-white.svg">
+  <img src="assets/qwed-lockup.svg" alt="QWED" height="56">
+</picture>
 
 # 💸 QWED-Tax
 

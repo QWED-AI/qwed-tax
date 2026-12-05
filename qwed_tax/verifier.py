@@ -142,6 +142,29 @@ class TaxPreFlight:
         ],
     }
 
+    # The fields that make a check run whatever the action (#108), so a
+    # claim the intent carries is never ignored. Each is a field only that
+    # check reads; fields several checks share (amount, state, dates,
+    # purpose, discount, interest_rate, market_rate, investment_amount) do
+    # not start a check on their own.
+    _CLAIM_KEYS: ClassVar[dict[str, tuple[str, ...]]] = {
+        "worker_classification": ("worker_type", "worker_facts"),
+        "economic_nexus": ("sales_data", "claimed_collects_tax", "tax_decision"),
+        "trader_setoff": ("loss_head", "offset_head", "loss_amount"),
+        "capital_gains": ("asset_type", "claimed_rate"),
+        "corporate_loans": ("lender_type", "borrower_role"),
+        "startup_valuation": ("investment_round", "cap_price", "next_round_price", "claimed_shares"),
+        "international_remittance": ("remittance_amount_usd", "fy_usage"),
+        "expense_itc": ("expense_category", "tax_paid"),
+        "invoice_tds": ("service_type", "ytd_payment", "claimed_deduction"),
+    }
+
+    # Every check by name, in a fixed order: the order other actions'
+    # checks run in after the action's own.
+    _CHECKS_BY_NAME: ClassVar[dict[str, dict[str, Any]]] = {
+        check["name"]: check for checks in _ACTION_CHECKS.values() for check in checks
+    }
+
     def __init__(self):
         self.classifier = ClassificationGuard()
         self.nexus = NexusGuard()
@@ -182,6 +205,10 @@ class TaxPreFlight:
                       "remit_money" | "expense_claim" | "pay_invoice",
             ...
         }
+
+        The action's checks run first. Every other check whose claim fields
+        the intent carries (_CLAIM_KEYS) runs too and must pass, so a claim
+        is never ignored (#108).
 
         Returns the report dict: allowed, action, blocks, checks_run,
         checks_not_run and, when there are any, advisories; plus status,
@@ -247,14 +274,23 @@ class TaxPreFlight:
             "checks_not_run": [],
         }
 
-        selected_checks = self._select_checks(canonical_action, intent)
-        if not selected_checks:
+        selected_checks = self._with_claimed_checks(
+            canonical_action, intent, self._select_checks(canonical_action, intent)
+        )
+        if not self._names_own_check(canonical_action, [check["name"] for check in selected_checks]):
             report["allowed"] = False
             report["blocks"].append(self._format_missing_claim_message(canonical_action))
             report["checks_not_run"] = self._compute_checks_not_run(
                 canonical_action, []
             )
             return report, []
+
+        for check in selected_checks:
+            dispatch_error = self._check_dispatch_error(canonical_action, check)
+            if dispatch_error is not None:
+                blocked = self._blocked_report(dispatch_error, action=canonical_action)
+                blocked["checks_not_run"] = self._compute_checks_not_run(canonical_action, [])
+                return blocked, []
 
         unsupported = self._unsupported_reason(selected_checks, intent)
         if unsupported is not None:
@@ -358,7 +394,8 @@ class TaxPreFlight:
         """The action, checks_run, checks_not_run and advisories a composite
         result's proof covers, or None unless it is an authoritative
         composite whose bound checks' own proofs resolve and whose checks
-        are a run of its action's checks.
+        are a run audit_transaction_diagnostic() can give: the action's
+        checks, then the other checks the intent claimed (#108).
 
         These are read from the hashed audit_trace, not from the other
         developer_fields, which the proof does not cover (CodeRabbit on
@@ -379,14 +416,19 @@ class TaxPreFlight:
             return None
         if type(advisories) is not list or not all(type(item) is str for item in advisories):
             return None
-        # The checks must be ones the action runs, in its order, and
-        # checks_not_run what audit_transaction_diagnostic() lists for them,
-        # so a check bound under another action is refused (CodeRabbit on
-        # #105).
+        # The checks must be a run audit_transaction_diagnostic() can give:
+        # at least one of the action's own checks, each check once, the
+        # action's in its order and then the other checks the intent
+        # claimed (#108) in a fixed order; and checks_not_run what it lists
+        # for them. So a composite with none of the action's checks, or
+        # with checks out of order, is refused (CodeRabbit on #105).
         if type(action) is not str or action not in cls._ACTION_CHECKS:
             return None
-        table = [check["name"] for check in cls._ACTION_CHECKS[action]]
-        if [name for name in table if name in names] != names or not_run != cls._compute_checks_not_run(action, names):
+        if (
+            not cls._names_own_check(action, names)
+            or cls._run_order(action, set(names)) != names
+            or not_run != cls._compute_checks_not_run(action, names)
+        ):
             return None
         return {"action": action, "checks_run": names, "checks_not_run": not_run, "advisories": advisories}
 
@@ -441,7 +483,7 @@ class TaxPreFlight:
 
         allowed is True only for an authoritative composite (VERIFIED, its
         proof_ref resolves, so does each bound check's, and its checks are
-        a run of its action's checks); its action, checks_run,
+        a run audit_transaction_diagnostic() can give); its action, checks_run,
         checks_not_run and advisories are then read from the hashed trace,
         and it has no blocks. Otherwise these fields are read from
         developer_fields (a field that is not a list reads as []).
@@ -484,14 +526,21 @@ class TaxPreFlight:
         so a check is never silently skipped.
         """
         for check in self._ACTION_CHECKS[action]:
-            name = check.get("name")
-            handler = check.get("handler")
-            if not isinstance(handler, str) or handler not in self._handlers:
-                return f"Action '{action}' check '{name}' has no registered handler; blocked."
-            for key in ("supported_if", "select_if"):
-                predicate = check.get(key)
-                if predicate is not None and (not isinstance(predicate, str) or predicate not in self._predicates):
-                    return f"Action '{action}' check '{name}' has no registered predicate; blocked."
+            error = self._check_dispatch_error(action, check)
+            if error is not None:
+                return error
+        return None
+
+    def _check_dispatch_error(self, action: str, check: Dict[str, Any]) -> str | None:
+        """A fixed reason one check cannot be dispatched, or None."""
+        name = check.get("name")
+        handler = check.get("handler")
+        if not isinstance(handler, str) or handler not in self._handlers:
+            return f"Action '{action}' check '{name}' has no registered handler; blocked."
+        for key in ("supported_if", "select_if"):
+            predicate = check.get(key)
+            if predicate is not None and (not isinstance(predicate, str) or predicate not in self._predicates):
+                return f"Action '{action}' check '{name}' has no registered predicate; blocked."
         return None
 
     def _normalize_action(self, action: Any) -> str | None:
@@ -529,6 +578,47 @@ class TaxPreFlight:
 
             selected.append(check)
         return selected
+
+    def _with_claimed_checks(
+        self, action: str, intent: Dict[str, Any], selected: list[Dict[str, Any]]
+    ) -> list[Dict[str, Any]]:
+        """The selected checks plus every check whose claim fields the
+        intent carries (#108), in _run_order().
+
+        A key counts as _has_field() counts a field: present, not None and
+        not "". Any other value, {} and False included, runs the check,
+        which then blocks unless the claim verifies. The real dict methods
+        are used, so a subclass's own __contains__ or __getitem__ cannot
+        hide a key.
+        """
+        names = {check["name"] for check in selected}
+        for name, keys in self._CLAIM_KEYS.items():
+            if any(self._claims(intent, key) for key in keys):
+                names.add(name)
+        return [self._CHECKS_BY_NAME[name] for name in self._run_order(action, names)]
+
+    @staticmethod
+    def _claims(intent: Dict[str, Any], key: str) -> bool:
+        """Whether the intent carries key with a value: not None, not ""."""
+        if not dict.__contains__(intent, key):
+            return False
+        value = dict.__getitem__(intent, key)
+        return value is not None and not (issubclass(type(value), str) and str.__len__(value) == 0)
+
+    @classmethod
+    def _run_order(cls, action: str, names: Any) -> list[str]:
+        """The known check names among names, in the order they run: the
+        action's own checks in its order, then the other checks in
+        _CHECKS_BY_NAME order. Unknown names and repeats are dropped."""
+        own = [check["name"] for check in cls._ACTION_CHECKS[action]]
+        return [name for name in own if name in names] + [
+            name for name in cls._CHECKS_BY_NAME if name not in own and name in names
+        ]
+
+    @classmethod
+    def _names_own_check(cls, action: str, names: list[str]) -> bool:
+        """Whether names include at least one of the action's own checks."""
+        return any(check["name"] in names for check in cls._ACTION_CHECKS[action])
 
     def _unsupported_reason(self, checks: list[Dict[str, Any]], intent: Dict[str, Any]) -> str | None:
         """Why a check the intent selected cannot verify it, or None.

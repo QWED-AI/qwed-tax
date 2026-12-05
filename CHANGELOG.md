@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Security
+- **`TaxPreFlight` ignored claims outside the intent's action (#108).** Up to 0.3.0 it ran only the action's checks. A claim the intent carried for another check was not read, and `checks_not_run` did not list it. For example:
+  - an `economic_nexus` intent with `worker_type: "1099"` and employee facts was allowed;
+  - a `pay_invoice` intent with a speculative loss set off against salary was allowed.
+
+  These intents now block.
+
+### Behaviour change
+- **Claimed checks run whatever the action (#108).** The action's checks run first. Then every other check whose own claim fields are present runs, and must pass. The claim fields and the fields that do not start a check are listed in the README.
+  - A field set to `None` or `""` counts as absent, as for required fields.
+  - An intent that carried another check's fields and passed now blocks until those fields verify or are removed.
+- **Inside an action.** A check whose claim field is present runs even when its other trigger fields are missing, and then blocks as incomplete. For example, `trade_tax` with a set-off claim plus `claimed_rate` blocks. Such a check used to be skipped and listed in `checks_not_run`.
+- **Composite results.** `report_view` admits the action's checks followed by the other checks the intent claimed, in a fixed order. It still refuses a composite with none of the action's checks, with a check repeated, or with checks in another order.
+
+### Tests
+- Python: 4291 passed (0.3.0: 3949).
+
 ## [0.3.0] - 2026-12-05
 
 Minor release with behaviour changes. It changes what `VERIFIED` and `allowed` mean. The guards that used to verify a value they computed themselves now compare it with a caller's claim, and a VERIFIED result's `proof_ref` must resolve. A guard that takes no claim, such as `RelatedPartyGuard` for loan compliance, is VERIFIED when its own checks pass. `TaxPreFlight` allows an intent only when every check it ran is VERIFIED. Read "Upgrading from 0.2.x" before upgrading. Each fix was reported in a public issue and reviewed in a public pull request; there is no separate security advisory for this release.

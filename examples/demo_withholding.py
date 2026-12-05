@@ -1,5 +1,5 @@
 from qwed_tax.models import PayrollEntry
-from qwed_tax.withholding_guard import WithholdingGuard, W4Form
+from qwed_tax import WithholdingGuard, W4Form
 from decimal import Decimal
 
 def run_demo():

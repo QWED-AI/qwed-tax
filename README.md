@@ -158,7 +158,7 @@ If a feature requires live data sync, classification-corpus maintenance, or fili
         5.  The annual limit, in exact arithmetic: `INEXACT` or `LIMIT_EXCEEDED` (BLOCKED), otherwise `WITHIN_LIMIT` (verified).
     *   **TCS**: Applies 20% Tax Collected at Source on generic investments/tours.
 5.  **Accounts Payable Guards**:
-    *   **InputCreditGuard**: Blocks ITC on 'Blocked List' (Sec 17(5)) like Food/Motor Vehicles. `expense_category` is read from a closed list: office supplies, raw materials, professional services, software, advertising and office rent are eligible, gifts to employees are eligible up to ₹50,000, and any other category is `UNKNOWN_CATEGORY` (unverifiable), never allowed by default. `amount` is the taxable value, excluding GST, and `tax_paid` is capped at 40% of it, the statutory maximum GST rate. The one allowance is for invoice rounding: a `tax_paid` above the exact 40% verifies only if it is in whole paise and no more than the larger of IGST and CGST + SGST, each rounded to the paisa, half up (so `400.00` on `999.99` verifies). A sub-paise amount above the exact 40%, or any amount above that rounded cap, is blocked.
+    *   **InputCreditGuard**: Blocks ITC on the Section 17(5) categories: food and beverage, catering, restaurant service, club membership, health and life insurance, motor vehicles and personal consumption, and any category whose text contains "personal". `expense_category` is read from a closed list: office supplies, raw materials, professional services, software, advertising and office rent are eligible, gifts to employees are eligible up to ₹50,000, and any other category is `UNKNOWN_CATEGORY` (unverifiable), never allowed by default. `amount` is the taxable value, excluding GST, and `tax_paid` is capped at 40% of it, the statutory maximum GST rate. The one allowance is for invoice rounding: a `tax_paid` above the exact 40% verifies only if it is in whole paise and no more than the larger of IGST and CGST + SGST, each rounded to the paisa, half up (so `400.00` on `999.99` verifies). A sub-paise amount above the exact 40%, or any amount above that rounded cap, is blocked.
     *   **TDSGuard**: Verifies a `claimed_deduction` against the TDS due on contractor (194C), professional-fee (194J) and commission (194H) payments, using the FY 2025-26 rates and thresholds. 194C applies both its tests: a single payment above ₹30,000, or a yearly aggregate above ₹1,00,000. When an aggregate threshold is first crossed with earlier payments (a catch-up deduction is due), and for rent under 194I (a monthly test), the result is unverifiable rather than a partial deduction.
 
 ## 🔒 Zero-Data Leakage
@@ -185,7 +185,7 @@ result = pg.verify_fica_tax(
     gross_ytd=Decimal("180000"), current_gross=Decimal("5000"), claimed_ss_tax=Decimal("310.00")
 )
 print(result.message)
-# -> "❌ FICA Error: Expected $68.20, Claimed $310.00. ..."
+# -> "❌ FICA Error: Expected $68.20, Claimed $310.00. Limit logic failed? (Hit Limit this period. Taxable: $1100.00)"
 
 # 2. India Crypto Check
 in_tax = TaxVerifier(jurisdiction="INDIA")
@@ -197,7 +197,7 @@ print(res.message)
 ## 🧾 Accounts Payable Verification
 `qwed-tax` verifies tax decisions in the Procure-to-Pay cycle for AI Agents:
 *   **Validation:** Checks GSTIN/VAT ID formats.
-*   **Verification:** Blocks Input Tax Credit (ITC) on "Personal" categories (Food, Cars, gifts to employees above ₹50,000).
+*   **Verification:** Blocks Input Tax Credit (ITC) on "Personal" categories (food, motor vehicles, gifts to employees above ₹50,000).
 *   **Withholding:** Verifies TDS/Retention amounts before commercial payment.
 
 ## 🌐 TypeScript SDK

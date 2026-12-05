@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## [0.3.0] - Unreleased
 
-Minor release with behaviour changes. It changes what `VERIFIED` and `allowed` mean. A guard result is VERIFIED only when a caller's claim matches the value the guard computes, and its `proof_ref` must resolve. `TaxPreFlight` allows an intent only when every check it ran is VERIFIED. Read "Upgrading from 0.2.x" before upgrading. Each fix was reported in a public issue and reviewed in a public pull request; there is no separate security advisory for this release.
+Minor release with behaviour changes. It changes what `VERIFIED` and `allowed` mean. The guards that used to verify a value they computed themselves now compare it with a caller's claim, and a VERIFIED result's `proof_ref` must resolve. A guard that takes no claim, such as `RelatedPartyGuard` for loan compliance, is VERIFIED when its own checks pass. `TaxPreFlight` allows an intent only when every check it ran is VERIFIED. Read "Upgrading from 0.2.x" before upgrading. Each fix was reported in a public issue and reviewed in a public pull request; there is no separate security advisory for this release.
 
 ### Upgrading from 0.2.x
 - **Pass a claim (#75).** These methods take a claim and verify only an exact match:
@@ -15,15 +15,15 @@ Minor release with behaviour changes. It changes what `VERIFIED` and `allowed` m
   - `ReciprocityGuard.verify_reciprocity()` and `determine_withholding_state()` (`claimed_withholding_state=`);
   - `InvestmentGuard.verify_classification(claimed_head=)`.
 
-  Without a claim the result is `computed_only` with `verified=False` (UNVERIFIABLE in `to_diagnostic()`), and the computed value is still returned. Pass claimed amounts as plain decimal strings (`"5000.00"`), ints or `Decimal`; floats, `"5e3"` and `"5_000"` are rejected.
+  Without a claim the result is `computed_only` with `verified=False`, and the computed value is still returned. `TDSGuard`, `ValuationGuard` and `PoEMGuard` map that result to UNVERIFIABLE in `to_diagnostic()`; DTAA, Reciprocity and Investment have no `to_diagnostic()`. Pass claimed amounts as plain decimal strings (`"5000.00"`), ints or `Decimal`; floats, `"5e3"` and `"5_000"` are rejected.
 - **`TaxPreFlight` intents.**
   - `pay_invoice` needs `claimed_deduction`.
   - A convertible-note `corporate_action` needs `claimed_shares`, and `investment_round` must be exactly `"convertible_note"`; any other round blocks.
   - `audit_transaction()` returns `allowed=True` only for a VERIFIED composite whose proofs resolve (#60).
 - **PoEM (#66).** For a foreign company that fails the ABOI test, pass `key_management_in_india: bool`. Free text other than `"India"` no longer decides where key management sits.
-- **Closed vocabularies (#66).** ITC `expense_category`, related-party `borrower_role` and LRS `purpose` must be one of the listed values or their listed aliases (see Behaviour change). Anything else fails closed. Send LRS purpose codes such as `business_travel`, not descriptions.
+- **Closed vocabularies (#66).** ITC `expense_category`, related-party `borrower_role` and LRS `purpose` must be one of the listed values or their listed aliases (see Behaviour change; the README lists every LRS purpose alias). Anything else fails closed. Send LRS purpose codes such as `business_travel`, not descriptions.
 - **`proof_ref` (#58).** Every `proof_ref` changes. It is now sha256 over the RFC 8785 canonical JSON of the audit trace. Check one with `resolve_proof_ref()` or `is_authoritative`. `TaxDiagnosticResult.from_dict()` raises for a VERIFIED dict that does not resolve.
-- **Numeric range (#68, #69).** A number with more than 1000 digits on either side of the decimal point fails closed instead of raising or expanding.
+- **Numeric range (#68, #69).** In the guards that check the range, a number with more than 1000 digits on either side of the decimal point fails closed instead of raising or expanding (see Behaviour change). `PoEMGuard` does not check it: it decides such inputs in exact arithmetic, failing closed when a step would round, and records them as given.
 
 ### Security
 These false VERIFIED results are closed in this release. Each was reproduced on 0.2.1.
@@ -46,7 +46,7 @@ These false VERIFIED results are closed in this release. Each was reproduced on 
 - **LRS (PR #99).** LRS verified `margin trading`, `betting`, `casino` and any other free text.
 - **Payroll and Crypto (PR #101).** Payroll verified a one-cent discrepancy at `1E+28`. Crypto set-off skipped Section 115BBH for a lower-case `vda` key.
 - **Domain limits (#76, PR #102).**
-  - ITC verified tax above 40% of the taxable value.
+  - ITC verified any `tax_paid`, such as 1,000,000 on an `amount` of 100.
   - Crypto rounded the claim before comparing it.
   - GST split allowed 2 paise per leg and any rate.
   - Nexus (Python and npm) accepted a fractional transaction count.
@@ -57,7 +57,7 @@ These false VERIFIED results are closed in this release. Each was reproduced on 
 - **TaxPreFlight composite diagnostic (#60).** `TaxPreFlight.audit_transaction_diagnostic(intent)` returns the pre-flight verdict as one `TaxDiagnosticResult`. Each guard result is converted with its guard's `to_diagnostic()`. A check that fails before its guard returns a result (capital-gains dates that cannot be read) gets a BLOCKED diagnostic. The status is the worst of theirs (BLOCKED, then UNVERIFIABLE, then VERIFIED), and an intent that runs no check is BLOCKED. The result is VERIFIED only when every check that ran is VERIFIED with a resolving `proof_ref`. Its audit trace records the action, each check's `proof_ref` and audit trace, `checks_not_run`, and the advisories (the TDS deduction to make), and its `proof_ref` is the hash of that trace. For capital gains the trace also records the asset type, the purchase and sale dates and the term derived from them, since the rate check sees only the term. `developer_fields` carries the report fields and each check's diagnostic under `checks`.
 - **`NexusGuard.to_diagnostic()` and `RelatedPartyGuard.to_diagnostic()` (#60).** Both guards now attach an `audit_trace` to every result, under new rules `ECONOMIC_NEXUS`, `LOAN_SECTION_185`, `LOAN_SECTION_186` and `LOAN_COMPLIANT`. Amounts and rates are recorded in canonical text, so equal values give the same proof. A matched nexus claim and a compliant loan are VERIFIED. A computed-only nexus result, a state with no threshold and an unrecognised borrower role are UNVERIFIABLE. Other refusals are BLOCKED. Before a result becomes VERIFIED, `to_diagnostic()` runs the guard again on the inputs its trace records and requires the same trace.
 - **`resolve_proof_ref(result)` and canonical hashing (#58).**
-  - There is one hasher, sha256 over RFC 8785 canonical JSON, in `qwed_tax/canonical.py` (ported from qwed-verification).
+  - There is one hasher, `compute_proof_ref()` in `qwed_tax/diagnostics.py`: sha256 over the RFC 8785 canonical JSON that `qwed_tax/canonical.py` writes (ported from qwed-verification).
   - `1` and `1.0` hash the same.
   - These are refused: NaN, Infinity, unpaired surrogates, duplicate keys, cycles and nesting deeper than 100.
   - A VERIFIED result keeps the exact trace it was hashed from, and `is_authoritative` recomputes the hash.
@@ -96,10 +96,10 @@ These false VERIFIED results are closed in this release. Each was reproduced on 
     - **Eligible:** office supplies, raw materials, professional services, software, advertising and office rent.
     - **Blocked under Section 17(5):** food and beverage, catering, restaurant service, club membership, health and life insurance, motor vehicle, and personal consumption.
     - **Gifts to employees:** eligible up to ₹50,000 and blocked above it.
-    - **Anything else:** `UNKNOWN_CATEGORY` (UNVERIFIABLE).
+    - **Anything else:** `UNKNOWN_CATEGORY` (UNVERIFIABLE). A category whose text contains "personal" is blocked as personal consumption first.
   - The `unverified_category` flag is gone, and eligible results record `category_match: "eligible_category"`.
   - A negative `amount` or `tax_paid` is `NEGATIVE_AMOUNT` (BLOCKED).
-  - A `tax_paid` above 40% of `amount` is `ITC_TAX_ABOVE_MAXIMUM_RATE`. `amount` is the taxable value, excluding GST.
+  - A `tax_paid` above the exact 40% of `amount` is `ITC_TAX_ABOVE_MAXIMUM_RATE`, with one allowance for invoice rounding: a whole-paise `tax_paid` no greater than the larger of IGST and CGST + SGST, each rounded half up to the paisa, verifies (`400.00` on `999.99`). A sub-paise `tax_paid` above the exact 40% is blocked. `amount` is the taxable value, excluding GST.
 - **Related party (#66).**
   - A role that mentions a director, partner, board or relative is a `SECTION_185_VIOLATION`.
   - Only these roles pass the Section 185 screen: employee, wholly owned subsidiary, third party and unrelated company, with their listed plural and separator forms.
@@ -112,7 +112,7 @@ These false VERIFIED results are closed in this release. Each was reproduced on 
   - The limit sum is computed exactly.
 - **Form 1099 (#66).** A negative or non-finite amount gives `filing_required: "UNVERIFIABLE"`. The string is truthy, so compare with `is True`.
 - **Numeric intake (#68, #69).**
-  - Inputs are bounded.
+  - GST split, Speculation, TransferPricing, Nexus, Crypto, Deposit, Payroll and W-4 check the numeric range, as TDS, DTAA, ITC, related party and LRS already do (#95–#100). PoEM does not (see "Upgrading").
   - GST split, Speculation and TransferPricing no longer expand short inputs such as `1E+999999` into megabytes of text.
   - Decimal errors no longer escape public APIs; each guard fails closed instead.
   - Crypto, Deposit and FICA parse text inputs like `Decimal` ones.

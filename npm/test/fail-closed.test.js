@@ -714,3 +714,73 @@ test('an unreadable field inside one check does not hide the other check', () =>
     assert.equal(nexus.blocks[0], 'The intent could not be read.');
     assert.match(nexus.blocks[1], /Misclassification Risk/);
 });
+
+// --- Review round 9: capture order, swapped descriptors, scalar objects ------
+
+test('a descriptor trap on a later field cannot lower an amount before it is taken', () => {
+    // Devin, CodeRabbit on #107: state was taken before sales_data.amount,
+    // so a state descriptor trap could lower the amount first.
+    const sales = { amount: 600000, transactions: 0 };
+    const intent = new Proxy({ ...NEXUS_BIG_FALSE, sales_data: sales }, {
+        getOwnPropertyDescriptor(target, key) {
+            if (key === 'state') { sales.amount = 100; }
+            return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+    });
+    const result = blocked(intent);
+    assert.deepEqual(result.checks_run, ['economic_nexus']);
+    assert.ok(result.blocks.includes(CHANGED));
+});
+
+test('a getter swapped for a value before it is read blocks', () => {
+    // CodeRabbit on #107: amount was a getter giving 600000; the action
+    // getter put a value of 100 in its place, and the transactions getter
+    // put the getter back.
+    const sales = { transactions: 0 };
+    const amountGetter = { enumerable: true, configurable: true, get: () => 600000 };
+    Object.defineProperty(sales, 'amount', amountGetter);
+    Object.defineProperty(sales, 'transactions', {
+        enumerable: true, configurable: true, get() { Object.defineProperty(sales, 'amount', amountGetter); return 0; },
+    });
+    const intent = withGetter({ ...NEXUS_FIELDS, sales_data: sales }, 'action', () => {
+        Object.defineProperty(sales, 'amount', { enumerable: true, configurable: true, writable: true, value: 100 });
+        return 'economic_nexus';
+    });
+    const result = blocked(intent);
+    assert.ok(result.blocks.includes(CHANGED));
+});
+
+test('a field stored as an object must read as that object', () => {
+    // CodeRabbit on #107: claimed_collects_tax stored as an object, set to
+    // true by the action getter and put back by the state getter.
+    const stored = {};
+    const intent = { ...NEXUS_FIELDS, sales_data: { amount: 600000, transactions: 0 }, claimed_collects_tax: stored };
+    Object.defineProperty(intent, 'action', { enumerable: true, configurable: true, get() { intent.claimed_collects_tax = true; return 'economic_nexus'; } });
+    Object.defineProperty(intent, 'state', { enumerable: true, configurable: true, get() { intent.claimed_collects_tax = stored; return 'CA'; } });
+    assert.ok(blocked(intent).blocks.includes(CHANGED));
+
+    // Only worker_facts and sales_data may come back wrapped.
+    const wrapped = new Proxy({ ...NEXUS_OK, claimed_collects_tax: { yes: true } }, {
+        get: (target, key) => (key === 'claimed_collects_tax' ? { ...target[key] } : target[key]),
+    });
+    assert.ok(blocked(wrapped).blocks.includes(CHANGED));
+});
+
+test('state is compared after the fields inside sales_data', () => {
+    // CodeRabbit on #107: a trap on sales_data.amount changes state during
+    // the final comparison; state must be compared after it.
+    let calls = 0;
+    const intent = { action: 'economic_nexus', state: 'CA', tax_decision: 'no_tax' };
+    intent.sales_data = new Proxy({ amount: 100, transactions: 150 }, {
+        getOwnPropertyDescriptor(target, key) {
+            if (key === 'amount') {
+                calls += 1;
+                // 1: taken; 2: read; 3: the final comparison.
+                if (calls === 3) { intent.state = 'NY'; }
+            }
+            return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+    });
+    assert.deepEqual(TaxPreFlight.audit(intent), { allowed: false, blocks: [CHANGED], checks_run: ['economic_nexus'] });
+    assert.equal(calls, 3);
+});

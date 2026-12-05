@@ -59,20 +59,23 @@ function sameField(a: PropertyDescriptor | undefined, b: PropertyDescriptor | un
 }
 
 /**
- * Whether a value the audit read agrees with the field's stored state.
- * A field read through a getter is that one read. An object may come back
- * wrapped (a reactive proxy does this), so its fields are compared where
- * they are read instead.
+ * Whether a value the audit read agrees with the field's stored state. A
+ * field read through a getter is that one read. A `worker_facts` or
+ * `sales_data` record may come back wrapped (a reactive proxy does this),
+ * so for those two its fields are compared where they are read instead;
+ * any other stored value must read as the same value (CodeRabbit on #107).
  */
-function agrees(descriptor: PropertyDescriptor | undefined, field: Field): boolean {
+function agrees(descriptor: PropertyDescriptor | undefined, field: Field, container: boolean): boolean {
     if (descriptor === undefined || !field.present) {
         return descriptor === undefined && !field.present;
     }
-    const stored: unknown = descriptor.value;
-    if (!("value" in descriptor) || (typeof stored === "object" && stored !== null) || typeof stored === "function") {
+    if (!("value" in descriptor)) {
         return true;
     }
-    return Object.is(stored, field.value);
+    if (container && isRecord(descriptor.value) && isRecord(field.value)) {
+        return true;
+    }
+    return Object.is(descriptor.value, field.value);
 }
 
 const ACTION_ALIASES: Record<string, string> = {
@@ -319,33 +322,42 @@ export class TaxPreFlight {
         };
         const takeAll = (target: object, names: readonly string[]): Map<string, Taken> =>
             new Map(names.map((name): [string, Taken] => [name, take(target, name)]));
-        const top = takeAll(record, WATCHED_FIELDS);
+        // A container's fields are taken right after the container, so
+        // they are taken, and compared at the end, before the fields that
+        // follow it (Devin, CodeRabbit on #107).
+        const top = new Map<string, Taken>();
         const storedInside = new Map<string, Map<string, Taken>>();
-        for (const [parent, names] of Object.entries(NESTED_FIELDS)) {
-            const slot = top.get(parent);
-            if (slot === undefined || slot === UNTAKEN || slot.descriptor === undefined || !("value" in slot.descriptor)) {
+        for (const key of WATCHED_FIELDS) {
+            const slot = take(record, key);
+            top.set(key, slot);
+            const names = hasOwn(NESTED_FIELDS, key) ? NESTED_FIELDS[key] : undefined;
+            if (names === undefined || slot === UNTAKEN || slot.descriptor === undefined || !("value" in slot.descriptor)) {
                 continue;
             }
             const container: unknown = slot.descriptor.value;
             try {
                 if (isRecord(container)) {
-                    storedInside.set(parent, takeAll(container, names));
+                    storedInside.set(key, takeAll(container, names));
                 }
             } catch {
-                storedInside.set(parent, new Map(names.map((name): [string, Taken] => [name, UNTAKEN])));
+                storedInside.set(key, new Map(names.map((name): [string, Taken] => [name, UNTAKEN])));
             }
         }
         // Each field is read once, from the intent itself (so a getter or
-        // proxy gives the audit what it gives any reader), and the value
-        // must agree with the stored state taken above. So a getter that
-        // changes a field before it is read, even one that changes it back
-        // later, blocks the intent (CodeRabbit on #107).
+        // proxy gives the audit what it gives any reader). Its descriptor
+        // must still be the one taken above (the same value, or the same
+        // getter), and the value read must agree with it. So a getter that
+        // changes a field before it is read, or swaps another getter for a
+        // value, blocks the intent even if the change is undone later
+        // (CodeRabbit on #107).
         const readTaken = (taken: Taken | undefined, target: Record<string, unknown>, key: string): Field => {
             if (taken === undefined || taken === UNTAKEN) {
                 throw new Error(UNREADABLE_INTENT);
             }
-            const field: Field = hasOwn(target, key) ? { present: true, value: target[key] } : { present: false, value: undefined };
-            if (!agrees(taken.descriptor, field)) {
+            const now = Object.getOwnPropertyDescriptor(target, key);
+            const field: Field = now !== undefined ? { present: true, value: target[key] } : { present: false, value: undefined };
+            const container = target === record && hasOwn(NESTED_FIELDS, key);
+            if (!sameField(taken.descriptor, now) || !agrees(taken.descriptor, field, container)) {
                 changed = true;
             }
             return field;
@@ -413,7 +425,10 @@ export class TaxPreFlight {
         // claim the checks never saw, or a value changed after it was read)
         // blocks the intent too. Every value read already agreed with the
         // stored state, so what the checks verified is the intent as it was
-        // stored before the audit began.
+        // stored when its fields were taken. Taking a field runs no code of
+        // a plain object or its getters; a Proxy's descriptor trap does run,
+        // and a trap that changes the intent while it runs is outside this
+        // guarantee: no order of reads makes those reads one snapshot.
         for (const slot of watched) {
             try {
                 if (!sameField(slot.descriptor, Object.getOwnPropertyDescriptor(slot.target, slot.key))) {

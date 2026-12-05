@@ -250,7 +250,7 @@ if not report["allowed"]:
 
 > ℹ️ A VERIFIED `TaxDiagnosticResult` keeps the evidence it rests on in `developer_fields["audit_trace"]`, and its `proof_ref` is sha256 over the RFC 8785 canonical JSON of that trace. `resolve_proof_ref(result)` takes a result or its `to_dict()` output and recomputes it: a `proof_ref` copied onto another trace, or a trace edited afterwards, does not resolve, and `TaxDiagnosticResult.from_dict` refuses it. Only the trace is covered, so read proven values from it. The hash is not keyed: it shows the trace is unchanged, not who produced it, so do not admit a VERIFIED result read from storage or another service on its `proof_ref` alone. Issuer authentication is tracked in [#104](https://github.com/QWED-AI/qwed-tax/issues/104).
 
-> ℹ️ Python: `worker_type` must be one of `W2` / `W-2` / `EMPLOYEE` or `1099` / `1099-NEC` / `CONTRACTOR` / `INDEPENDENT CONTRACTOR` (any case). Other text is rejected, not interpreted. All three `worker_facts` must be booleans. The TypeScript SDK accepts the same values and requires the same boolean facts.
+> ℹ️ Python: `worker_type` must be one of `W2` / `W-2` / `EMPLOYEE` or `1099` / `1099-NEC` / `CONTRACTOR` / `INDEPENDENT CONTRACTOR` (any case). Other text is rejected, not interpreted. All three `worker_facts` must be booleans. The TypeScript SDK uses the same vocabulary and requires the same boolean facts. It is stricter on padding: it trims only ASCII whitespace and refuses a claim over 256 characters, so a claim the TypeScript SDK accepts is always one Python accepts.
 
 ## 📂 Examples
 Check the `examples/` directory for runnable scripts:

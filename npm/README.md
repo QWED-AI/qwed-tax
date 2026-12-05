@@ -64,7 +64,7 @@ Returns `{ allowed: boolean, blocks: string[], checks_run: string[] }`.
   - 1099 when none of the three indicators is present;
   - otherwise **ambiguous**, which blocks for manual review.
 - `worker_type` is the claim. It must be one of `W2` / `W-2` / `EMPLOYEE` or `1099` / `1099-NEC` / `CONTRACTOR` / `INDEPENDENT CONTRACTOR`, at most 256 characters.
-  - Case is ignored, and surrounding ASCII whitespace is trimmed.
+  - Case is ignored, and surrounding ASCII whitespace is trimmed. The Python guard also strips Unicode whitespace (a no-break space, for example), so the SDK is stricter: a claim it accepts is always one Python accepts.
   - Spaces, hyphens and underscores are dropped wherever they are, as in Python, so `-W2` is also W2.
   - Anything else blocks, including an empty or missing claim.
 - A claim that differs from the facts blocks with `Misclassification Risk`.

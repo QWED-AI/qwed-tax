@@ -54,6 +54,8 @@ Returns `{ allowed: boolean, blocks: string[], checks_run: string[] }`.
   - `"economic_nexus"` (also `"sales_tax_check"` and `"sales_tax_assessment"`): economic nexus.
 
   Case and surrounding ASCII whitespace are ignored, and a space reads as `_`. A missing action, any other action, or a non-text one blocks, so `{}` blocks.
+
+  Fields for the other check are not read, so they are not verified: `worker_facts` on an `economic_nexus` intent is ignored, as in the Python SDK. Send one intent per action.
 - Only the intent's own properties count, and each field is read once. A field that cannot be read (a getter or proxy that throws) blocks.
 
 **Worker classification** (`checks_run: ["worker_classification"]`)

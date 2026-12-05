@@ -221,7 +221,7 @@ if (!result.allowed) {
 }
 ```
 
-> 🔐 **Fail-Closed Contract:** `TaxPreFlight` is strict by design, in Python and in the TypeScript SDK. Missing, ambiguous, or unsupported intent payloads are blocked (`allowed = false`) rather than treated as a successful verification. The TypeScript `TaxPreFlight.audit` verifies the `hire` and `economic_nexus` actions, blocks a missing or any other action, and lists what ran in `checks_run` ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)). The [npm README](https://github.com/QWED-AI/qwed-tax/blob/main/npm/README.md) has the details.
+> 🔐 **Fail-Closed Contract:** `TaxPreFlight` is strict by design, in Python and in the TypeScript SDK. Missing, ambiguous, or unsupported intent payloads are blocked (`allowed = false`) rather than treated as a successful verification. The TypeScript `TaxPreFlight.audit` verifies the `hire` and `economic_nexus` actions (and the Python SDK's aliases for them), blocks a missing or unsupported action, and lists what ran in `checks_run` ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)). The [npm README](https://github.com/QWED-AI/qwed-tax/blob/main/npm/README.md) has the details.
 
 ## ⚡ Usage (Frontend)
 ```python

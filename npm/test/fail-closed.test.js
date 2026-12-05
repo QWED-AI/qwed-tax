@@ -122,9 +122,17 @@ test('an action runs only its own check', () => {
     const hire = blocked({ action: 'hire', ...NEXUS_FIELDS }, /worker_facts must be an object/);
     assert.deepEqual(hire.checks_run, ['worker_classification']);
 
+    // As in the Python SDK, fields for the other check are not read, so
+    // they are not verified; checks_run names the one check that ran.
     const nexus = TaxPreFlight.audit({ ...NEXUS_OK, worker_type: '1099', worker_facts: EMPLOYEE_FACTS });
     assert.equal(nexus.allowed, true);
     assert.deepEqual(nexus.checks_run, ['economic_nexus']);
+
+    const unread = { ...NEXUS_OK };
+    for (const key of ['worker_type', 'worker_facts']) {
+        Object.defineProperty(unread, key, { enumerable: true, get() { throw new Error('read'); } });
+    }
+    assert.deepEqual(TaxPreFlight.audit(unread), { allowed: true, blocks: [], checks_run: ['economic_nexus'] });
 });
 
 // --- Classification ---------------------------------------------------------

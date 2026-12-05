@@ -15,12 +15,12 @@ All notable changes to this project will be documented in this file.
 - **npm `NexusGuard.checkNexus`.** It upper-cases only ASCII state codes. The fl ligature (U+FB02) was verified as Florida; the Python guard has refused it since 0.3.0.
 
 ### Behaviour change (npm)
-- **Actions.** `audit` requires `action`, as the Python SDK does. `"hire"` or `"economic_nexus"` runs only that check, and the Python SDK's aliases are accepted. A missing or other action blocks: a nexus intent that used to work without `action` must now pass `action: "economic_nexus"`. A field that cannot be read (a throwing getter or proxy) blocks instead of throwing.
+- **Actions.** `audit` requires `action`, as the Python SDK does. `"hire"` or `"economic_nexus"` runs only that check, and the Python SDK's aliases are accepted. Fields for the other check are not read, so they are not verified, as in Python; `checks_run` names the check that ran. A missing or other action blocks: a nexus intent that used to work without `action` must now pass `action: "economic_nexus"`. A field that cannot be read (a throwing getter or proxy) blocks instead of throwing.
 - **`checks_run`.** `audit` returns `checks_run`, the checks that ran.
 - **Classification, as in Python.**
   - The three facts must be booleans.
   - Mixed facts are ambiguous and block.
-  - The claim accepts the Python vocabulary (`W-2`, `EMPLOYEE`, `1099-NEC`, `CONTRACTOR`, `INDEPENDENT CONTRACTOR`; case ignored, spaces, hyphens and underscores dropped, at most 256 characters), and anything else blocks.
+  - The claim accepts the Python vocabulary (`W2` / `W-2` / `EMPLOYEE` or `1099` / `1099-NEC` / `CONTRACTOR` / `INDEPENDENT CONTRACTOR`; case ignored, spaces, hyphens and underscores dropped, at most 256 characters), and anything else blocks.
 - **`verifyWorkerStatus`.** `ClassificationGuard.verifyWorkerStatus` returns `WorkerType | null`: `null` for ambiguous facts or a non-boolean argument, where it returned `CONTRACTOR`.
 - **`canonicalWorkerType`.** New export: `canonicalWorkerType(claim)` returns the claim's `WorkerType` or `null`.
 - **Transaction count.** `audit` requires `sales_data.transactions`. The `transactions` argument of `NexusGuard.checkNexus` may be left out only for a state without a count threshold; it defaulted to 0.

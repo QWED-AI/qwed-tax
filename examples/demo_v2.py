@@ -5,7 +5,7 @@ from qwed_tax import (
 )
 
 def run_v2_demo():
-    print("🚀 Running QWED-Tax v0.2.0 Demo (FICA & ABC Logic)")
+    print("🚀 Running QWED-Tax Demo (FICA & ABC Logic)")
     
     # --- 1. FICA Limit Verification ---
     print("\n--- 💰 Testing FicaGuard ($176,100 Limit) ---")

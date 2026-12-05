@@ -236,8 +236,6 @@ report = preflight.audit_transaction({
         "reimburses_expenses": True,
         "indefinite_relationship": True
     }, # Employee traits
-    "state": "NY", 
-    "sales_data": {"amount": 600000} # Crosses Nexus
 })
 
 if not report["allowed"]:

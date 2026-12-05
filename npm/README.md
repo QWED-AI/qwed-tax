@@ -60,7 +60,8 @@ Returns `{ allowed: boolean, blocks: string[], checks_run: string[] }`. `checks_
   - nexus when it has `sales_data`, `claimed_collects_tax` or `tax_decision` (not `state`, which a hire intent may carry for the worker).
 
   Every check that runs must pass. The Python SDK runs only the action's check, so the TypeScript SDK is stricter here.
-- Only the intent's own properties count, and each field is read once. A field that cannot be read (a getter or proxy that throws) blocks the intent. The other check, when found, still runs and reports its own block. Which other check runs is decided before any field is read, so a getter cannot remove its fields first. If that lookup itself fails (a proxy trap), the intent blocks and only the action's check runs.
+- Only the intent's own properties count, and each field is read once. A field that cannot be read (a getter or proxy that throws) blocks the intent. The other check, when found, still runs and reports its own block. Which other check runs is decided from the fields the intent stores before any of them is read, the action included, so a getter cannot remove that check's fields first. If that lookup itself fails (a proxy trap), the intent blocks and only the action's check runs.
+- The intent must not change while it is audited. If a getter adds, removes or rewrites a field the audit reads (`action`, `worker_type`, `worker_facts` and its three facts, `sales_data` and its `amount` and `transactions`, `claimed_collects_tax`, `tax_decision`, `state`), the intent blocks with `The intent changed while it was audited.` A field read through a getter is read once; what that getter returns later is not checked.
 
 **Worker classification** (`"worker_classification"` in `checks_run`)
 

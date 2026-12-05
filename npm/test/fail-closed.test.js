@@ -488,3 +488,126 @@ test('exports the worker type values', () => {
     assert.equal(WorkerType.EMPLOYEE, 'W2');
     assert.equal(WorkerType.CONTRACTOR, '1099');
 });
+
+// --- An intent that changes while it is audited (CodeRabbit on #107) -------
+
+const CHANGED = 'The intent changed while it was audited.';
+const withGetter = (base, key, get) => {
+    const intent = { ...base };
+    Object.defineProperty(intent, key, { enumerable: true, configurable: true, get: () => get(intent) });
+    return intent;
+};
+
+test('an action getter cannot remove the other check before it is found', () => {
+    // CodeRabbit on #107: the action was read before the other check was
+    // looked for, so an action getter that deleted the nexus claim left
+    // only the classification check, and a valid W2 hire was allowed.
+    const base = { worker_type: 'W2', worker_facts: EMPLOYEE_FACTS, state: 'NY', sales_data: { amount: 600000, transactions: 0 }, claimed_collects_tax: false };
+    const intent = withGetter(base, 'action', (self) => { delete self.sales_data; delete self.claimed_collects_tax; return 'hire'; });
+    const result = blocked(intent, /sales_data must be an object/);
+    assert.deepEqual(result.checks_run, ['worker_classification', 'economic_nexus']);
+    assert.ok(result.blocks.includes(CHANGED));
+});
+
+test('a getter cannot add a claim the audit never checks', () => {
+    // The mirror case: a claim added after the other check was looked for.
+    const fromAction = withGetter(NEXUS_FIELDS, 'action', (self) => {
+        self.worker_type = '1099';
+        self.worker_facts = EMPLOYEE_FACTS;
+        return 'economic_nexus';
+    });
+    assert.deepEqual(TaxPreFlight.audit(fromAction), { allowed: false, blocks: [CHANGED], checks_run: ['economic_nexus'] });
+
+    const fromField = withGetter({ action: 'hire', worker_facts: EMPLOYEE_FACTS }, 'worker_type', (self) => {
+        self.sales_data = { amount: 600000, transactions: 0 };
+        self.claimed_collects_tax = false;
+        return 'W2';
+    });
+    assert.deepEqual(TaxPreFlight.audit(fromField), { allowed: false, blocks: [CHANGED], checks_run: ['worker_classification'] });
+
+    // tax_decision added after the nexus check read it.
+    const late = withGetter({ ...NEXUS_OK, worker_type: 'W2', worker_facts: EMPLOYEE_FACTS }, 'worker_type', (self) => {
+        self.tax_decision = 'collect';
+        return 'W2';
+    });
+    assert.deepEqual(TaxPreFlight.audit(late), { allowed: false, blocks: [CHANGED], checks_run: ['economic_nexus', 'worker_classification'] });
+});
+
+test('a getter cannot rewrite a field after it was checked', () => {
+    // state is read after claimed_collects_tax.
+    const claim = withGetter(NEXUS_OK, 'state', (self) => { self.claimed_collects_tax = true; return 'CA'; });
+    assert.deepEqual(TaxPreFlight.audit(claim), { allowed: false, blocks: [CHANGED], checks_run: ['economic_nexus'] });
+
+    const action = withGetter({ ...HIRE_OK }, 'worker_type', (self) => { self.action = 'economic_nexus'; return 'W2'; });
+    delete action.action;
+    Object.defineProperty(action, 'action', { enumerable: true, configurable: true, writable: true, value: 'hire' });
+    assert.deepEqual(TaxPreFlight.audit(action), { allowed: false, blocks: [CHANGED], checks_run: ['worker_classification'] });
+
+    // A nested fact read after the one it rewrites.
+    const facts = { ...EMPLOYEE_FACTS };
+    Object.defineProperty(facts, 'indefinite_relationship', { enumerable: true, get() { facts.provides_tools = false; return true; } });
+    assert.deepEqual(TaxPreFlight.audit({ ...HIRE_OK, worker_facts: facts }), { allowed: false, blocks: [CHANGED], checks_run: ['worker_classification'] });
+
+    // sales_data.amount is read before transactions.
+    const sales = { amount: 100 };
+    Object.defineProperty(sales, 'transactions', { enumerable: true, get() { sales.amount = 600000; return 0; } });
+    assert.deepEqual(TaxPreFlight.audit({ ...NEXUS_OK, sales_data: sales }), { allowed: false, blocks: [CHANGED], checks_run: ['economic_nexus'] });
+
+    // A getter swapped for another one.
+    const swapped = withGetter(NEXUS_OK, 'state', (self) => {
+        Object.defineProperty(self, 'tax_decision', { enumerable: true, configurable: true, get: () => 'no_tax' });
+        return 'CA';
+    });
+    Object.defineProperty(swapped, 'tax_decision', { enumerable: true, configurable: true, get: () => 'no_tax' });
+    assert.deepEqual(TaxPreFlight.audit(swapped), { allowed: false, blocks: [CHANGED], checks_run: ['economic_nexus'] });
+});
+
+test('a getter that changes nothing the audit reads does not block', () => {
+    const note = withGetter(HIRE_OK, 'worker_type', (self) => { self.note = 'seen'; return 'W2'; });
+    assert.deepEqual(TaxPreFlight.audit(note), { allowed: true, blocks: [], checks_run: ['worker_classification'] });
+    assert.equal(note.note, 'seen');
+
+    // The same value written back is no change.
+    const same = withGetter(NEXUS_OK, 'state', (self) => { self.claimed_collects_tax = false; return 'CA'; });
+    assert.deepEqual(TaxPreFlight.audit(same), { allowed: true, blocks: [], checks_run: ['economic_nexus'] });
+});
+
+test('a proxy that only forwards or wraps its reads is not a change', () => {
+    // A get trap that returns another object (as a reactive wrapper does)
+    // leaves the stored fields as they were.
+    const wrap = (value) => (isObject(value) ? { ...value } : value);
+    const isObject = (value) => typeof value === 'object' && value !== null;
+    for (const base of [HIRE_OK, NEXUS_OK]) {
+        const forwarding = new Proxy({ ...base }, { get: (target, key) => target[key] });
+        assert.equal(TaxPreFlight.audit(forwarding).allowed, true);
+        const wrapping = new Proxy({ ...base }, { get: (target, key) => wrap(target[key]) });
+        assert.equal(TaxPreFlight.audit(wrapping).allowed, true);
+    }
+});
+
+test('a proxy that throws when the intent is compared after the audit blocks', () => {
+    let calls = 0;
+    const intent = new Proxy({ ...NEXUS_OK }, {
+        getOwnPropertyDescriptor(target, key) {
+            if (key === 'tax_decision') {
+                calls += 1;
+                // 1: before the audit; 2: the nexus check; 3: the comparison.
+                if (calls === 3) { throw new Error('boom'); }
+            }
+            return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+    });
+    assert.deepEqual(TaxPreFlight.audit(intent), { allowed: false, blocks: ['The intent could not be read.'], checks_run: ['economic_nexus'] });
+    assert.equal(calls, 3);
+});
+
+test('the stored fields are taken without running a getter', () => {
+    const reads = { action: 0, worker_type: 0, state: 0 };
+    const intent = { worker_facts: EMPLOYEE_FACTS };
+    for (const [key, value] of [['action', 'hire'], ['worker_type', 'W2'], ['state', 'NY']]) {
+        Object.defineProperty(intent, key, { enumerable: true, get() { reads[key] += 1; return value; } });
+    }
+    assert.deepEqual(TaxPreFlight.audit(intent), { allowed: true, blocks: [], checks_run: ['worker_classification'] });
+    // state is not a trigger and a hire intent does not read it.
+    assert.deepEqual(reads, { action: 1, worker_type: 1, state: 0 });
+});

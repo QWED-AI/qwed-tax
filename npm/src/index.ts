@@ -20,6 +20,7 @@ const ASCII_ONLY = /^[\x00-\x7F]*$/;
 // Longer text cannot be a claim or an action; refusing it first bounds the work.
 const MAX_TEXT_LENGTH = 256;
 const UNREADABLE_INTENT = "The intent could not be read.";
+const CHANGED_INTENT = "The intent changed while it was audited.";
 type CheckName = "worker_classification" | "economic_nexus";
 // The fields that make a check run even when the action chose the other one.
 // `state` is not one: a hire intent may carry the worker's state.
@@ -29,6 +30,48 @@ const CHECK_TRIGGERS: Record<CheckName, readonly string[]> = {
 };
 
 const REQUIRED_FACTS = ["provides_tools", "reimburses_expenses", "indefinite_relationship"] as const;
+
+// Every field the audit reads, and the fields it reads inside two of them.
+// Their stored state is taken before the audit and compared after it.
+const WATCHED_FIELDS = ["action", "worker_type", "worker_facts", "sales_data", "claimed_collects_tax", "tax_decision", "state"] as const;
+const NESTED_FIELDS: Partial<Record<string, readonly string[]>> = {
+    worker_facts: REQUIRED_FACTS,
+    sales_data: ["amount", "transactions"],
+};
+
+type StoredField = { target: object; key: string; descriptor: PropertyDescriptor | undefined };
+
+/**
+ * The own descriptor of every watched field, as stored. Reading a
+ * descriptor runs no getter, so this is the intent before any of its
+ * fields is read. A nested field is taken when its parent is a data
+ * property holding an object.
+ */
+function storedFields(record: Record<string, unknown>): StoredField[] {
+    const stored: StoredField[] = [];
+    for (const key of WATCHED_FIELDS) {
+        const descriptor = Object.getOwnPropertyDescriptor(record, key);
+        stored.push({ target: record, key, descriptor });
+        const nested = NESTED_FIELDS[key];
+        if (nested !== undefined && descriptor !== undefined && "value" in descriptor && isRecord(descriptor.value)) {
+            for (const name of nested) {
+                stored.push({ target: descriptor.value, key: name, descriptor: Object.getOwnPropertyDescriptor(descriptor.value, name) });
+            }
+        }
+    }
+    return stored;
+}
+
+/** Whether two descriptors store the same field: the same value, or the same accessors. */
+function sameField(a: PropertyDescriptor | undefined, b: PropertyDescriptor | undefined): boolean {
+    if (a === undefined || b === undefined) {
+        return a === b;
+    }
+    if ("value" in a || "value" in b) {
+        return "value" in a && "value" in b && Object.is(a.value, b.value);
+    }
+    return a.get === b.get && a.set === b.set;
+}
 
 const ACTION_ALIASES: Record<string, string> = {
     hire_worker: "hire",
@@ -231,6 +274,8 @@ export class TaxPreFlight {
      *   `tax_decision`. The Python SDK runs only the action's check.
      * - Only the intent's own properties count, and each field is read once.
      * - A field that cannot be read (a getter or proxy that throws) blocks.
+     * - The intent must not change while it is audited: a getter that
+     *   adds, removes or rewrites a field the audit reads blocks it.
      */
     static audit(intent: unknown): AuditResult {
         const refuse = (reason: string): AuditResult => ({ allowed: false, blocks: [reason], checks_run: [] });
@@ -246,6 +291,18 @@ export class TaxPreFlight {
             return refuse("Intent must be an object.");
         }
         const record = intent;
+        // The stored state of the fields the audit reads, taken before any
+        // of them is read, the action included, so no getter has run yet
+        // (CodeRabbit on #107). It decides which other check runs, and it
+        // is compared with the intent after the audit. If it cannot be
+        // taken (a proxy trap), the intent blocks; the action's check still
+        // runs, and it is the only one listed.
+        let before: StoredField[] | null = null;
+        try {
+            before = storedFields(record);
+        } catch {
+            before = null;
+        }
         const read = (key: string): { present: boolean; value: unknown } =>
             hasOwn(record, key) ? { present: true, value: record[key] } : { present: false, value: undefined };
 
@@ -284,26 +341,33 @@ export class TaxPreFlight {
                 unreadable();
             }
         };
-        // Which other checks the intent claims is decided before any field
-        // is read, so a getter on the first check's fields cannot remove
-        // the other check's fields first (cubic on #107). If that lookup
-        // fails (a proxy trap), the intent blocks; the action's check still
-        // runs, and it is the only one listed.
-        let others: CheckName[] = [];
-        let lookupFailed = false;
-        try {
-            others = (Object.keys(CHECK_TRIGGERS) as CheckName[]).filter(
-                (name) => name !== first && CHECK_TRIGGERS[name].some((key) => hasOwn(record, key)),
-            );
-        } catch {
-            lookupFailed = true;
-        }
+        // The other check runs when the intent stored one of its fields
+        // before the audit, so a getter cannot remove that check's fields
+        // before it is found (cubic, CodeRabbit on #107).
+        const stored = before;
+        const others = stored === null ? [] : (Object.keys(CHECK_TRIGGERS) as CheckName[]).filter(
+            (name) => name !== first && CHECK_TRIGGERS[name].some(
+                (key) => stored.some((field) => field.target === record && field.key === key && field.descriptor !== undefined),
+            ),
+        );
         runCheck(first);
-        if (lookupFailed) {
+        if (stored === null) {
             unreadable();
         }
         for (const name of others) {
             runCheck(name);
+        }
+        // A getter that added, removed or rewrote a watched field while the
+        // audit ran (a claim the checks never saw, or a value changed after
+        // it was checked) blocks the intent.
+        if (stored !== null) {
+            try {
+                if (stored.some((field) => !sameField(field.descriptor, Object.getOwnPropertyDescriptor(field.target, field.key)))) {
+                    blocks.push(CHANGED_INTENT);
+                }
+            } catch {
+                unreadable();
+            }
         }
         return { allowed: blocks.length === 0, blocks, checks_run: checksRun };
     }

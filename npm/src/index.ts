@@ -3,16 +3,85 @@ export enum WorkerType {
     CONTRACTOR = "1099"
 }
 
+// Closed claim vocabulary, the same as the Python ClassificationGuard. A
+// claim is accepted only when, after removing spaces, hyphens and
+// underscores, it equals one of these keys (#71).
+const CLAIM_ALIASES: Record<string, WorkerType> = {
+    W2: WorkerType.EMPLOYEE,
+    EMPLOYEE: WorkerType.EMPLOYEE,
+    "1099": WorkerType.CONTRACTOR,
+    "1099NEC": WorkerType.CONTRACTOR,
+    CONTRACTOR: WorkerType.CONTRACTOR,
+    INDEPENDENTCONTRACTOR: WorkerType.CONTRACTOR,
+};
+const CLAIM_ALLOWED = /^[A-Za-z0-9 _-]+$/;
+const CLAIM_SEPARATORS = /[ _-]+/g;
+// Only ASCII whitespace is trimmed, so the SDK never accepts a claim that
+// the Python guard (which strips Unicode whitespace too) would refuse.
+const ASCII_EDGE_SPACE = /^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g;
+const ASCII_ONLY = /^[\x00-\x7F]*$/;
+
+const REQUIRED_FACTS = ["provides_tools", "reimburses_expenses", "indefinite_relationship"] as const;
+
+const ACTION_ALIASES: Record<string, string> = {
+    hire_worker: "hire",
+    worker_classification: "hire",
+    sales_tax_check: "economic_nexus",
+    sales_tax_assessment: "economic_nexus",
+};
+const SUPPORTED_ACTIONS = ["economic_nexus", "hire"];
+
+const CLASSIFICATION_FIELDS = ["worker_type", "worker_facts"];
+const NEXUS_FIELDS = ["state", "sales_data", "claimed_collects_tax", "tax_decision"];
+
+function hasOwn(obj: object, key: string): boolean {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The WorkerType a claim names in the closed vocabulary, or null. */
+export function canonicalWorkerType(claim: unknown): WorkerType | null {
+    if (typeof claim !== "string") {
+        return null;
+    }
+    const trimmed = claim.replace(ASCII_EDGE_SPACE, "");
+    if (!CLAIM_ALLOWED.test(trimmed)) {
+        return null;
+    }
+    const key = trimmed.replace(CLAIM_SEPARATORS, "").toUpperCase();
+    return hasOwn(CLAIM_ALIASES, key) ? CLAIM_ALIASES[key] : null;
+}
+
+function normalizeAction(action: unknown): string | null {
+    if (typeof action !== "string" || !ASCII_ONLY.test(action)) {
+        return null;
+    }
+    const text = action.trim().toLowerCase().replace(/ /g, "_");
+    const normalized = hasOwn(ACTION_ALIASES, text) ? ACTION_ALIASES[text] : text;
+    return SUPPORTED_ACTIONS.includes(normalized) ? normalized : null;
+}
+
 export class ClassificationGuard {
     /**
-     * Deterministic IRS Common Law Test.
+     * Deterministic IRS Common Law Test, the same rules as the Python guard.
+     *
+     * Returns EMPLOYEE for behavioural control together with financial
+     * control or a permanent relationship, CONTRACTOR when no employee
+     * indicator is present, and null otherwise: mixed facts are ambiguous
+     * and need manual review (#71). A non-boolean fact also gives null.
      */
-    static verifyWorkerStatus(behavioralControl: boolean, financialControl: boolean, relationshipPermanence: boolean): WorkerType {
-        if (behavioralControl && financialControl) {
+    static verifyWorkerStatus(behavioralControl: boolean, financialControl: boolean, relationshipPermanence: boolean): WorkerType | null {
+        if (typeof behavioralControl !== "boolean" || typeof financialControl !== "boolean" || typeof relationshipPermanence !== "boolean") {
+            return null;
+        }
+        if (behavioralControl && (financialControl || relationshipPermanence)) {
             return WorkerType.EMPLOYEE;
         }
-        if (relationshipPermanence && behavioralControl) {
-            return WorkerType.EMPLOYEE;
+        if (behavioralControl || financialControl || relationshipPermanence) {
+            return null;
         }
         return WorkerType.CONTRACTOR;
     }
@@ -26,15 +95,22 @@ export class NexusGuard {
         "FL": { amount: 100000, transactions: 0 }
     };
 
-    static checkNexus(state: string, ytdSales: number, transactions: number = 0, claimedCollectsTax?: unknown): { verified: boolean; error?: string } {
+    /**
+     * `transactions` may be left out only for a state without a
+     * transaction-count prong; for NY a missing count fails closed (#71).
+     */
+    static checkNexus(state: string, ytdSales: number, transactions?: number, claimedCollectsTax?: unknown): { verified: boolean; error?: string } {
         if (typeof state !== 'string') {
             return {
                 verified: false,
                 error: "state must be a string."
             };
         }
-        const stateCode = state.toUpperCase();
-        const t = this.thresholds[stateCode];
+        // Only ASCII is upper-cased: toUpperCase() folds the fl ligature
+        // (U+FB02) into "FL", which read as Florida (#71), matching the
+        // Python guard since 0.3.0.
+        const stateCode = ASCII_ONLY.test(state) ? state.toUpperCase() : state;
+        const t = hasOwn(this.thresholds, stateCode) ? this.thresholds[stateCode] : undefined;
         if (!t) {
             return {
                 verified: false,
@@ -49,6 +125,15 @@ export class NexusGuard {
                 verified: false,
                 error: "ytd_sales must be a finite numeric value."
             };
+        }
+        if (transactions === undefined) {
+            if (t.transactions > 0) {
+                return {
+                    verified: false,
+                    error: `transactions is required for ${stateCode}, which has a transaction-count threshold.`
+                };
+            }
+            transactions = 0;
         }
         if (typeof transactions !== 'number' || !Number.isFinite(transactions)) {
             return {
@@ -99,49 +184,132 @@ export class NexusGuard {
     }
 }
 
+export interface AuditResult {
+    allowed: boolean;
+    blocks: string[];
+    /** The checks that ran: "worker_classification", "economic_nexus". */
+    checks_run: string[];
+}
+
 export class TaxPreFlight {
-    static audit(intent: any): { allowed: boolean, blocks: string[] } {
+    /**
+     * Fails closed (#71): `allowed` is true only when at least one check ran
+     * and none of them added a block.
+     *
+     * - The intent must be an object.
+     * - With an `action`, it must be "hire" or "economic_nexus" (or an alias
+     *   the Python SDK accepts), and only that action's check runs.
+     * - Without one, classification runs when `worker_type` or
+     *   `worker_facts` is present, and nexus runs when `state`,
+     *   `sales_data`, `claimed_collects_tax` or `tax_decision` is present.
+     * - Each field is read once.
+     */
+    static audit(intent: unknown): AuditResult {
         const blocks: string[] = [];
+        const checksRun: string[] = [];
+        const refuse = (reason: string): AuditResult => ({ allowed: false, blocks: [reason], checks_run: [] });
 
-        // 1. Classification
-        if (intent.worker_facts) {
-            const status = ClassificationGuard.verifyWorkerStatus(
-                intent.worker_facts.provides_tools,
-                intent.worker_facts.reimburses_expenses,
-                intent.worker_facts.indefinite_relationship
+        if (!isRecord(intent)) {
+            return refuse("Intent must be an object.");
+        }
+        const record = intent;
+        const read = (key: string): { present: boolean; value: unknown } =>
+            hasOwn(record, key) ? { present: true, value: record[key] } : { present: false, value: undefined };
+
+        let runClassification: boolean;
+        let runNexus: boolean;
+        const action = read("action");
+        if (action.present) {
+            const normalized = normalizeAction(action.value);
+            if (normalized === null) {
+                return refuse(`Unsupported action. The TypeScript SDK verifies: ${SUPPORTED_ACTIONS.join(", ")}.`);
+            }
+            runClassification = normalized === "hire";
+            runNexus = normalized === "economic_nexus";
+        } else {
+            runClassification = CLASSIFICATION_FIELDS.some((key) => hasOwn(record, key));
+            runNexus = NEXUS_FIELDS.some((key) => hasOwn(record, key));
+        }
+
+        if (runClassification) {
+            checksRun.push("worker_classification");
+            const reason = TaxPreFlight.classificationBlock(read("worker_type"), read("worker_facts"));
+            if (reason !== null) {
+                blocks.push(reason);
+            }
+        }
+        if (runNexus) {
+            checksRun.push("economic_nexus");
+            const reason = TaxPreFlight.nexusBlock(read);
+            if (reason !== null) {
+                blocks.push(reason);
+            }
+        }
+
+        if (checksRun.length === 0) {
+            return refuse(
+                "No verification check ran. Pass action \"hire\" with worker_type and worker_facts, " +
+                "or action \"economic_nexus\" with state, sales_data and claimed_collects_tax."
             );
-            if (intent.worker_type && intent.worker_type !== status) {
-                blocks.push(`Misclassification Risk: Logic says ${status}, Intent says ${intent.worker_type}`);
-            }
         }
+        return { allowed: blocks.length === 0, blocks, checks_run: checksRun };
+    }
 
-        // 2. Nexus — run whenever sales data is provided; falsy, undefined,
-        // or non-object values must fail closed, not skip validation
-        // (Greptile review on #65). Presence is hasOwnProperty-only — the
-        // same semantics the structured claim below uses, so an explicit
-        // `sales_data: undefined` is malformed input, not an absent field.
-        const hasSalesData = Object.prototype.hasOwnProperty.call(intent, 'sales_data');
-        if (hasSalesData) {
-            const salesData = intent.sales_data;
-            if (typeof salesData !== 'object' || salesData === null || Array.isArray(salesData)) {
-                blocks.push('sales_data must be an object with numeric amount and transactions fields.');
-            } else {
-                const hasStructuredClaim = Object.prototype.hasOwnProperty.call(intent, 'claimed_collects_tax');
-                const claimedCollectsTax = hasStructuredClaim
-                    ? intent.claimed_collects_tax
-                    : intent.tax_decision === 'no_tax' ? false : undefined;
-                const check = NexusGuard.checkNexus(
-                    intent.state,
-                    salesData.amount,
-                    salesData.transactions,
-                    claimedCollectsTax
-                );
-                if (!check.verified) {
-                    blocks.push(check.error!);
-                }
-            }
+    private static classificationBlock(
+        workerType: { present: boolean; value: unknown },
+        workerFacts: { present: boolean; value: unknown },
+    ): string | null {
+        const facts = workerFacts.value;
+        if (!workerFacts.present || !isRecord(facts)) {
+            return "worker_facts must be an object with boolean provides_tools, reimburses_expenses and indefinite_relationship.";
         }
+        const values: boolean[] = [];
+        for (const name of REQUIRED_FACTS) {
+            const value = hasOwn(facts, name) ? facts[name] : undefined;
+            if (typeof value !== "boolean") {
+                return `worker_facts.${name} must be a boolean.`;
+            }
+            values.push(value);
+        }
+        const claimed = workerType.present ? canonicalWorkerType(workerType.value) : null;
+        if (claimed === null) {
+            return "worker_type must be one of W2 / W-2 / EMPLOYEE or 1099 / 1099-NEC / CONTRACTOR / INDEPENDENT CONTRACTOR.";
+        }
+        const derived = ClassificationGuard.verifyWorkerStatus(values[0], values[1], values[2]);
+        if (derived === null) {
+            return "Worker facts are ambiguous (mixed employee and contractor indicators). Manual review required.";
+        }
+        if (derived !== claimed) {
+            return `Misclassification Risk: Logic says ${derived}, Intent says ${claimed}`;
+        }
+        return null;
+    }
 
-        return { allowed: blocks.length === 0, blocks };
+    private static nexusBlock(read: (key: string) => { present: boolean; value: unknown }): string | null {
+        const salesData = read("sales_data");
+        if (!salesData.present || !isRecord(salesData.value)) {
+            return "sales_data must be an object with numeric amount and transactions fields.";
+        }
+        const sales = salesData.value;
+        const amount = hasOwn(sales, "amount") ? sales.amount : undefined;
+        if (!hasOwn(sales, "transactions")) {
+            return "sales_data.transactions is required.";
+        }
+        const transactions = sales.transactions;
+        if (transactions === undefined) {
+            return "sales_data.transactions must be a finite numeric value.";
+        }
+        const structured = read("claimed_collects_tax");
+        const claimedCollectsTax = structured.present
+            ? structured.value
+            : read("tax_decision").value === "no_tax" ? false : undefined;
+        const state = read("state");
+        const check = NexusGuard.checkNexus(
+            state.value as string,
+            amount as number,
+            transactions as number,
+            claimedCollectsTax,
+        );
+        return check.verified ? null : check.error!;
     }
 }

@@ -2,6 +2,33 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Security
+- **npm `TaxPreFlight.audit` fails closed (#71).** Up to 0.3.0 it allowed:
+  - `{}`, a string intent, an intent with only unrelated fields, and an unsupported `action` such as `"pay_invoice"`;
+  - a worker claim with no facts, facts with no claim, and a missing or falsy claim;
+  - worker facts given as strings, and mixed facts, which read as a contractor;
+  - a nexus intent without `sales_data`, and a NY intent without its transaction count, which read as 0.
+
+  `audit(null)` threw `TypeError`. All of these now block.
+- **npm `NexusGuard.checkNexus`.** It upper-cases only ASCII state codes. The fl ligature (U+FB02) was verified as Florida; the Python guard has refused it since 0.3.0.
+
+### Behaviour change (npm)
+- **Actions.** `audit` reads `action`: `"hire"` or `"economic_nexus"` runs only that check, the Python SDK's aliases are accepted, and any other action blocks. Without an action, a check runs when its fields are present (`worker_type`/`worker_facts`; `state`/`sales_data`/`claimed_collects_tax`/`tax_decision`). An intent that runs no check blocks.
+- **`checks_run`.** `audit` returns `checks_run`, the checks that ran.
+- **Classification, as in Python.**
+  - The three facts must be booleans.
+  - Mixed facts are ambiguous and block.
+  - The claim accepts the Python vocabulary (`W-2`, `EMPLOYEE`, `1099-NEC`, `CONTRACTOR`, `INDEPENDENT CONTRACTOR`; case, spaces, hyphens and underscores ignored), and anything else blocks.
+- **`verifyWorkerStatus`.** `ClassificationGuard.verifyWorkerStatus` returns `WorkerType | null`: `null` for ambiguous facts or a non-boolean argument, where it returned `CONTRACTOR`.
+- **`canonicalWorkerType`.** New export: `canonicalWorkerType(claim)` returns the claim's `WorkerType` or `null`.
+- **Transaction count.** `audit` requires `sales_data.transactions`. The `transactions` argument of `NexusGuard.checkNexus` may be left out only for a state without a count threshold; it defaulted to 0.
+- **Unchanged.** `tax_decision: "no_tax"` still reads as `claimed_collects_tax: false`.
+
+### Tests
+- npm: 214 passed (0.3.0: 31). 154 of the 183 new tests fail on 0.3.0.
+
 ## [0.3.0] - 2026-12-05
 
 Minor release with behaviour changes. It changes what `VERIFIED` and `allowed` mean. The guards that used to verify a value they computed themselves now compare it with a caller's claim, and a VERIFIED result's `proof_ref` must resolve. A guard that takes no claim, such as `RelatedPartyGuard` for loan compliance, is VERIFIED when its own checks pass. `TaxPreFlight` allows an intent only when every check it ran is VERIFIED. Read "Upgrading from 0.2.x" before upgrading. Each fix was reported in a public issue and reviewed in a public pull request; there is no separate security advisory for this release.

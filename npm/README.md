@@ -15,7 +15,7 @@ This package is the small TypeScript side of [QWED-Tax](https://github.com/QWED-
 
 The verification engine is the Python package [`qwed-tax`](https://pypi.org/project/qwed-tax/) (`pip install qwed-tax`). It has the other guards, the audit traces and the `proof_ref`s.
 
-> ⚠️ **`TaxPreFlight.audit` does not fail closed yet ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)).** It ignores `action` and runs only the checks whose fields are present: classification when `worker_facts` is truthy (`null` skips it), nexus when the intent has a `sales_data` key. An intent with neither, `{}` included, returns `allowed: true` with no check run. Treat `allowed: true` as "no check failed", not as a verification. The Python `TaxPreFlight` does fail closed.
+> 🔐 **Fail-closed contract.** `TaxPreFlight.audit` returns `allowed: true` only when at least one check ran and none of them blocked. A missing, malformed, ambiguous or unsupported intent is blocked, not treated as verified. `checks_run` lists the checks that ran.
 
 ## Install
 
@@ -44,24 +44,51 @@ if (!result.allowed) {
 
 ### `TaxPreFlight.audit(intent)`
 
-Returns `{ allowed: boolean, blocks: string[] }`. `allowed` is `true` when no check added a block.
+Returns `{ allowed: boolean, blocks: string[], checks_run: string[] }`.
 
-- **Classification** runs when `intent.worker_facts` is truthy. A missing or `null` `worker_facts` skips it.
-  - It computes the worker type from the facts and compares `intent.worker_type` with it exactly. Only `"W2"` and `"1099"` are valid values; the Python SDK also accepts aliases such as `"W-2"` or `"CONTRACTOR"`.
-  - A mismatch blocks.
-  - A missing or falsy `worker_type` (`""`, `0`) is not compared, so it does not block ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)).
-- **Nexus** runs when `intent` has a `sales_data` key.
-  - `sales_data` must be an object. A non-numeric `amount` or `transactions` blocks.
-  - An omitted `transactions` counts as 0. In NY, an intent below $500,000 that leaves out its transaction count therefore passes the count test without being checked against it ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)). Always pass the count.
-  - `claimed_collects_tax` must be a boolean. Without it, `tax_decision: "no_tax"` is read as `false`, and any other intent blocks as computed-only.
+**Which checks run**
+
+- The intent must be an object; anything else (`null`, a string, an array) blocks.
+- With an `action`, only that action's check runs. The supported actions are:
+  - `"hire"` (also `"hire_worker"` and `"worker_classification"`): worker classification;
+  - `"economic_nexus"` (also `"sales_tax_check"` and `"sales_tax_assessment"`): economic nexus.
+
+  Case and surrounding spaces are ignored, and a space reads as `_`. Any other action, or a non-text one, blocks.
+- Without an `action`, worker classification runs when `worker_type` or `worker_facts` is present. Economic nexus runs when `state`, `sales_data`, `claimed_collects_tax` or `tax_decision` is present.
+- An intent that runs no check, `{}` included, blocks.
+- Only the intent's own properties count, and each field is read once.
+
+**Worker classification** (`checks_run: ["worker_classification"]`)
+
+- `worker_facts` must be an object with boolean `provides_tools`, `reimburses_expenses` and `indefinite_relationship`. A missing or non-boolean fact blocks; `"no"` and `1` are not booleans.
+- The facts decide the worker type, by the same rules as the Python guard:
+  - W2 when `provides_tools` (behavioural control) is true together with `reimburses_expenses` (financial control) or `indefinite_relationship`;
+  - 1099 when none of the three indicators is present;
+  - otherwise **ambiguous**, which blocks for manual review.
+- `worker_type` is the claim. It must be one of `W2` / `W-2` / `EMPLOYEE` or `1099` / `1099-NEC` / `CONTRACTOR` / `INDEPENDENT CONTRACTOR`. Case is ignored, and spaces, hyphens and underscores between the parts are dropped. Anything else blocks, including an empty or missing claim.
+- A claim that differs from the facts blocks with `Misclassification Risk`.
+
+**Economic nexus** (`checks_run: ["economic_nexus"]`)
+
+- `sales_data` must be an object with a numeric `amount` and `transactions`. A missing `transactions` blocks.
+- `claimed_collects_tax` must be a boolean. Without it, `tax_decision: "no_tax"` is read as `false`, and any other intent blocks as computed-only.
+- The result comes from `NexusGuard.checkNexus` below.
 
 ### `ClassificationGuard.verifyWorkerStatus(behavioralControl, financialControl, relationshipPermanence)`
 
-Returns `WorkerType.EMPLOYEE` (`"W2"`) when there is behavioural control together with financial control, or together with a permanent relationship. Otherwise it returns `WorkerType.CONTRACTOR` (`"1099"`).
+Returns `WorkerType.EMPLOYEE` (`"W2"`), `WorkerType.CONTRACTOR` (`"1099"`) or `null`:
 
-There is no ambiguous result. Facts that show an employee indicator but meet neither rule (behavioural control alone, or financial control or a permanent relationship without behavioural control) read as a contractor ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)); the Python guard reports them as ambiguous. `audit` takes the three facts from `worker_facts.provides_tools`, `reimburses_expenses` and `indefinite_relationship`.
+- `"W2"`: behavioural control together with financial control or a permanent relationship;
+- `"1099"`: no indicator at all;
+- `null`: any other mix, or a non-boolean argument. Treat it as "manual review required".
 
-### `NexusGuard.checkNexus(state, ytdSales, transactions = 0, claimedCollectsTax?)`
+`audit` takes the three facts from `worker_facts.provides_tools`, `reimburses_expenses` and `indefinite_relationship`.
+
+### `canonicalWorkerType(claim)`
+
+Returns the `WorkerType` a claim names in the vocabulary above, or `null`.
+
+### `NexusGuard.checkNexus(state, ytdSales, transactions?, claimedCollectsTax?)`
 
 Returns `{ verified: boolean, error?: string }`.
 
@@ -70,9 +97,9 @@ Returns `{ verified: boolean, error?: string }`.
   - CA: $500,000;
   - TX: $500,000;
   - FL: $100,000.
-- **Inputs:** sales and the transaction count must be finite and non-negative, and the count must be a whole number.
+- **State codes:** only ASCII codes are upper-cased, so `"ny"` is NY. Look-alikes such as the fl ligature (U+FB02) or full-width letters are not configured states.
+- **Inputs:** sales and the transaction count must be finite and non-negative, and the count must be a whole number. `transactions` may be left out only for a state without a count threshold; for NY it fails closed.
 - **Result:** `verified` is `true` only when `claimedCollectsTax` is a boolean equal to the computed liability. Without a boolean claim, the result is computed-only and not verified.
-- **Known issue:** `state` is upper-cased before the lookup, so the fl ligature (U+FB02) reads as `"FL"`. The Python SDK refuses non-ASCII state codes since 0.3.0.
 
 ## Links
 

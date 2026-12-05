@@ -285,12 +285,15 @@ test('blocks explicit undefined sales_data instead of skipping nexus validation'
     assert.match(result.blocks[0], /sales_data must be an object/);
 });
 
-test('skips nexus when sales_data is not provided', () => {
+// #71: a nexus intent without sales_data used to skip the check and be
+// allowed with nothing verified.
+test('blocks a nexus intent that has no sales_data', () => {
     const result = TaxPreFlight.audit({
         state: 'NY',
         claimed_collects_tax: false,
     });
 
-    assert.equal(result.allowed, true);
-    assert.deepEqual(result.blocks, []);
+    assert.equal(result.allowed, false);
+    assert.match(result.blocks[0], /sales_data must be an object/);
+    assert.deepEqual(result.checks_run, ['economic_nexus']);
 });

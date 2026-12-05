@@ -99,13 +99,34 @@ test('blocks an intent whose fields cannot be read', () => {
     // A proxy that lets the action through and throws on a later field.
     const lateTrap = new Proxy({ ...HIRE_OK }, { get(target, key) { if (key === 'worker_facts') { throw new Error('boom'); } return target[key]; } });
     assert.deepEqual(blocked(lateTrap, /could not be read/).checks_run, ['worker_classification']);
-    // A proxy whose descriptor trap throws only after the action is read,
-    // while the second check is being looked for.
-    let descriptors = 0;
+    // A proxy whose descriptor trap throws only while the second check is
+    // looked for: the action's check has run and passed, so it alone is
+    // listed, and the intent still blocks.
     const lookupTrap = new Proxy({ ...NEXUS_OK }, {
-        getOwnPropertyDescriptor(target, key) { descriptors += 1; if (descriptors > 1) { throw new Error('boom'); } return Reflect.getOwnPropertyDescriptor(target, key); },
+        getOwnPropertyDescriptor(target, key) {
+            if (key === 'worker_type' || key === 'worker_facts') { throw new Error('boom'); }
+            return Reflect.getOwnPropertyDescriptor(target, key);
+        },
     });
-    assert.deepEqual(blocked(lookupTrap, /could not be read/).checks_run, ['economic_nexus']);
+    assert.deepEqual(TaxPreFlight.audit(lookupTrap), { allowed: false, blocks: ['The intent could not be read.'], checks_run: ['economic_nexus'] });
+});
+
+test('an unreadable field in one check does not stop the other check', () => {
+    // CodeRabbit on #107: the nexus block must still be reported.
+    const intent = { ...HIRE_OK, state: 'NY', sales_data: { amount: 600000, transactions: 0 }, claimed_collects_tax: false };
+    Object.defineProperty(intent, 'worker_facts', { enumerable: true, get() { throw new Error('boom'); } });
+    const result = blocked(intent);
+    assert.deepEqual(result.checks_run, ['worker_classification', 'economic_nexus']);
+    assert.equal(result.blocks[0], 'The intent could not be read.');
+    assert.match(result.blocks[1], /Nexus threshold exceeded in NY/);
+    assert.equal(result.blocks.length, 2);
+
+    // Both checks unreadable: the reason is given once.
+    const both = { action: 'hire', state: 'NY', claimed_collects_tax: false };
+    for (const key of ['worker_facts', 'sales_data']) {
+        Object.defineProperty(both, key, { enumerable: true, get() { throw new Error('boom'); } });
+    }
+    assert.deepEqual(TaxPreFlight.audit(both), { allowed: false, blocks: ['The intent could not be read.'], checks_run: ['worker_classification', 'economic_nexus'] });
 });
 
 // --- Action -----------------------------------------------------------------
@@ -381,6 +402,53 @@ test('ASCII state codes are still case-insensitive', () => {
         assert.equal(result.verified, NexusGuard.checkNexus(state.toUpperCase(), 200000, 0, true).verified);
         assert.doesNotMatch(result.error || '', /not in configured/);
     }
+});
+
+// Devin and cubic on #107: tax_decision is read and checked whenever it is
+// present, so a legacy claim the audit does not verify cannot ride along.
+const u = (code) => String.fromCharCode(code);
+
+test('tax_decision "no_tax" that agrees with claimed_collects_tax false passes', () => {
+    assert.deepEqual(
+        TaxPreFlight.audit({ ...NEXUS_OK, claimed_collects_tax: false, tax_decision: 'no_tax' }),
+        { allowed: true, blocks: [], checks_run: ['economic_nexus'] },
+    );
+});
+
+test('tax_decision "no_tax" that contradicts claimed_collects_tax true blocks', () => {
+    const result = blocked({
+        action: 'economic_nexus', state: 'NY', sales_data: { amount: 600000, transactions: 0 },
+        claimed_collects_tax: true, tax_decision: 'no_tax',
+    }, /contradicts claimed_collects_tax: true/);
+    assert.deepEqual(result.checks_run, ['economic_nexus']);
+});
+
+const NOT_NO_TAX = [
+    'collect_tax', 'tax', 'yes', 'NO_TAX', 'No_Tax', 'no-tax', 'no tax', 'notax', 'no__tax', 'no_taxes',
+    ' no_tax', 'no_tax ', 'no_tax\n', '\tno_tax', '', null, undefined, false, true, 0, {}, [], ['no_tax'],
+    'no' + u(0x200b) + '_tax', 'n' + u(0x043e) + '_tax', u(0xff4e) + 'o_tax', 'no' + u(0xff3f) + 'tax',
+    'no_tax' + u(0x2028), u(0xfeff) + 'no_tax',
+];
+for (const value of NOT_NO_TAX) {
+    test(`blocks tax_decision ${JSON.stringify(value)}, with or without claimed_collects_tax`, () => {
+        blocked({ ...NEXUS_OK, claimed_collects_tax: true, tax_decision: value }, /tax_decision accepts only "no_tax"/);
+        blocked({ ...NEXUS_OK, claimed_collects_tax: false, tax_decision: value }, /tax_decision accepts only "no_tax"/);
+        const legacyOnly = { ...NEXUS_OK, tax_decision: value };
+        delete legacyOnly.claimed_collects_tax;
+        blocked(legacyOnly, /tax_decision accepts only "no_tax"/);
+    });
+}
+
+test('reads tax_decision once, and an unreadable one blocks', () => {
+    let reads = 0;
+    const intent = { ...NEXUS_OK, claimed_collects_tax: false };
+    Object.defineProperty(intent, 'tax_decision', { enumerable: true, get() { reads += 1; return reads === 1 ? 'no_tax' : 'collect_tax'; } });
+    assert.equal(TaxPreFlight.audit(intent).allowed, true);
+    assert.equal(reads, 1);
+
+    const throwing = { ...NEXUS_OK };
+    Object.defineProperty(throwing, 'tax_decision', { enumerable: true, get() { throw new Error('boom'); } });
+    assert.deepEqual(TaxPreFlight.audit(throwing), { allowed: false, blocks: ['The intent could not be read.'], checks_run: ['economic_nexus'] });
 });
 
 test('reads each sales_data field once', () => {

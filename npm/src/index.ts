@@ -255,33 +255,45 @@ export class TaxPreFlight {
             return refuse(`Missing or unsupported action. The TypeScript SDK verifies: ${SUPPORTED_ACTIONS.join(", ")}.`);
         }
 
-        // The action chooses the first check. Any other check whose own
-        // fields are present runs too, so a claim in the intent is never
-        // ignored (#71): classification for worker_type or worker_facts,
-        // nexus for sales_data, claimed_collects_tax or tax_decision. A
-        // check is listed in checks_run once it starts, whether it passes
-        // or blocks, including when one of its fields cannot be read.
+        // The action chooses the first check, which runs first. Any other
+        // check whose own fields are present runs after it, so a claim in
+        // the intent is never ignored (#71): classification for
+        // worker_type or worker_facts, nexus for sales_data,
+        // claimed_collects_tax or tax_decision. checks_run lists the
+        // checks that started. A field that cannot be read blocks the
+        // intent; the other checks still run and report their own blocks.
         const first: CheckName = normalized === "hire" ? "worker_classification" : "economic_nexus";
         const checksRun: CheckName[] = [];
         const blocks: string[] = [];
-        try {
-            const checks = [first, ...(Object.keys(CHECK_TRIGGERS) as CheckName[]).filter(
-                (name) => name !== first && CHECK_TRIGGERS[name].some((key) => hasOwn(record, key)),
-            )];
-            for (const name of checks) {
-                checksRun.push(name);
+        const unreadable = (): void => {
+            if (!blocks.includes(UNREADABLE_INTENT)) {
+                blocks.push(UNREADABLE_INTENT);
+            }
+        };
+        const runCheck = (name: CheckName): void => {
+            checksRun.push(name);
+            try {
                 const reason = name === "worker_classification"
                     ? TaxPreFlight.classificationBlock(read("worker_type"), read("worker_facts"))
                     : TaxPreFlight.nexusBlock(read);
                 if (reason !== null) {
                     blocks.push(reason);
                 }
+            } catch {
+                unreadable();
             }
+        };
+        runCheck(first);
+        let others: CheckName[] = [];
+        try {
+            others = (Object.keys(CHECK_TRIGGERS) as CheckName[]).filter(
+                (name) => name !== first && CHECK_TRIGGERS[name].some((key) => hasOwn(record, key)),
+            );
         } catch {
-            if (checksRun.length === 0) {
-                checksRun.push(first);
-            }
-            blocks.push(UNREADABLE_INTENT);
+            unreadable();
+        }
+        for (const name of others) {
+            runCheck(name);
         }
         return { allowed: blocks.length === 0, blocks, checks_run: checksRun };
     }
@@ -330,10 +342,22 @@ export class TaxPreFlight {
         if (transactions === undefined) {
             return "sales_data.transactions must be a finite numeric value.";
         }
+        // tax_decision is the legacy claim: "no_tax" reads as
+        // claimed_collects_tax false. When present it is read and checked
+        // too, so it cannot carry a claim the audit does not verify.
         const structured = read("claimed_collects_tax");
+        const legacy = read("tax_decision");
+        if (legacy.present) {
+            if (legacy.value !== "no_tax") {
+                return 'tax_decision accepts only "no_tax"; pass claimed_collects_tax as a boolean instead.';
+            }
+            if (structured.present && structured.value === true) {
+                return 'tax_decision "no_tax" contradicts claimed_collects_tax: true.';
+            }
+        }
         const claimedCollectsTax = structured.present
             ? structured.value
-            : read("tax_decision").value === "no_tax" ? false : undefined;
+            : legacy.present ? false : undefined;
         const state = read("state");
         const check = NexusGuard.checkNexus(
             state.value as string,

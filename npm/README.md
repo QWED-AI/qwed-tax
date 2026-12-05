@@ -15,7 +15,7 @@ This package is the small TypeScript side of [QWED-Tax](https://github.com/QWED-
 
 The verification engine is the Python package [`qwed-tax`](https://pypi.org/project/qwed-tax/) (`pip install qwed-tax`). It has the other guards, the audit traces and the `proof_ref`s.
 
-> 🔐 **Fail-closed contract.** `TaxPreFlight.audit` returns `allowed: true` only when the intent's action is supported and every check that ran passed. A missing, malformed, ambiguous or unsupported intent is blocked, not treated as verified. `checks_run` lists the checks that ran.
+> 🔐 **Fail-closed contract.** `TaxPreFlight.audit` returns `allowed: true` only when the intent's action is supported and every check that ran passed. A missing, malformed, ambiguous or unsupported intent is blocked, not treated as verified. `checks_run` lists the checks that started; `allowed` and `blocks` give the outcome.
 
 ## Install
 
@@ -44,7 +44,7 @@ if (!result.allowed) {
 
 ### `TaxPreFlight.audit(intent)`
 
-Returns `{ allowed: boolean, blocks: string[], checks_run: string[] }`. `checks_run` lists the checks that started, the action's first, whether each passed or blocked. It is empty when the intent is refused before a check is chosen: not an object, no supported action, or an action that cannot be read.
+Returns `{ allowed: boolean, blocks: string[], checks_run: string[] }`. `checks_run` lists the checks that started, the action's first. It names checks only: `allowed` and `blocks` give the outcome. It is empty when the intent is refused before a check is chosen: not an object, no supported action, or an action that cannot be read.
 
 **Which checks run**
 
@@ -60,7 +60,7 @@ Returns `{ allowed: boolean, blocks: string[], checks_run: string[] }`. `checks_
   - nexus when it has `sales_data`, `claimed_collects_tax` or `tax_decision` (not `state`, which a hire intent may carry for the worker).
 
   Every check that runs must pass. The Python SDK runs only the action's check, so the TypeScript SDK is stricter here.
-- Only the intent's own properties count, and each field is read once. A field that cannot be read (a getter or proxy that throws) blocks.
+- Only the intent's own properties count, and each field is read once. A field that cannot be read (a getter or proxy that throws) blocks the intent; the other check still runs and reports its own block.
 
 **Worker classification** (`"worker_classification"` in `checks_run`)
 
@@ -79,6 +79,7 @@ Returns `{ allowed: boolean, blocks: string[], checks_run: string[] }`. `checks_
 
 - `sales_data` must be an object with a numeric `amount` and `transactions`. A missing `transactions` blocks.
 - `claimed_collects_tax` must be a boolean. Without it, `tax_decision: "no_tax"` is read as `false`, and any other intent blocks as computed-only.
+- `tax_decision`, when present, is read and checked even next to `claimed_collects_tax`. It must be exactly `"no_tax"`, and `"no_tax"` with `claimed_collects_tax: true` is a contradiction. Either blocks.
 - The result comes from `NexusGuard.checkNexus` below.
 
 ### `ClassificationGuard.verifyWorkerStatus(behavioralControl, financialControl, relationshipPermanence)`

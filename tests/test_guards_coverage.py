@@ -547,20 +547,24 @@ class TestTaxPreFlightAudit:
         assert report["checks_run"] == ["capital_gains"]
         assert "Rate Mismatch" in report["blocks"][0]
 
-    def test_trade_tax_stray_loss_key_does_not_select_wrong_check(self):
-        """Capital gains payloads should not co-select trader_setoff from a stray key."""
+    def test_trade_tax_stray_loss_key_runs_the_setoff_check(self):
+        """A loss_head is a set-off claim, so it runs trader_setoff (#108),
+        which blocks as incomplete instead of being ignored. Before #108 the
+        key was ignored and only capital_gains ran, so a correct rate passed."""
         report = self.pf.audit_transaction(
             {
                 "action": "trade_tax",
                 "asset_type": "equity",
                 "dates": {"buy": "2022-01-01", "sell": "2024-02-01"},
-                "claimed_rate": "10%",
+                "claimed_rate": "12.5%",
                 "loss_head": "intraday loss",
             }
         )
         assert report["allowed"] is False
-        assert report["checks_run"] == ["capital_gains"]
-        assert "Rate Mismatch" in report["blocks"][0]
+        assert report["checks_run"] == []
+        assert report["blocks"] == [
+            "Action 'trade_tax' is missing required fields for trader_setoff: offset_head, loss_amount."
+        ]
 
     def test_corporate_action_loan_check_runs_and_blocks(self):
         """Corporate loan compliance should block prohibited borrower roles."""

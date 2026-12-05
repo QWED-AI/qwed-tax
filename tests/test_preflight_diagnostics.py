@@ -168,7 +168,18 @@ class TestCompositeVerifiedResult:
             def __getitem__(self, key):
                 return next(self.buys) if key == "buy" else dict.__getitem__(self, key)
 
-        result = _diagnose(_trade(**{**GAINS, "dates": Shifting()}))
+        # The handler itself reads each date once.
+        report = {"allowed": True, "blocks": []}
+        TaxPreFlight()._check_capital_gains(_trade(**{**GAINS, "dates": Shifting()}), report)
+        assert report["bound_facts"]["capital_gains"] == {
+            "asset_type": "equity", "purchase_date": "2023-01-01", "sale_date": "2025-01-15", "term": "LTCG",
+        }
+
+        # cubic on #109: the audit copies the stored dates, so the
+        # subclass's __getitem__ is never asked.
+        dates = Shifting()
+        result = TaxPreFlight().audit_transaction_diagnostic(_trade(**{**GAINS, "dates": dates}))
+        assert next(dates.buys) == "2023-01-01"
         [check] = result.audit_trace["inputs"]["checks"]
         assert check["facts"] == {
             "asset_type": "equity", "purchase_date": "2023-01-01", "sale_date": "2025-01-15", "term": "LTCG",
@@ -182,21 +193,29 @@ class TestCompositeVerifiedResult:
             and a ValueError, which is the case under test."""
 
         class Unreadable(dict):
-            # Readable for the required-field check, not for the handler.
             reads = 0
 
             def __getitem__(self, key):
                 if key == "buy":
                     self.reads += 1
-                    if self.reads > 1:
-                        raise UnreadableDate("unreadable date")
+                    raise UnreadableDate("unreadable date")
                 return dict.__getitem__(self, key)
 
+        # The handler reads the dates inside its try, so the read that
+        # raises is refused.
         intent = _trade(**{**GAINS, "dates": Unreadable(buy="2023-01-01", sell="2025-01-15")})
-        result = _diagnose(intent)
-        assert result.status is BLOCKED
-        assert result.developer_fields["blocks"] == ["Capital gains classification failed: unreadable date"]
-        assert TaxPreFlight().audit_transaction(intent)["allowed"] is False
+        report = {"allowed": True, "blocks": []}
+        diagnostic = TaxPreFlight()._check_capital_gains(intent, report)
+        assert diagnostic.status is BLOCKED
+        assert report["blocks"] == ["Capital gains classification failed: unreadable date"]
+
+        # cubic on #109: the audit copies the stored dates, nested ones
+        # included, so the subclass's __getitem__ is never asked and the
+        # stored dates are the ones checked.
+        intent = _trade(**{**GAINS, "dates": Unreadable(buy="2023-01-01", sell="2025-01-15")})
+        result = TaxPreFlight().audit_transaction_diagnostic(intent)
+        assert intent["dates"].reads == 0
+        assert result.status is VERIFIED
 
     def test_term_and_rate_use_one_asset_type(self):
         # CodeRabbit on #105: the asset type was read once for the term and
@@ -212,12 +231,22 @@ class TestCompositeVerifiedResult:
                     return "debt" if self.handler_reads == 1 else "equity"
                 return dict.__getitem__(self, key)
 
+        # The handler itself reads the asset type once.
+        intent = Shifting(action="trade_tax", **{**GAINS, "claimed_rate": "20%"})
+        report = {"allowed": True, "blocks": []}
+        diagnostic = TaxPreFlight()._check_capital_gains(intent, report)
+        assert intent.handler_reads == 1
+        assert diagnostic.status is not VERIFIED
+        assert diagnostic.audit_trace["inputs"]["asset_type"] == "debt"
+
+        # Sourcery on #109: the audit reads one plain copy of the stored
+        # entries, so the subclass's __getitem__ is never asked at all.
         intent = Shifting(action="trade_tax", **{**GAINS, "claimed_rate": "20%"})
         result = TaxPreFlight().audit_transaction_diagnostic(intent)
-        assert intent.handler_reads == 1
+        assert intent.handler_reads == 0
         assert result.status is not VERIFIED
         check = result.developer_fields["checks"]["capital_gains"]
-        assert check["developer_fields"]["audit_trace"]["inputs"]["asset_type"] == "debt"
+        assert check["developer_fields"]["audit_trace"]["inputs"]["asset_type"] == "equity"
 
     def test_asset_type_is_read_as_its_plain_text(self):
         # Gap check on #105: the term was derived through the caller's

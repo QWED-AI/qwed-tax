@@ -32,35 +32,20 @@ const CHECK_TRIGGERS: Record<CheckName, readonly string[]> = {
 const REQUIRED_FACTS = ["provides_tools", "reimburses_expenses", "indefinite_relationship"] as const;
 
 // Every field the audit reads, and the fields it reads inside two of them.
-// Their stored state is taken before the audit and compared after it.
+// Their stored state is taken before any of them is read; each value read
+// must agree with it, and it is compared with the intent after the audit.
 const WATCHED_FIELDS = ["action", "worker_type", "worker_facts", "sales_data", "claimed_collects_tax", "tax_decision", "state"] as const;
-const NESTED_FIELDS: Partial<Record<string, readonly string[]>> = {
+const NESTED_FIELDS: Record<string, readonly string[]> = {
     worker_facts: REQUIRED_FACTS,
     sales_data: ["amount", "transactions"],
 };
 
-type StoredField = { target: object; key: string; descriptor: PropertyDescriptor | undefined };
-
-/**
- * The own descriptor of every watched field, as stored. Reading a
- * descriptor runs no getter, so this is the intent before any of its
- * fields is read. A nested field is taken when its parent is a data
- * property holding an object.
- */
-function storedFields(record: Record<string, unknown>): StoredField[] {
-    const stored: StoredField[] = [];
-    for (const key of WATCHED_FIELDS) {
-        const descriptor = Object.getOwnPropertyDescriptor(record, key);
-        stored.push({ target: record, key, descriptor });
-        const nested = NESTED_FIELDS[key];
-        if (nested !== undefined && descriptor !== undefined && "value" in descriptor && isRecord(descriptor.value)) {
-            for (const name of nested) {
-                stored.push({ target: descriptor.value, key: name, descriptor: Object.getOwnPropertyDescriptor(descriptor.value, name) });
-            }
-        }
-    }
-    return stored;
-}
+type Field = { present: boolean; value: unknown };
+/** One own property as it was stored when the audit took it. */
+type Slot = { target: object; key: string; descriptor: PropertyDescriptor | undefined };
+/** A field whose stored state could not be taken (a proxy trap threw). */
+const UNTAKEN: unique symbol = Symbol("untaken");
+type Taken = Slot | typeof UNTAKEN;
 
 /** Whether two descriptors store the same field: the same value, or the same accessors. */
 function sameField(a: PropertyDescriptor | undefined, b: PropertyDescriptor | undefined): boolean {
@@ -71,6 +56,23 @@ function sameField(a: PropertyDescriptor | undefined, b: PropertyDescriptor | un
         return "value" in a && "value" in b && Object.is(a.value, b.value);
     }
     return a.get === b.get && a.set === b.set;
+}
+
+/**
+ * Whether a value the audit read agrees with the field's stored state.
+ * A field read through a getter is that one read. An object may come back
+ * wrapped (a reactive proxy does this), so its fields are compared where
+ * they are read instead.
+ */
+function agrees(descriptor: PropertyDescriptor | undefined, field: Field): boolean {
+    if (descriptor === undefined || !field.present) {
+        return descriptor === undefined && !field.present;
+    }
+    const stored: unknown = descriptor.value;
+    if (!("value" in descriptor) || (typeof stored === "object" && stored !== null) || typeof stored === "function") {
+        return true;
+    }
+    return Object.is(stored, field.value);
 }
 
 const ACTION_ALIASES: Record<string, string> = {
@@ -253,6 +255,9 @@ export class NexusGuard {
     }
 }
 
+type Reader = (key: string) => Field;
+type InsideReader = (parent: string, container: Record<string, unknown>) => Reader;
+
 export interface AuditResult {
     allowed: boolean;
     blocks: string[];
@@ -274,8 +279,10 @@ export class TaxPreFlight {
      *   `tax_decision`. The Python SDK runs only the action's check.
      * - Only the intent's own properties count, and each field is read once.
      * - A field that cannot be read (a getter or proxy that throws) blocks.
-     * - The intent must not change while it is audited: a getter that
-     *   adds, removes or rewrites a field the audit reads blocks it.
+     * - The intent must not change while it is audited. The stored state
+     *   of every field the audit reads is taken before any of them is read;
+     *   a value read that differs from it, or a field added, removed or
+     *   rewritten by the end of the audit, blocks.
      */
     static audit(intent: unknown): AuditResult {
         const refuse = (reason: string): AuditResult => ({ allowed: false, blocks: [reason], checks_run: [] });
@@ -291,20 +298,63 @@ export class TaxPreFlight {
             return refuse("Intent must be an object.");
         }
         const record = intent;
-        // The stored state of the fields the audit reads, taken before any
-        // of them is read, the action included, so no getter has run yet
-        // (CodeRabbit on #107). It decides which other check runs, and it
-        // is compared with the intent after the audit. If it cannot be
-        // taken (a proxy trap), the intent blocks; the action's check still
-        // runs, and it is the only one listed.
-        let before: StoredField[] | null = null;
-        try {
-            before = storedFields(record);
-        } catch {
-            before = null;
+        // The stored state of every field the audit reads (its own
+        // descriptor, which runs no getter), taken before any field is read,
+        // the action included (CodeRabbit on #107). Each field is taken on
+        // its own, so one that cannot be taken (a proxy trap) blocks only as
+        // unreadable and does not hide the other fields. For a container
+        // stored as data, the fields the audit reads inside it are taken now
+        // too; for one a getter returns, as soon as it is returned, before
+        // any of them is read (Devin, cubic, CodeRabbit on #107).
+        const watched: Slot[] = [];
+        let changed = false;
+        const take = (target: object, key: string): Taken => {
+            try {
+                const slot: Slot = { target, key, descriptor: Object.getOwnPropertyDescriptor(target, key) };
+                watched.push(slot);
+                return slot;
+            } catch {
+                return UNTAKEN;
+            }
+        };
+        const takeAll = (target: object, names: readonly string[]): Map<string, Taken> =>
+            new Map(names.map((name): [string, Taken] => [name, take(target, name)]));
+        const top = takeAll(record, WATCHED_FIELDS);
+        const storedInside = new Map<string, Map<string, Taken>>();
+        for (const [parent, names] of Object.entries(NESTED_FIELDS)) {
+            const slot = top.get(parent);
+            if (slot === undefined || slot === UNTAKEN || slot.descriptor === undefined || !("value" in slot.descriptor)) {
+                continue;
+            }
+            const container: unknown = slot.descriptor.value;
+            try {
+                if (isRecord(container)) {
+                    storedInside.set(parent, takeAll(container, names));
+                }
+            } catch {
+                storedInside.set(parent, new Map(names.map((name): [string, Taken] => [name, UNTAKEN])));
+            }
         }
-        const read = (key: string): { present: boolean; value: unknown } =>
-            hasOwn(record, key) ? { present: true, value: record[key] } : { present: false, value: undefined };
+        // Each field is read once, from the intent itself (so a getter or
+        // proxy gives the audit what it gives any reader), and the value
+        // must agree with the stored state taken above. So a getter that
+        // changes a field before it is read, even one that changes it back
+        // later, blocks the intent (CodeRabbit on #107).
+        const readTaken = (taken: Taken | undefined, target: Record<string, unknown>, key: string): Field => {
+            if (taken === undefined || taken === UNTAKEN) {
+                throw new Error(UNREADABLE_INTENT);
+            }
+            const field: Field = hasOwn(target, key) ? { present: true, value: target[key] } : { present: false, value: undefined };
+            if (!agrees(taken.descriptor, field)) {
+                changed = true;
+            }
+            return field;
+        };
+        const read = (key: string): Field => readTaken(top.get(key), record, key);
+        const inside = (parent: string, container: Record<string, unknown>): ((name: string) => Field) => {
+            const taken = storedInside.get(parent) ?? takeAll(container, NESTED_FIELDS[parent]);
+            return (name) => readTaken(taken.get(name), container, name);
+        };
 
         const action = read("action");
         const normalized = action.present ? normalizeAction(action.value) : null;
@@ -332,8 +382,8 @@ export class TaxPreFlight {
             checksRun.push(name);
             try {
                 const reason = name === "worker_classification"
-                    ? TaxPreFlight.classificationBlock(read("worker_type"), read("worker_facts"))
-                    : TaxPreFlight.nexusBlock(read);
+                    ? TaxPreFlight.classificationBlock(read, inside)
+                    : TaxPreFlight.nexusBlock(read, inside);
                 if (reason !== null) {
                     blocks.push(reason);
                 }
@@ -343,46 +393,53 @@ export class TaxPreFlight {
         };
         // The other check runs when the intent stored one of its fields
         // before the audit, so a getter cannot remove that check's fields
-        // before it is found (cubic, CodeRabbit on #107).
-        const stored = before;
-        const others = stored === null ? [] : (Object.keys(CHECK_TRIGGERS) as CheckName[]).filter(
-            (name) => name !== first && CHECK_TRIGGERS[name].some(
-                (key) => stored.some((field) => field.target === record && field.key === key && field.descriptor !== undefined),
-            ),
+        // before it is found (cubic, CodeRabbit on #107). A field whose
+        // stored state could not be taken may hold a claim, so its check
+        // runs too, and blocks as unreadable.
+        const others = (Object.keys(CHECK_TRIGGERS) as CheckName[]).filter(
+            (name) => name !== first && CHECK_TRIGGERS[name].some((key) => {
+                const slot = top.get(key);
+                return slot === UNTAKEN || (slot !== undefined && slot.descriptor !== undefined);
+            }),
         );
         runCheck(first);
-        if (stored === null) {
+        if ([...top.values()].includes(UNTAKEN)) {
             unreadable();
         }
         for (const name of others) {
             runCheck(name);
         }
-        // A getter that added, removed or rewrote a watched field while the
-        // audit ran (a claim the checks never saw, or a value changed after
-        // it was checked) blocks the intent.
-        if (stored !== null) {
+        // A field added, removed or rewritten by the end of the audit (a
+        // claim the checks never saw, or a value changed after it was read)
+        // blocks the intent too. Every value read already agreed with the
+        // stored state, so what the checks verified is the intent as it was
+        // stored before the audit began.
+        for (const slot of watched) {
             try {
-                if (stored.some((field) => !sameField(field.descriptor, Object.getOwnPropertyDescriptor(field.target, field.key)))) {
-                    blocks.push(CHANGED_INTENT);
+                if (!sameField(slot.descriptor, Object.getOwnPropertyDescriptor(slot.target, slot.key))) {
+                    changed = true;
                 }
             } catch {
                 unreadable();
             }
         }
+        if (changed) {
+            blocks.push(CHANGED_INTENT);
+        }
         return { allowed: blocks.length === 0, blocks, checks_run: checksRun };
     }
 
-    private static classificationBlock(
-        workerType: { present: boolean; value: unknown },
-        workerFacts: { present: boolean; value: unknown },
-    ): string | null {
+    private static classificationBlock(read: Reader, inside: InsideReader): string | null {
+        const workerType = read("worker_type");
+        const workerFacts = read("worker_facts");
         const facts = workerFacts.value;
         if (!workerFacts.present || !isRecord(facts)) {
             return "worker_facts must be an object with boolean provides_tools, reimburses_expenses and indefinite_relationship.";
         }
+        const fact = inside("worker_facts", facts);
         const values: boolean[] = [];
         for (const name of REQUIRED_FACTS) {
-            const value = hasOwn(facts, name) ? facts[name] : undefined;
+            const value = fact(name).value;
             if (typeof value !== "boolean") {
                 return `worker_facts.${name} must be a boolean.`;
             }
@@ -402,17 +459,18 @@ export class TaxPreFlight {
         return null;
     }
 
-    private static nexusBlock(read: (key: string) => { present: boolean; value: unknown }): string | null {
+    private static nexusBlock(read: Reader, inside: InsideReader): string | null {
         const salesData = read("sales_data");
         if (!salesData.present || !isRecord(salesData.value)) {
             return "sales_data must be an object with numeric amount and transactions fields.";
         }
-        const sales = salesData.value;
-        const amount = hasOwn(sales, "amount") ? sales.amount : undefined;
-        if (!hasOwn(sales, "transactions")) {
+        const sale = inside("sales_data", salesData.value);
+        const amount = sale("amount").value;
+        const transactionsField = sale("transactions");
+        if (!transactionsField.present) {
             return "sales_data.transactions is required.";
         }
-        const transactions = sales.transactions;
+        const transactions = transactionsField.value;
         if (transactions === undefined) {
             return "sales_data.transactions must be a finite numeric value.";
         }

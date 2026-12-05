@@ -99,16 +99,24 @@ test('blocks an intent whose fields cannot be read', () => {
     // A proxy that lets the action through and throws on a later field.
     const lateTrap = new Proxy({ ...HIRE_OK }, { get(target, key) { if (key === 'worker_facts') { throw new Error('boom'); } return target[key]; } });
     assert.deepEqual(blocked(lateTrap, /could not be read/).checks_run, ['worker_classification']);
-    // A proxy whose descriptor trap throws only while the second check is
-    // looked for: the action's check has run and passed, so it alone is
-    // listed, and the intent still blocks.
+    // A proxy whose descriptor trap throws for the other check's fields:
+    // they may hold a claim, so that check runs too and blocks as
+    // unreadable (Devin, cubic on #107).
     const lookupTrap = new Proxy({ ...NEXUS_OK }, {
         getOwnPropertyDescriptor(target, key) {
             if (key === 'worker_type' || key === 'worker_facts') { throw new Error('boom'); }
             return Reflect.getOwnPropertyDescriptor(target, key);
         },
     });
-    assert.deepEqual(TaxPreFlight.audit(lookupTrap), { allowed: false, blocks: ['The intent could not be read.'], checks_run: ['economic_nexus'] });
+    assert.deepEqual(TaxPreFlight.audit(lookupTrap), { allowed: false, blocks: ['The intent could not be read.'], checks_run: ['economic_nexus', 'worker_classification'] });
+    // One the audit reads for neither check (state on a hire intent) still blocks.
+    const stateTrap = new Proxy({ ...HIRE_OK }, {
+        getOwnPropertyDescriptor(target, key) {
+            if (key === 'state') { throw new Error('boom'); }
+            return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+    });
+    assert.deepEqual(TaxPreFlight.audit(stateTrap), { allowed: false, blocks: ['The intent could not be read.'], checks_run: ['worker_classification'] });
 });
 
 test('an unreadable field in one check does not stop the other check', () => {
@@ -610,4 +618,99 @@ test('the stored fields are taken without running a getter', () => {
     assert.deepEqual(TaxPreFlight.audit(intent), { allowed: true, blocks: [], checks_run: ['worker_classification'] });
     // state is not a trigger and a hire intent does not read it.
     assert.deepEqual(reads, { action: 1, worker_type: 1, state: 0 });
+});
+
+// --- Values read agree with the stored state (Devin, cubic, CodeRabbit on #107)
+
+// Over the NY threshold, with no tax collection claimed: the nexus check blocks.
+const NEXUS_BIG_FALSE = { action: 'economic_nexus', state: 'NY', sales_data: { amount: 600000, transactions: 0 }, claimed_collects_tax: false };
+
+test('a container a getter returns has its fields taken before they are read', () => {
+    // Devin, cubic, CodeRabbit on #107: only the parent getter was watched,
+    // so a nested getter could rewrite a value the check had already read.
+    const sales = { amount: 100 };
+    Object.defineProperty(sales, 'transactions', { enumerable: true, get() { sales.amount = 600000; return 0; } });
+    const nexus = withGetter({ ...NEXUS_OK, sales_data: undefined }, 'sales_data', () => sales);
+    assert.deepEqual(TaxPreFlight.audit(nexus), { allowed: false, blocks: [CHANGED], checks_run: ['economic_nexus'] });
+
+    const facts = { ...EMPLOYEE_FACTS };
+    Object.defineProperty(facts, 'indefinite_relationship', { enumerable: true, get() { facts.provides_tools = false; return true; } });
+    const hire = withGetter({ ...HIRE_OK, worker_facts: undefined }, 'worker_facts', () => facts);
+    assert.deepEqual(TaxPreFlight.audit(hire), { allowed: false, blocks: [CHANGED], checks_run: ['worker_classification'] });
+
+    // Taking them runs no getter: each nested getter is read once.
+    let reads = 0;
+    const counted = { amount: 100 };
+    Object.defineProperty(counted, 'transactions', { enumerable: true, get() { reads += 1; return 0; } });
+    const quiet = withGetter({ ...NEXUS_OK, sales_data: undefined }, 'sales_data', () => counted);
+    assert.deepEqual(TaxPreFlight.audit(quiet), { allowed: true, blocks: [], checks_run: ['economic_nexus'] });
+    assert.equal(reads, 1);
+
+    // A container whose fields cannot be taken blocks as unreadable.
+    const trapped = new Proxy({ amount: 100, transactions: 0 }, { getOwnPropertyDescriptor() { throw new Error('boom'); } });
+    const unreadableSales = withGetter({ ...NEXUS_OK, sales_data: undefined }, 'sales_data', () => trapped);
+    assert.deepEqual(TaxPreFlight.audit(unreadableSales), { allowed: false, blocks: ['The intent could not be read.'], checks_run: ['economic_nexus'] });
+});
+
+test('a value changed before it is read and changed back later blocks', () => {
+    // CodeRabbit on #107: the nexus check read 100, and the stored 600000
+    // was back by the end, so comparing only at the end missed it.
+    const intent = { action: 'economic_nexus', state: 'CA', sales_data: { amount: 600000, transactions: 0 }, claimed_collects_tax: false };
+    const sales = intent.sales_data;
+    Object.defineProperty(sales, 'transactions', { enumerable: true, configurable: true, get() { sales.amount = 600000; return 0; } });
+    const restored = withGetter(intent, 'action', () => { sales.amount = 100; return 'economic_nexus'; });
+    const result = blocked(restored);
+    assert.deepEqual(result.checks_run, ['economic_nexus']);
+    assert.ok(result.blocks.includes(CHANGED));
+
+    // A top-level claim changed by the action getter and changed back by
+    // the state getter.
+    const claim = { ...NEXUS_BIG_FALSE };
+    Object.defineProperty(claim, 'action', { enumerable: true, configurable: true, get() { claim.claimed_collects_tax = true; return 'economic_nexus'; } });
+    Object.defineProperty(claim, 'state', { enumerable: true, configurable: true, get() { claim.claimed_collects_tax = false; return 'NY'; } });
+    assert.ok(blocked(claim).blocks.includes(CHANGED));
+
+    // A fact changed by the worker_type getter and changed back by a later fact.
+    const facts = { ...EMPLOYEE_FACTS };
+    Object.defineProperty(facts, 'indefinite_relationship', { enumerable: true, get() { facts.provides_tools = true; return true; } });
+    const fact = withGetter({ action: 'hire', worker_facts: facts }, 'worker_type', () => { facts.provides_tools = false; return 'W2'; });
+    assert.ok(blocked(fact).blocks.includes(CHANGED));
+});
+
+test('a proxy whose reads differ from what it stores blocks', () => {
+    // The stored worker_type is W2; the get trap gives 1099.
+    const lying = new Proxy({ ...HIRE_OK }, { get: (target, key) => (key === 'worker_type' ? '1099' : target[key]) });
+    const result = blocked(lying);
+    assert.ok(result.blocks.includes(CHANGED));
+    // The same for a nested value: stored 600000, read 100.
+    const sales = new Proxy({ amount: 600000, transactions: 0 }, { get: (target, key) => (key === 'amount' ? 100 : target[key]) });
+    assert.ok(blocked({ ...NEXUS_BIG_FALSE, state: 'CA', sales_data: sales }).blocks.includes(CHANGED));
+});
+
+test('an unreadable field inside one check does not hide the other check', () => {
+    // Devin, cubic on #107: a fact whose descriptor trap throws lost every
+    // stored field, so the nexus check was skipped.
+    const facts = new Proxy({ ...EMPLOYEE_FACTS }, {
+        getOwnPropertyDescriptor(target, key) {
+            if (key === 'provides_tools') { throw new Error('boom'); }
+            return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+    });
+    const intent = { ...HIRE_OK, worker_facts: facts, state: 'NY', sales_data: { amount: 600000, transactions: 0 }, claimed_collects_tax: false };
+    const result = blocked(intent);
+    assert.deepEqual(result.checks_run, ['worker_classification', 'economic_nexus']);
+    assert.equal(result.blocks[0], 'The intent could not be read.');
+    assert.match(result.blocks[1], /Nexus threshold exceeded in NY/);
+
+    // The same with sales_data's amount on a nexus intent with a wrong worker claim.
+    const sales = new Proxy({ amount: 100, transactions: 0 }, {
+        getOwnPropertyDescriptor(target, key) {
+            if (key === 'amount') { throw new Error('boom'); }
+            return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+    });
+    const nexus = blocked({ ...NEXUS_OK, sales_data: sales, worker_type: '1099', worker_facts: EMPLOYEE_FACTS });
+    assert.deepEqual(nexus.checks_run, ['economic_nexus', 'worker_classification']);
+    assert.equal(nexus.blocks[0], 'The intent could not be read.');
+    assert.match(nexus.blocks[1], /Misclassification Risk/);
 });

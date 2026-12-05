@@ -16,10 +16,17 @@ All notable changes to this project will be documented in this file.
   - A field set to `None` or `""` counts as absent, as for required fields.
   - An intent that carried another check's fields and passed now blocks until those fields verify or are removed.
 - **Inside an action.** A check whose claim field is present runs even when its other trigger fields are missing, and then blocks as incomplete. For example, `trade_tax` with a set-off claim plus `claimed_rate` blocks. Such a check used to be skipped and listed in `checks_not_run`.
+- **`tax_decision`.** When present (not `None` or `""`), it is read and checked: it must be exactly `"no_tax"`, and `"no_tax"` with `claimed_collects_tax: True` is a contradiction. Either blocks.
+- **`checks_not_run`.** A claimed check of another action that is stopped before the handlers (missing fields, an unsupported round, no handler) is listed in `checks_not_run`.
+- **One snapshot.** The audit reads one plain copy of the intent's stored entries. Claim selection, the field gates and the handlers see the same values, whatever a dict subclass's `__getitem__` or `get` return, and a change to the caller's dict during the audit is not seen.
+- **Advisories.** A blocked result carries no advisory, as 0.3.0 intends. With several checks in one run, `invoice_tds` could pass and give the deduction to make while another check blocked.
 - **Composite results.** `report_view` admits the action's checks followed by the other checks the intent claimed, in a fixed order. It still refuses a composite with none of the action's checks, with a check repeated, or with checks in another order.
 
+### Known issues
+- **TypeScript SDK.** `@qwed-ai/tax` 0.3.0 does not run checks outside the action either. #107 adds the same rule for its two checks, together with the npm fail-closed fixes (#71).
+
 ### Tests
-- Python: 4291 passed (0.3.0: 3949).
+- Python: 4342 passed (0.3.0: 3949).
 
 ## [0.3.0] - 2026-12-05
 

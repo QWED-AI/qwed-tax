@@ -212,12 +212,22 @@ class TestCompositeVerifiedResult:
                     return "debt" if self.handler_reads == 1 else "equity"
                 return dict.__getitem__(self, key)
 
+        # The handler itself reads the asset type once.
+        intent = Shifting(action="trade_tax", **{**GAINS, "claimed_rate": "20%"})
+        report = {"allowed": True, "blocks": []}
+        diagnostic = TaxPreFlight()._check_capital_gains(intent, report)
+        assert intent.handler_reads == 1
+        assert diagnostic.status is not VERIFIED
+        assert diagnostic.audit_trace["inputs"]["asset_type"] == "debt"
+
+        # Sourcery on #109: the audit reads one plain copy of the stored
+        # entries, so the subclass's __getitem__ is never asked at all.
         intent = Shifting(action="trade_tax", **{**GAINS, "claimed_rate": "20%"})
         result = TaxPreFlight().audit_transaction_diagnostic(intent)
-        assert intent.handler_reads == 1
+        assert intent.handler_reads == 0
         assert result.status is not VERIFIED
         check = result.developer_fields["checks"]["capital_gains"]
-        assert check["developer_fields"]["audit_trace"]["inputs"]["asset_type"] == "debt"
+        assert check["developer_fields"]["audit_trace"]["inputs"]["asset_type"] == "equity"
 
     def test_asset_type_is_read_as_its_plain_text(self):
         # Gap check on #105: the term was derived through the caller's

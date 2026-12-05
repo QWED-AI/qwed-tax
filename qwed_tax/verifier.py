@@ -153,7 +153,7 @@ class TaxPreFlight:
         "trader_setoff": ("loss_head", "offset_head", "loss_amount"),
         "capital_gains": ("asset_type", "claimed_rate"),
         "corporate_loans": ("lender_type", "borrower_role"),
-        "startup_valuation": ("investment_round", "cap_price", "next_round_price", "claimed_shares"),
+        "startup_valuation": ("investment_round", "cap_price", "next_round_price", "claimed_shares", "claimed_price"),
         "international_remittance": ("remittance_amount_usd", "fy_usage"),
         "expense_itc": ("expense_category", "tax_paid"),
         "invoice_tds": ("service_type", "ytd_payment", "claimed_deduction"),
@@ -250,6 +250,11 @@ class TaxPreFlight:
                 "TaxPreFlight requires a non-empty intent payload with an explicit action.",
                 action=None,
             ), []
+        # One plain copy of the intent's stored entries, taken once. Claim
+        # selection, the field gates and the handlers all read it, so a dict
+        # subclass cannot show them different values, and a change to the
+        # caller's dict during the audit is not seen (Sourcery on #109).
+        intent = dict(dict.items(intent))
 
         requested_action = intent.get("action")
         canonical_action = self._normalize_action(intent.get("action"))
@@ -285,18 +290,22 @@ class TaxPreFlight:
             )
             return report, []
 
+        # A block before the handlers runs no check, so every selected check
+        # is listed as not run, the claimed ones of other actions included.
+        not_run = self._not_run_with_claimed(canonical_action, selected_checks)
+
         for check in selected_checks:
             dispatch_error = self._check_dispatch_error(canonical_action, check)
             if dispatch_error is not None:
                 blocked = self._blocked_report(dispatch_error, action=canonical_action)
-                blocked["checks_not_run"] = self._compute_checks_not_run(canonical_action, [])
+                blocked["checks_not_run"] = not_run
                 return blocked, []
 
         unsupported = self._unsupported_reason(selected_checks, intent)
         if unsupported is not None:
             report["allowed"] = False
             report["blocks"].append(unsupported)
-            report["checks_not_run"] = self._compute_checks_not_run(canonical_action, [])
+            report["checks_not_run"] = not_run
             return report, []
 
         for check in selected_checks:
@@ -307,9 +316,7 @@ class TaxPreFlight:
                     f"Action '{canonical_action}' is missing required fields for "
                     f"{check['name']}: {', '.join(missing_fields)}."
                 )
-                report["checks_not_run"] = self._compute_checks_not_run(
-                    canonical_action, report["checks_run"]
-                )
+                report["checks_not_run"] = not_run
                 return report, []
 
         diagnostics = []
@@ -336,13 +343,20 @@ class TaxPreFlight:
         diagnostics: list[tuple[str, TaxDiagnosticResult]],
     ) -> TaxDiagnosticResult:
         """One TaxDiagnosticResult for the report and its checks' diagnostics."""
+        admitted = bool(diagnostics) and report["allowed"] is True and not report["blocks"] and all(
+            diagnostic.status is TaxDiagnosticStatus.VERIFIED and diagnostic.is_authoritative
+            for _, diagnostic in diagnostics
+        )
         fields = {
             "constraint_id": PREFLIGHT_COMPOSITE.rule_id,
             "action": report["action"],
             "checks_run": list(report["checks_run"]),
             "checks_not_run": list(report["checks_not_run"]),
             "blocks": list(report["blocks"]),
-            "advisories": list(report.get("advisories", [])),
+            # An advisory (the TDS deduction to make) is an instruction for
+            # an allowed payment only: a check of the run that passed must
+            # not give one when another check blocks (Devin, cubic on #109).
+            "advisories": list(report.get("advisories", [])) if admitted else [],
             "checks": {name: diagnostic.to_dict() for name, diagnostic in diagnostics},
         }
         if not diagnostics:
@@ -350,10 +364,6 @@ class TaxPreFlight:
                 agent_message="Transaction blocked: the request is incomplete or unsupported.",
                 developer_fields=fields,
             )
-        admitted = report["allowed"] is True and not report["blocks"] and all(
-            diagnostic.status is TaxDiagnosticStatus.VERIFIED and diagnostic.is_authoritative
-            for _, diagnostic in diagnostics
-        )
         if admitted:
             bound_facts = report.get("bound_facts", {})
             checks = []
@@ -508,7 +518,9 @@ class TaxPreFlight:
                 "checks_run": listed("checks_run"),
                 "checks_not_run": listed("checks_not_run"),
             }
-            advisories = listed("advisories")
+            # Advisories are read only from an allowed composite's hashed
+            # trace, never from a refused result's developer_fields.
+            advisories = []
         if advisories:
             report["advisories"] = advisories
         report["status"] = result.status.value
@@ -614,6 +626,14 @@ class TaxPreFlight:
         return [name for name in own if name in names] + [
             name for name in cls._CHECKS_BY_NAME if name not in own and name in names
         ]
+
+    @classmethod
+    def _not_run_with_claimed(cls, action: str, checks: list[Dict[str, Any]]) -> list[str]:
+        """checks_not_run for a run that stops before any handler: the
+        action's list, then the selected checks of other actions."""
+        not_run = cls._compute_checks_not_run(action, [])
+        own = {check["name"] for check in cls._ACTION_CHECKS[action]}
+        return not_run + [check["name"] for check in checks if check["name"] not in own]
 
     @classmethod
     def _names_own_check(cls, action: str, names: list[str]) -> bool:
@@ -730,6 +750,11 @@ class TaxPreFlight:
         return self._admit(report, class_check, ClassificationGuard.to_diagnostic, "Worker classification")
 
     def _check_economic_nexus(self, intent: Dict[str, Any], report: Dict[str, Any]) -> TaxDiagnosticResult:
+        legacy = self._legacy_nexus_claim_error(intent)
+        if legacy is not None:
+            report["allowed"] = False
+            report["blocks"].append(legacy)
+            return self._refused("Economic nexus", legacy)
         nexus_check = self.nexus.check_nexus_liability(
             intent["state"],
             intent["sales_data"]["amount"],
@@ -737,6 +762,23 @@ class TaxPreFlight:
             claimed_collects_tax=intent["claimed_collects_tax"],
         )
         return self._admit(report, nexus_check, NexusGuard.to_diagnostic, "Economic nexus")
+
+    def _legacy_nexus_claim_error(self, intent: Dict[str, Any]) -> Optional[str]:
+        """Why a tax_decision the intent carries cannot stand, or None.
+
+        tax_decision is the legacy claim of the TypeScript SDK; this SDK
+        verifies claimed_collects_tax. When present (as _claims() counts
+        it), it must be exactly "no_tax" and agree with
+        claimed_collects_tax, so it cannot carry a claim the check does
+        not verify (Devin, Sourcery, cubic on #109).
+        """
+        if not self._claims(intent, "tax_decision"):
+            return None
+        if type(intent["tax_decision"]) is not str or intent["tax_decision"] != "no_tax":
+            return 'tax_decision accepts only "no_tax"; pass claimed_collects_tax as a boolean instead.'
+        if intent.get("claimed_collects_tax") is True:
+            return 'tax_decision "no_tax" contradicts claimed_collects_tax: True.'
+        return None
 
     def _check_trader_setoff(self, intent: Dict[str, Any], report: Dict[str, Any]) -> TaxDiagnosticResult:
         setoff = self.speculation.verify_setoff(

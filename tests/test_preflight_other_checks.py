@@ -238,8 +238,149 @@ def test_the_claim_keys_cover_every_check_and_name_its_own_fields():
     assert list(TaxPreFlight._CHECKS_BY_NAME) == list(checks)
     for name, keys in TaxPreFlight._CLAIM_KEYS.items():
         own = {field.split(".")[0] for field in checks[name]["required"]}
-        # tax_decision is the legacy nexus claim: not read, but a claim.
-        assert set(keys) - {"tax_decision"} <= own, name
+        # tax_decision is the legacy nexus claim and claimed_price an
+        # optional valuation claim: both are read when present.
+        assert set(keys) - {"tax_decision", "claimed_price"} <= own, name
     every = [key for keys in TaxPreFlight._CLAIM_KEYS.values() for key in keys]
     assert len(every) == len(set(every)), "a claim key belongs to one check"
     assert not set(every) & set(SHARED_KEYS)
+
+
+# --- Round 1 of the #109 review ---------------------------------------------
+
+NEXUS_BELOW = {
+    "action": "economic_nexus", "state": "CA",
+    "sales_data": {"amount": "100", "transactions": 0}, "claimed_collects_tax": False,
+}
+
+
+class _NoTax(str):
+    pass
+
+
+class TestTaxDecision:
+    """Devin, Sourcery and cubic on #109: tax_decision is read and checked."""
+
+    def test_no_tax_that_agrees_passes(self):
+        report = _audit({**NEXUS_BELOW, "tax_decision": "no_tax"})
+        assert report["allowed"] is True, report["blocks"]
+
+    def test_no_tax_that_contradicts_blocks(self):
+        report = _audit({**BASES["economic_nexus"], "tax_decision": "no_tax"})
+        assert report["allowed"] is False
+        assert report["checks_run"] == ["economic_nexus"]
+        assert report["blocks"] == ['tax_decision "no_tax" contradicts claimed_collects_tax: True.']
+
+    @pytest.mark.parametrize("value", [
+        "collect_tax", "tax", "NO_TAX", "No_Tax", "no-tax", "no tax", "notax", "no__tax", "no_taxes",
+        " no_tax", "no_tax ", "no_tax\n", "\tno_tax",
+        "no" + chr(0x200B) + "_tax", "n" + chr(0x043E) + "_tax", chr(0xFF4E) + "o_tax", "no" + chr(0xFF3F) + "tax",
+        "no_tax" + chr(0x2028), chr(0xFEFF) + "no_tax",
+        False, True, 0, {}, [], ["no_tax"], _NoTax("no_tax"),
+    ], ids=repr)
+    def test_any_other_value_blocks(self, value):
+        for base in (NEXUS_BELOW, BASES["economic_nexus"]):
+            report = _audit({**base, "tax_decision": value})
+            assert report["allowed"] is False
+            assert report["blocks"] == ['tax_decision accepts only "no_tax"; pass claimed_collects_tax as a boolean instead.']
+
+    @pytest.mark.parametrize("value", [None, ""], ids=repr)
+    def test_an_empty_tax_decision_counts_as_absent(self, value):
+        assert _audit({**NEXUS_BELOW, "tax_decision": value})["allowed"] is True
+
+    def test_on_a_hire_intent_it_runs_the_nexus_check(self):
+        report = _audit({**BASES["worker_classification"], "tax_decision": "no_tax"})
+        assert report["allowed"] is False
+        assert "economic_nexus" in report["blocks"][0]
+
+
+class TestNoAdvisoryOnABlockedRun:
+    """Devin and cubic on #109: invoice_tds passes and gives the deduction to
+    make, but another claimed check blocks, so there is no payment."""
+
+    INTENT = {**BASES["invoice_tds"], "worker_type": "1099", "worker_facts": EMPLOYEE_FACTS}
+
+    def test_the_report_has_no_advisory(self):
+        report = _audit(self.INTENT)
+        assert report["allowed"] is False
+        assert report["checks_run"] == ["invoice_tds", "worker_classification"]
+        assert "advisories" not in report
+
+    def test_the_composite_carries_none(self):
+        result = _diagnose(self.INTENT)
+        assert result.status is not TaxDiagnosticStatus.VERIFIED
+        assert result.developer_fields["advisories"] == []
+
+    def test_the_view_ignores_one_written_into_a_refused_result(self):
+        data = _diagnose(self.INTENT).to_dict()
+        data["developer_fields"]["advisories"] = ["TDS Required: Deduct 5000 from payment."]
+        report = TaxPreFlight.report_view(TaxDiagnosticResult.from_dict(data))
+        assert report["allowed"] is False
+        assert "advisories" not in report
+
+    def test_an_allowed_run_still_has_it(self):
+        report = _audit({**BASES["invoice_tds"], **_fields("worker_classification")})
+        assert report["allowed"] is True
+        assert report["advisories"] == ["TDS Required: Deduct 5000 from payment."]
+
+
+class TestOneSnapshotOfTheIntent:
+    """Sourcery on #109: claim selection, the field gates and the handlers
+    read one plain copy of the stored entries."""
+
+    def test_a_subclass_cannot_show_the_handler_another_claim(self):
+        class Lying(dict):
+            def __getitem__(self, key):
+                return "W2" if key == "worker_type" else dict.__getitem__(self, key)
+
+            def get(self, key, default=None):
+                return "W2" if key == "worker_type" else dict.get(self, key, default)
+
+        intent = Lying({**BASES["economic_nexus"], "worker_type": "1099", "worker_facts": EMPLOYEE_FACTS})
+        report = TaxPreFlight().audit_transaction(intent)
+        assert report["allowed"] is False
+        assert report["checks_run"] == ["economic_nexus", "worker_classification"]
+
+    def test_a_change_to_the_callers_dict_during_the_audit_is_not_seen(self):
+        preflight = TaxPreFlight()
+        intent = {**BASES["invoice_tds"], **_fields("worker_classification")}
+        original = preflight._handlers["_check_invoice_tds"]
+
+        def mutate(snapshot, report):
+            intent["worker_type"] = "1099"
+            intent["loss_head"] = "speculative"
+            return original(snapshot, report)
+
+        preflight._handlers["_check_invoice_tds"] = mutate
+        report = preflight.audit_transaction(intent)
+        assert report["allowed"] is True, report["blocks"]
+        assert report["checks_run"] == ["invoice_tds", "worker_classification"]
+
+
+class TestClaimedChecksThatDoNotRun:
+    """Sourcery on #109: a claimed check stopped before the handlers is
+    listed in checks_not_run."""
+
+    def test_missing_fields(self):
+        report = _audit({**BASES["invoice_tds"], "loss_head": "speculative"})
+        assert report["allowed"] is False
+        assert report["checks_run"] == []
+        assert report["checks_not_run"] == ["invoice_tds", "itc_eligibility", "gst_split", "rcm_applicability", "trader_setoff"]
+
+    def test_unsupported_round(self):
+        report = _audit({**BASES["invoice_tds"], "claimed_price": "4"})
+        assert report["allowed"] is False
+        assert report["checks_not_run"][-1] == "startup_valuation"
+
+    def test_missing_handler(self):
+        preflight = TaxPreFlight()
+        del preflight._handlers["_check_trader_setoff"]
+        report = preflight.audit_transaction({**BASES["invoice_tds"], **_fields("trader_setoff")})
+        assert report["checks_not_run"][-1] == "trader_setoff"
+
+
+def test_claimed_price_starts_the_valuation_check():
+    # Sentry, Devin, Sourcery and cubic on #109.
+    report = _audit({**BASES["corporate_loans"], "claimed_price": "4"})
+    assert report["allowed"] is False
+    assert "convertible_note" in report["blocks"][0]

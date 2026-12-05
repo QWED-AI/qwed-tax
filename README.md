@@ -197,7 +197,7 @@ print(res.message)
 ## 🧾 Accounts Payable Verification
 `qwed-tax` verifies tax decisions in the Procure-to-Pay cycle for AI Agents:
 *   **Validation:** Checks GSTIN/VAT ID formats.
-*   **Verification:** Blocks Input Tax Credit (ITC) on "Personal" categories (food, motor vehicles, gifts to employees above ₹50,000).
+*   **Verification:** Blocks Input Tax Credit (ITC) on Section 17(5) categories (food, motor vehicles, gifts to employees above ₹50,000) and on personal consumption.
 *   **Withholding:** Verifies TDS/Retention amounts before commercial payment.
 
 ## 🌐 TypeScript SDK

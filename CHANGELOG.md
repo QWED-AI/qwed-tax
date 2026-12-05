@@ -10,6 +10,10 @@ All notable changes to this project will be documented in this file.
   - a `pay_invoice` intent with a speculative loss set off against salary was allowed.
 
   These intents now block.
+- **Nested values were read through the caller's own methods.** A `sales_data` dict subclass whose `__getitem__` gave `"100"` over a stored `"600000"` was checked as below the threshold, so `claimed_collects_tax: False` was allowed on 0.3.0. The audit now reads one plain copy of the intent, nested values included (see Behaviour change).
+
+### Fixed
+- **A set-off source that is not text raised.** `loss_head` or `offset_head` set to `False`, a number, a list or bytes passed every field check, then raised in `SpeculationGuard` (`False.lower()`) instead of returning a blocked result. With #108 this could happen on any action. Such a source is now refused, and a `str` subclass is read as its plain text.
 
 ### Behaviour change
 - **Claimed checks run whatever the action (#108).** The action's checks run first. Then every other check whose own claim fields are present runs, and must pass. The claim fields and the fields that do not start a check are listed in the README.
@@ -17,16 +21,17 @@ All notable changes to this project will be documented in this file.
   - An intent that carried another check's fields and passed now blocks until those fields verify or are removed.
 - **Inside an action.** A check whose claim field is present runs even when its other trigger fields are missing, and then blocks as incomplete. For example, `trade_tax` with a set-off claim plus `claimed_rate` blocks. Such a check used to be skipped and listed in `checks_not_run`.
 - **`tax_decision`.** When present (not `None` or `""`), it is read and checked: it must be exactly `"no_tax"`, and `"no_tax"` with `claimed_collects_tax: True` is a contradiction. Either blocks.
-- **`checks_not_run`.** A claimed check of another action that is stopped before the handlers (missing fields, an unsupported round, no handler) is listed in `checks_not_run`.
-- **One snapshot.** The audit reads one plain copy of the intent's stored entries. Claim selection, the field gates and the handlers see the same values, whatever a dict subclass's `__getitem__` or `get` return, and a change to the caller's dict during the audit is not seen.
+- **`checks_not_run`.** When the audit stops before any check starts (missing fields, an unsupported round, no handler, or none of the action's checks), `checks_not_run` lists the action's checks and every claimed check of another action.
+- **One snapshot.** The audit reads one plain copy of the intent. Dicts, lists and tuples, nested ones included, are rebuilt from their stored entries, and text keys (a `str` subclass included) become plain text. Claim selection, the field gates and the handlers see the same values, whatever a subclass's `__getitem__`, `get` or `__hash__` do, and a change to the caller's objects during the audit is not seen.
+  - The intent is refused when it is nested more than 100 levels deep (a cyclic value included), holds more than 100,000 values, or has two keys of the same text in one dict. These are the bounds `proof_ref` hashing already uses.
 - **Advisories.** A blocked result carries no advisory, as 0.3.0 intends. With several checks in one run, `invoice_tds` could pass and give the deduction to make while another check blocked.
 - **Composite results.** `report_view` admits the action's checks followed by the other checks the intent claimed, in a fixed order. It still refuses a composite with none of the action's checks, with a check repeated, or with checks in another order.
 
 ### Known issues
-- **TypeScript SDK.** `@qwed-ai/tax` 0.3.0 does not run checks outside the action either. #107 adds the same rule for its two checks, together with the npm fail-closed fixes (#71).
+- **TypeScript SDK.** `@qwed-ai/tax` 0.3.0 does not read `action`. It runs classification when `worker_facts` is truthy and nexus when the intent has a `sales_data` key, whatever the action. So a `worker_type` without `worker_facts`, or a `claimed_collects_tax` or `tax_decision` without `sales_data`, is not checked, and a `tax_decision` other than `"no_tax"` is ignored. #107 fixes these, together with the npm fail-closed fixes (#71).
 
 ### Tests
-- Python: 4342 passed (0.3.0: 3949).
+- Python: 4523 passed (0.3.0: 3949).
 
 ## [0.3.0] - 2026-12-05
 

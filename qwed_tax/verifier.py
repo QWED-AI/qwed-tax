@@ -3,6 +3,7 @@ import time
 from datetime import date
 from decimal import Decimal
 from .audit import PREFLIGHT_COMPOSITE, build_trace
+from .canonical import MAX_DEPTH, MAX_VALUES
 from .diagnostics import TaxDiagnosticResult, TaxDiagnosticStatus, trace_inputs
 from .guards.speculation_guard import SpeculationGuard
 from .guards.capital_gains_guard import CapitalGainsGuard
@@ -250,11 +251,13 @@ class TaxPreFlight:
                 "TaxPreFlight requires a non-empty intent payload with an explicit action.",
                 action=None,
             ), []
-        # One plain copy of the intent's stored entries, taken once. Claim
-        # selection, the field gates and the handlers all read it, so a dict
-        # subclass cannot show them different values, and a change to the
-        # caller's dict during the audit is not seen (Sourcery on #109).
-        intent = dict(dict.items(intent))
+        # One plain copy of the intent, nested values included, taken once
+        # (Sourcery and cubic on #109). Claim selection, the field gates and
+        # the handlers all read it; see _snapshot().
+        try:
+            intent = self._snapshot(intent)
+        except ValueError as exc:
+            return self._blocked_report(f"TaxPreFlight could not read the intent: {exc}.", action=None), []
 
         requested_action = intent.get("action")
         canonical_action = self._normalize_action(intent.get("action"))
@@ -268,7 +271,12 @@ class TaxPreFlight:
         dispatch_error = self._dispatch_error(canonical_action)
         if dispatch_error is not None:
             blocked = self._blocked_report(dispatch_error, action=canonical_action)
-            blocked["checks_not_run"] = self._compute_checks_not_run(canonical_action, [])
+            # The claimed checks of other actions are listed too (Sourcery on
+            # #109). They are found from their claim fields alone, so none of
+            # the action's predicates, one of which may be missing, is called.
+            blocked["checks_not_run"] = self._not_run_with_claimed(
+                canonical_action, self._with_claimed_checks(canonical_action, intent, [])
+            )
             return blocked, []
 
         report = {
@@ -285,9 +293,9 @@ class TaxPreFlight:
         if not self._names_own_check(canonical_action, [check["name"] for check in selected_checks]):
             report["allowed"] = False
             report["blocks"].append(self._format_missing_claim_message(canonical_action))
-            report["checks_not_run"] = self._compute_checks_not_run(
-                canonical_action, []
-            )
+            # The claimed checks of other actions are listed too (Sourcery,
+            # cubic and CodeRabbit on #109).
+            report["checks_not_run"] = self._not_run_with_claimed(canonical_action, selected_checks)
             return report, []
 
         # A block before the handlers runs no check, so every selected check
@@ -608,6 +616,56 @@ class TaxPreFlight:
             if any(self._claims(intent, key) for key in keys):
                 names.add(name)
         return [self._CHECKS_BY_NAME[name] for name in self._run_order(action, names)]
+
+    @classmethod
+    def _snapshot(cls, intent: Dict[str, Any]) -> Dict[str, Any]:
+        """One plain copy of the intent, or ValueError.
+
+        Dicts, lists and tuples, nested ones and subclasses included, are
+        rebuilt from their stored entries, and a text key (a str subclass
+        included) becomes plain text, as JSON writes it. So a subclass cannot
+        show the claim selection, the field gates and the handlers different
+        values, a key cannot hide from a lookup through its own __hash__, and
+        a change to the caller's objects during the audit is not seen. Other
+        values, str subclasses included, are kept as they are.
+
+        The intent is refused when two keys of one dict are the same text,
+        when it is nested more than MAX_DEPTH levels deep (a cyclic value
+        included), when it holds more than MAX_VALUES values (so a shared
+        container repeated at every level cannot make the copy exponential),
+        or when it raises while it is copied (a non-text key's __hash__).
+        """
+        budget = [MAX_VALUES]
+        try:
+            return cls._copy_plain(intent, 0, budget)
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"it raised {type(exc).__name__} while it was copied") from exc
+
+    @classmethod
+    def _copy_plain(cls, value: Any, depth: int, budget: list[int]) -> Any:
+        """A plain copy of one value, for _snapshot()."""
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise ValueError(f"it holds more than {MAX_VALUES} values")
+        kind = type(value)
+        if not issubclass(kind, (dict, list, tuple)):
+            return value
+        if depth >= MAX_DEPTH:
+            raise ValueError(f"it is nested more than {MAX_DEPTH} levels deep, or is cyclic")
+        if issubclass(kind, dict):
+            plain: Dict[Any, Any] = {}
+            for key, item in dict.items(value):
+                if issubclass(type(key), str):
+                    key = str.__str__(key)
+                if key in plain:
+                    raise ValueError("two of its keys are the same text")
+                plain[key] = cls._copy_plain(item, depth + 1, budget)
+            return plain
+        items = list.__iter__(value) if issubclass(kind, list) else tuple.__iter__(value)
+        copied = [cls._copy_plain(item, depth + 1, budget) for item in items]
+        return copied if issubclass(kind, list) else tuple(copied)
 
     @staticmethod
     def _claims(intent: Dict[str, Any], key: str) -> bool:

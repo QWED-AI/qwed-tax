@@ -6,10 +6,13 @@ intent claims, in a fixed order. Fields several checks share do not start
 a check. A composite result binds that run, and only that run.
 """
 import copy
+import json
 
 import pytest
 
+from qwed_tax.canonical import MAX_DEPTH, MAX_VALUES
 from qwed_tax.diagnostics import TaxDiagnosticResult, TaxDiagnosticStatus
+from qwed_tax.guards.speculation_guard import SpeculationGuard
 from qwed_tax.verifier import TaxPreFlight
 
 EMPLOYEE_FACTS = {"provides_tools": True, "reimburses_expenses": True, "indefinite_relationship": True}
@@ -384,3 +387,208 @@ def test_claimed_price_starts_the_valuation_check():
     report = _audit({**BASES["corporate_loans"], "claimed_price": "4"})
     assert report["allowed"] is False
     assert "convertible_note" in report["blocks"][0]
+
+
+# --- Round 2 of the #109 review ---------------------------------------------
+
+
+class _Hidden(str):
+    """A text key whose own __hash__ is not its text's, so a lookup by the
+    plain name misses it, while JSON writes it as that name."""
+
+    def __hash__(self):
+        return 0
+
+    def __eq__(self, other):
+        return str.__eq__(self, other)
+
+
+class TestClaimedChecksOnEarlyExits:
+    """Sourcery, cubic and CodeRabbit on #109: the exit for an intent with
+    none of the action's checks, and the one before claim selection, list
+    the claimed checks of other actions in checks_not_run too."""
+
+    def test_no_check_of_the_action(self):
+        report = _audit({"action": "trade_tax", **_fields("invoice_tds")})
+        assert report["allowed"] is False
+        assert report["checks_run"] == []
+        assert report["checks_not_run"] == TaxPreFlight._compute_checks_not_run("trade_tax", []) + ["invoice_tds"]
+
+    def test_no_handler_for_a_check_of_the_action(self):
+        preflight = TaxPreFlight()
+        del preflight._handlers["_check_economic_nexus"]
+        report = preflight.audit_transaction({**BASES["economic_nexus"], **_fields("worker_classification")})
+        assert report["allowed"] is False
+        assert report["checks_not_run"] == (
+            TaxPreFlight._compute_checks_not_run("economic_nexus", []) + ["worker_classification"]
+        )
+
+    def test_without_a_claim_the_list_is_the_actions(self):
+        report = _audit({"action": "trade_tax", "amount": "5"})
+        assert report["allowed"] is False
+        assert report["checks_not_run"] == TaxPreFlight._compute_checks_not_run("trade_tax", [])
+
+
+NOT_TEXT = [False, True, 0, 1.5, {}, [], ["f&o"], ("f&o",), b"f&o"]
+
+
+class TestSetoffSourcesThatAreNotText:
+    """CodeRabbit on #109: loss_head=False passed every gate and raised in
+    SpeculationGuard (False.lower()), on any action once a set-off claim
+    starts the check. A source that is not text is refused."""
+
+    @pytest.mark.parametrize("key", ["loss_head", "offset_head"])
+    @pytest.mark.parametrize("value", NOT_TEXT, ids=repr)
+    @pytest.mark.parametrize("host", list(BASES))
+    def test_it_blocks_on_every_intent(self, host, key, value):
+        intent = {**BASES[host], **_fields("trader_setoff"), key: value}
+        report = _audit(intent)
+        assert report["allowed"] is False
+        assert "trader_setoff" in report["checks_run"]
+        label = "Loss source" if key == "loss_head" else "Profit source"
+        assert f"{label} must be text, not {type(value).__name__}." in " ".join(report["blocks"])
+        assert _diagnose(intent).status is TaxDiagnosticStatus.BLOCKED
+
+    def test_the_guard_refuses_and_records_the_input(self):
+        res = SpeculationGuard().verify_setoff(False, "5000", "f&o")
+        assert res["verified"] is False
+        assert res["audit_trace"]["outcome"] == "INVALID_INPUT"
+        assert res["audit_trace"]["inputs"] == {"loss_source": "False", "profit_source": "f&o"}
+        assert SpeculationGuard.to_diagnostic(res).status is TaxDiagnosticStatus.BLOCKED
+
+    def test_a_text_subclass_is_read_as_its_plain_text(self):
+        class Says(str):
+            def lower(self):
+                return "intraday"
+
+        report = TaxPreFlight().audit_transaction({**BASES["trader_setoff"], "loss_head": Says("f&o")})
+        assert report["allowed"] is True, report["blocks"]
+
+
+def _nested(kind, levels):
+    value = "x"
+    for _ in range(levels):
+        value = {"k": value} if kind is dict else kind([value])
+    return value
+
+
+def _refusal(reason):
+    return [f"TaxPreFlight could not read the intent: {reason}."]
+
+
+class TestTheSnapshotIsDeep:
+    """cubic on #109: nested dicts, lists and tuples are rebuilt from their
+    stored entries too, and text keys become plain text."""
+
+    def test_nested_sales_data_is_read_from_storage(self):
+        class Says(dict):
+            def __getitem__(self, key):
+                return "100" if key == "amount" else dict.__getitem__(self, key)
+
+            def get(self, key, default=None):
+                return "100" if key == "amount" else dict.get(self, key, default)
+
+        intent = {
+            **BASES["economic_nexus"], "sales_data": Says(amount="600000", transactions=0),
+            "claimed_collects_tax": False,
+        }
+        assert json.loads(json.dumps(intent))["sales_data"]["amount"] == "600000"
+        report = TaxPreFlight().audit_transaction(intent)
+        assert report["allowed"] is False
+
+    def test_a_change_to_a_nested_value_during_the_audit_is_not_seen(self):
+        preflight = TaxPreFlight()
+        facts = dict(EMPLOYEE_FACTS)
+        intent = {**BASES["invoice_tds"], "worker_type": "W2", "worker_facts": facts}
+        original = preflight._handlers["_check_invoice_tds"]
+
+        def mutate(snapshot, report):
+            facts.update(provides_tools=False, reimburses_expenses=False, indefinite_relationship=False)
+            return original(snapshot, report)
+
+        preflight._handlers["_check_invoice_tds"] = mutate
+        report = preflight.audit_transaction(intent)
+        assert report["allowed"] is True, report["blocks"]
+        assert report["checks_run"] == ["invoice_tds", "worker_classification"]
+
+    def test_a_key_that_hides_from_lookup_is_still_a_claim(self):
+        intent = {**BASES["economic_nexus"], _Hidden("worker_type"): "1099", _Hidden("worker_facts"): EMPLOYEE_FACTS}
+        assert "worker_type" in json.loads(json.dumps(intent))
+        assert not dict.__contains__(intent, "worker_type")
+        report = TaxPreFlight().audit_transaction(intent)
+        assert report["allowed"] is False
+        assert report["checks_run"] == ["economic_nexus", "worker_classification"]
+
+    def test_a_nested_key_that_hides_from_lookup_is_read(self):
+        facts = {_Hidden(key): value for key, value in EMPLOYEE_FACTS.items()}
+        report = TaxPreFlight().audit_transaction({**BASES["invoice_tds"], "worker_type": "W2", "worker_facts": facts})
+        assert report["allowed"] is True, report["blocks"]
+        report = TaxPreFlight().audit_transaction({**BASES["invoice_tds"], "worker_type": "1099", "worker_facts": facts})
+        assert report["allowed"] is False
+
+    def test_two_keys_with_the_same_text_are_refused(self):
+        intent = {**BASES["invoice_tds"], "worker_type": "W2", _Hidden("worker_type"): "1099", "worker_facts": EMPLOYEE_FACTS}
+        report = TaxPreFlight().audit_transaction(intent)
+        assert report["allowed"] is False
+        assert report["blocks"] == _refusal("two of its keys are the same text")
+
+    def test_two_nested_keys_with_the_same_text_are_refused(self):
+        facts = {**EMPLOYEE_FACTS, _Hidden("provides_tools"): False}
+        report = TaxPreFlight().audit_transaction({**BASES["worker_classification"], "worker_facts": facts})
+        assert report["blocks"] == _refusal("two of its keys are the same text")
+
+    @pytest.mark.parametrize("kind", [list, tuple, dict], ids=lambda kind: kind.__name__)
+    def test_nesting_to_the_bound_is_read_and_one_level_more_is_refused(self, kind):
+        report = TaxPreFlight().audit_transaction({**BASES["invoice_tds"], "memo": _nested(kind, MAX_DEPTH - 1)})
+        assert report["allowed"] is True, report["blocks"]
+        report = TaxPreFlight().audit_transaction({**BASES["invoice_tds"], "memo": _nested(kind, MAX_DEPTH)})
+        assert report["allowed"] is False
+        assert report["blocks"] == _refusal(f"it is nested more than {MAX_DEPTH} levels deep, or is cyclic")
+
+    def test_a_cyclic_value_is_refused(self):
+        loop = []
+        loop.append(loop)
+        report = TaxPreFlight().audit_transaction({**BASES["invoice_tds"], "memo": loop})
+        assert report["blocks"] == _refusal(f"it is nested more than {MAX_DEPTH} levels deep, or is cyclic")
+
+    def test_a_shared_container_at_every_level_is_refused(self):
+        value = ["x"]
+        for _ in range(40):
+            value = [value, value]
+        report = TaxPreFlight().audit_transaction({**BASES["invoice_tds"], "memo": value})
+        assert report["blocks"] == _refusal(f"it holds more than {MAX_VALUES} values")
+
+    def test_values_to_the_bound_are_read_and_one_more_is_refused(self):
+        # The intent, the list and each item are one value each.
+        assert len(TaxPreFlight._snapshot({"memo": ["x"] * (MAX_VALUES - 2)})["memo"]) == MAX_VALUES - 2
+        with pytest.raises(ValueError, match=f"more than {MAX_VALUES} values"):
+            TaxPreFlight._snapshot({"memo": ["x"] * (MAX_VALUES - 1)})
+
+    def test_a_key_that_raises_while_it_is_copied_is_refused(self):
+        class Flaky:
+            def __init__(self):
+                self.calls = 0
+
+            def __hash__(self):
+                self.calls += 1
+                if self.calls > 1:
+                    raise RuntimeError("no hash")
+                return 1
+
+        intent = dict(BASES["invoice_tds"])
+        intent[Flaky()] = "x"
+        report = TaxPreFlight().audit_transaction(intent)
+        assert report["blocks"] == _refusal("it raised RuntimeError while it was copied")
+
+    def test_the_copy_is_plain(self):
+        class Facts(dict):
+            pass
+
+        class Dates(list):
+            pass
+
+        snapshot = TaxPreFlight._snapshot({_Hidden("a"): Facts(b=Dates([("c",)]))})
+        assert type(next(iter(snapshot))) is str
+        assert type(snapshot["a"]) is dict
+        assert type(snapshot["a"]["b"]) is list
+        assert type(snapshot["a"]["b"][0]) is tuple

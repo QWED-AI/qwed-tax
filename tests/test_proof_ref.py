@@ -1251,10 +1251,8 @@ _RAISES_ON_MAIN = {
     ("startup_valuation", ("claimed_shares",), "_Claims"): (TypeError, "claims.py"),
     ("startup_valuation", ("claimed_shares",), "_LookAlike"): (TypeError, "claims.py"),
     ("trader_setoff", ("loss_amount",), "_Claims"): (TypeError, "numeric.py"),
-    ("trader_setoff", ("loss_head",), "_Claims"): (AttributeError, "speculation_guard.py"),
-    ("trader_setoff", ("loss_head",), "_LookAlike"): (AttributeError, "speculation_guard.py"),
-    ("trader_setoff", ("offset_head",), "_Claims"): (AttributeError, "speculation_guard.py"),
-    ("trader_setoff", ("offset_head",), "_LookAlike"): (AttributeError, "speculation_guard.py"),
+    # The set-off sources are refused when they are not text (CodeRabbit on
+    # #109), so these objects no longer raise in speculation_guard.py.
 }
 
 

@@ -1239,7 +1239,6 @@ def _with_value(intent, path, value):
 _RAISES_ON_MAIN = {
     ("capital_gains", ("asset_type",), "_Claims"): (AttributeError, "capital_gains_guard.py"),
     ("capital_gains", ("claimed_rate",), "_Claims"): (AttributeError, "capital_gains_guard.py"),
-    ("capital_gains", ("claimed_rate",), "_LookAlike"): (AttributeError, "numeric.py"),
     ("economic_nexus", ("sales_data", "amount"), "_Claims"): (TypeError, "numeric.py"),
     ("expense_itc", ("expense_category",), "_Claims"): (AttributeError, "indirect_tax_guard.py"),
     ("expense_itc", ("expense_category",), "_LookAlike"): (TypeError, "indirect_tax_guard.py"),
@@ -1252,7 +1251,9 @@ _RAISES_ON_MAIN = {
     ("startup_valuation", ("claimed_shares",), "_LookAlike"): (TypeError, "claims.py"),
     ("trader_setoff", ("loss_amount",), "_Claims"): (TypeError, "numeric.py"),
     # The set-off sources are refused when they are not text (CodeRabbit on
-    # #109), so these objects no longer raise in speculation_guard.py.
+    # #109), so these objects no longer raise in speculation_guard.py, and
+    # parse_decimal_field() refuses a value whose str() raises, so a
+    # look-alike claimed_rate no longer raises in numeric.py.
 }
 
 

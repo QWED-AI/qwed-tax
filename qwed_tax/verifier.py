@@ -622,18 +622,22 @@ class TaxPreFlight:
         """One plain copy of the intent, or ValueError.
 
         Dicts, lists and tuples, nested ones and subclasses included, are
-        rebuilt from their stored entries, and a text key (a str subclass
-        included) becomes plain text, as JSON writes it. So a subclass cannot
-        show the claim selection, the field gates and the handlers different
-        values, a key cannot hide from a lookup through its own __hash__, and
-        a change to the caller's objects during the audit is not seen. Other
-        values, str subclasses included, are kept as they are.
+        rebuilt from their stored entries. A subclass of str, int or float
+        becomes its plain value, as proof_ref hashing reads it (canonical.py),
+        and so does a Decimal subclass; bool and None stay as they are. So a
+        subclass cannot show the claim selection, the field gates and the
+        handlers different values (its own strip(), upper(), __eq__ or
+        __str__), a key cannot hide from a lookup through its own __hash__,
+        and a change to the caller's objects during the audit is not seen.
+        Other values are kept as they are.
 
-        The intent is refused when two keys of one dict are the same text,
-        when it is nested more than MAX_DEPTH levels deep (a cyclic value
-        included), when it holds more than MAX_VALUES values (so a shared
-        container repeated at every level cannot make the copy exponential),
-        or when it raises while it is copied (a non-text key's __hash__).
+        The intent is refused when a key is not text (an object key's own
+        __eq__ could later make it stand for a text key), when two keys of
+        one dict are the same text, when it is nested more than MAX_DEPTH
+        levels deep (a cyclic value included), when it holds more than
+        MAX_VALUES values (so a shared container repeated at every level
+        cannot make the copy exponential), or when it raises while it is
+        copied.
         """
         budget = [MAX_VALUES]
         try:
@@ -650,6 +654,17 @@ class TaxPreFlight:
         if budget[0] < 0:
             raise ValueError(f"it holds more than {MAX_VALUES} values")
         kind = type(value)
+        if kind is bool or value is None:
+            return value
+        # The base type's own conversion, so no override of the subclass runs.
+        if issubclass(kind, int):
+            return int.__int__(value)
+        if issubclass(kind, float):
+            return float.__float__(value)
+        if issubclass(kind, str):
+            return str.__str__(value)
+        if issubclass(kind, Decimal):
+            return Decimal(value)
         if not issubclass(kind, (dict, list, tuple)):
             return value
         if depth >= MAX_DEPTH:
@@ -657,8 +672,9 @@ class TaxPreFlight:
         if issubclass(kind, dict):
             plain: Dict[Any, Any] = {}
             for key, item in dict.items(value):
-                if issubclass(type(key), str):
-                    key = str.__str__(key)
+                if not issubclass(type(key), str):
+                    raise ValueError(f"a key is not text ({type(key).__name__})")
+                key = str.__str__(key)
                 if key in plain:
                     raise ValueError("two of its keys are the same text")
                 plain[key] = cls._copy_plain(item, depth + 1, budget)
@@ -668,12 +684,19 @@ class TaxPreFlight:
         return copied if issubclass(kind, list) else tuple(copied)
 
     @staticmethod
-    def _claims(intent: Dict[str, Any], key: str) -> bool:
-        """Whether the intent carries key with a value: not None, not ""."""
-        if not dict.__contains__(intent, key):
-            return False
-        value = dict.__getitem__(intent, key)
+    def _is_value(value: Any) -> bool:
+        """Whether a stored value counts as given: not None and not "".
+
+        Only the real type and length are read, never the value's own
+        __eq__ or __ne__, so False, 0 and {} are values and no object can
+        make itself absent (or raise) here.
+        """
         return value is not None and not (issubclass(type(value), str) and str.__len__(value) == 0)
+
+    @classmethod
+    def _claims(cls, intent: Dict[str, Any], key: str) -> bool:
+        """Whether the intent carries key with a value: not None, not ""."""
+        return dict.__contains__(intent, key) and cls._is_value(dict.__getitem__(intent, key))
 
     @classmethod
     def _run_order(cls, action: str, names: Any) -> list[str]:
@@ -737,12 +760,14 @@ class TaxPreFlight:
         return [field for field in fields if not self._has_field(payload, field)]
 
     def _has_field(self, payload: Dict[str, Any], field_path: str) -> bool:
+        """Whether payload has field_path with a value, as _claims() counts
+        one (CodeRabbit on #109: a value's own __ne__ is never called)."""
         current: Any = payload
         for part in field_path.split("."):
-            if not issubclass(type(current), dict) or part not in current:
+            if not issubclass(type(current), dict) or not dict.__contains__(current, part):
                 return False
-            current = current[part]
-        return current is not None and current != ""
+            current = dict.__getitem__(current, part)
+        return self._is_value(current)
 
     def _blocked_report(self, message: str, action: Any = None) -> Dict[str, Any]:
         return {"allowed": False, "action": action, "blocks": [message], "checks_run": [], "checks_not_run": []}
@@ -755,8 +780,9 @@ class TaxPreFlight:
         plain string. Every other value is "unsupported": another round
         ("series_a"), another spelling ("Convertible Note", "C0NVERTIBLE_NOTE",
         "convertable_note"), or a non-string. The valuation check is then
-        selected and blocks, so no spelling can skip it. The type is checked
-        before any comparison, so an object with its own __eq__ cannot pass.
+        selected and blocks, so no spelling can skip it. The snapshot gives a
+        str subclass as its stored text (#109), and the type is checked
+        before any comparison, so no object with its own __eq__ can pass.
         """
         value = intent.get("investment_round")
         if value is None:

@@ -1184,12 +1184,27 @@ class TestPreFlightClaims:
         report = self.pf.audit_transaction(intent)
         assert report["allowed"] is False
 
-    def test_str_subclass_round_blocks(self):
+    def test_str_subclass_round_is_read_as_its_stored_text(self):
+        # The snapshot reads a str subclass as its stored text (#109), as the
+        # guards have read text since #103; its own __eq__ is never asked.
         class Note(str):
-            pass
+            def __eq__(self, other):
+                return False
 
-        intent = {**self.CORPORATE, "investment_round": Note("convertible_note"), "claimed_shares": "25000"}
-        assert self.pf.audit_transaction(intent)["allowed"] is False
+            __hash__ = str.__hash__
+
+        class Liar(str):
+            def __eq__(self, other):
+                return True
+
+            __hash__ = str.__hash__
+
+        note = {**self.CORPORATE, "investment_round": Note("convertible_note"), "claimed_shares": "25000"}
+        assert self.pf.audit_transaction(note)["allowed"] is True
+        liar = {**self.CORPORATE, "investment_round": Liar("series_a"), "claimed_shares": "25000"}
+        report = self.pf.audit_transaction(liar)
+        assert report["allowed"] is False
+        assert 'exactly "convertible_note"' in report["blocks"][0]
 
     def test_exact_convertible_note_with_matching_claim_and_loan_allows(self):
         intent = {**self.CORPORATE, **self.LOAN_FIELDS, "claimed_shares": "25000"}

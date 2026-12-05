@@ -7,12 +7,16 @@ a check. A composite result binds that run, and only that run.
 """
 import copy
 import json
+from decimal import Decimal
 
 import pytest
 
 from qwed_tax.canonical import MAX_DEPTH, MAX_VALUES
 from qwed_tax.diagnostics import TaxDiagnosticResult, TaxDiagnosticStatus
+from qwed_tax.guards.capital_gains_guard import CapitalGainsGuard
 from qwed_tax.guards.speculation_guard import SpeculationGuard
+from qwed_tax.guards.tds_guard import TDSGuard
+from qwed_tax.numeric import parse_decimal_field, safe_text
 from qwed_tax.verifier import TaxPreFlight
 
 EMPLOYEE_FACTS = {"provides_tools": True, "reimburses_expenses": True, "indefinite_relationship": True}
@@ -279,7 +283,7 @@ class TestTaxDecision:
         " no_tax", "no_tax ", "no_tax\n", "\tno_tax",
         "no" + chr(0x200B) + "_tax", "n" + chr(0x043E) + "_tax", chr(0xFF4E) + "o_tax", "no" + chr(0xFF3F) + "tax",
         "no_tax" + chr(0x2028), chr(0xFEFF) + "no_tax",
-        False, True, 0, {}, [], ["no_tax"], _NoTax("no_tax"),
+        False, True, 0, {}, [], ["no_tax"],
     ], ids=repr)
     def test_any_other_value_blocks(self, value):
         for base in (NEXUS_BELOW, BASES["economic_nexus"]):
@@ -564,22 +568,6 @@ class TestTheSnapshotIsDeep:
         with pytest.raises(ValueError, match=f"more than {MAX_VALUES} values"):
             TaxPreFlight._snapshot({"memo": ["x"] * (MAX_VALUES - 1)})
 
-    def test_a_key_that_raises_while_it_is_copied_is_refused(self):
-        class Flaky:
-            def __init__(self):
-                self.calls = 0
-
-            def __hash__(self):
-                self.calls += 1
-                if self.calls > 1:
-                    raise RuntimeError("no hash")
-                return 1
-
-        intent = dict(BASES["invoice_tds"])
-        intent[Flaky()] = "x"
-        report = TaxPreFlight().audit_transaction(intent)
-        assert report["blocks"] == _refusal("it raised RuntimeError while it was copied")
-
     def test_the_copy_is_plain(self):
         class Facts(dict):
             pass
@@ -592,3 +580,421 @@ class TestTheSnapshotIsDeep:
         assert type(snapshot["a"]) is dict
         assert type(snapshot["a"]["b"]) is list
         assert type(snapshot["a"]["b"][0]) is tuple
+
+
+# --- Review round 3: plain scalars, text keys, presence, safe text ---------
+
+
+def _raise(*_args, **_kwargs):
+    raise RuntimeError("hostile")
+
+
+_HOSTILE_DUNDERS = (
+    "__str__", "__repr__", "__format__", "__eq__", "__ne__", "__lt__", "__gt__", "__le__", "__ge__",
+    "__bool__", "__len__", "__iter__", "__contains__", "__getitem__", "__float__", "__int__", "__index__",
+    "__abs__", "__neg__", "__add__", "__sub__", "__mul__", "__truediv__", "__round__",
+)
+_HOSTILE_TEXT_METHODS = (
+    "lower", "upper", "strip", "casefold", "isascii", "isdigit", "encode", "replace", "split",
+    "startswith", "endswith", "bit_length", "as_tuple", "is_finite",
+)
+
+
+def _hostile(base):
+    """A subclass of base (or a plain object) whose own methods all raise."""
+    namespace = {name: _raise for name in _HOSTILE_DUNDERS + _HOSTILE_TEXT_METHODS}
+    namespace["__hash__"] = base.__hash__
+    return type(f"Hostile{base.__name__.title()}", (base,), namespace)
+
+
+_HostileStr = _hostile(str)
+_HostileInt = _hostile(int)
+_HostileFloat = _hostile(float)
+_HostileDecimal = _hostile(Decimal)
+_HostileObject = _hostile(object)
+
+
+def _type_name(value):
+    """A test id that reads nothing but the value's type."""
+    return type(value).__name__
+
+
+def _scalar_paths(intent):
+    """The path of every scalar field (not the action), nested ones included."""
+    for key, value in intent.items():
+        if key == "action":
+            continue
+        if isinstance(value, dict):
+            for name, item in value.items():
+                if not isinstance(item, (dict, list)):
+                    yield (key, name), item
+        elif not isinstance(value, (list, tuple)):
+            yield (key,), value
+
+
+def _replaced(intent, path, value):
+    """intent with the value at path replaced, every container a fresh copy."""
+    changed = copy.deepcopy(intent)
+    target = changed
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    return changed
+
+
+def _subclass_pairs(value):
+    """(hostile subclass, the plain value it stores) for one base value."""
+    if isinstance(value, bool) or value is None:
+        return []
+    if isinstance(value, str):
+        pairs = [(_HostileStr(value), value)]
+        try:
+            pairs.append((_HostileDecimal(value), Decimal(value)))
+        except ArithmeticError:
+            pass
+        return pairs
+    if isinstance(value, int):
+        return [(_HostileInt(value), value), (_HostileFloat(value), float(value)), (_HostileDecimal(value), Decimal(value))]
+    return []
+
+
+def _hosted(check, host_check):
+    """The check's base on its own action, or its fields carried by another action's base."""
+    if host_check == check:
+        return BASES[check]
+    return {**BASES[host_check], **_fields(check)}
+
+
+def _hosts(check):
+    """The check itself, then one base of every other action."""
+    others = {base["action"]: name for name, base in BASES.items() if base["action"] != BASES[check]["action"]}
+    return [check] + sorted(others.values())
+
+
+_SUBCLASS_CASES = [
+    (check, host, path, index)
+    for check in BASES
+    for host in _hosts(check)
+    for path, value in _scalar_paths(BASES[check])
+    for index in range(len(_subclass_pairs(value)))
+]
+
+
+def _same_outcome(hostile_intent, plain_intent):
+    """Both entry points give the hostile intent what they give the plain one."""
+    preflight = TaxPreFlight()
+    assert preflight.audit_transaction(hostile_intent) == preflight.audit_transaction(plain_intent)
+    assert (
+        preflight.audit_transaction_diagnostic(hostile_intent).to_dict()
+        == preflight.audit_transaction_diagnostic(plain_intent).to_dict()
+    )
+
+
+class TestScalarSubclassesAreReadAsStored:
+    """CodeAnt on #109: a str, int, float or Decimal subclass is read as the
+    plain value it stores, as proof_ref hashing reads it, so its own methods
+    (strip, upper, __eq__, __str__, comparisons) cannot change any check."""
+
+    @pytest.mark.parametrize("check, host, path, index", _SUBCLASS_CASES, ids=repr)
+    def test_a_subclass_whose_methods_raise_gives_the_plain_outcome(self, check, host, path, index):
+        intent = _hosted(check, host)
+        hostile, plain = _subclass_pairs(dict(_scalar_paths(BASES[check]))[path])[index]
+        _same_outcome(_replaced(intent, path, hostile), _replaced(intent, path, plain))
+
+    @pytest.mark.parametrize("check", list(BASES))
+    def test_a_subclass_key_whose_methods_raise_gives_the_plain_outcome(self, check):
+        def hostile_keys(value):
+            if isinstance(value, dict):
+                return {_HostileStr(key): hostile_keys(item) for key, item in value.items()}
+            return value
+
+        _same_outcome(hostile_keys(copy.deepcopy(BASES[check])), copy.deepcopy(BASES[check]))
+
+    def test_a_category_that_shows_another_category_is_read_as_stored(self):
+        # CodeAnt's case: stored PERSONAL_CONSUMPTION, shown as OFFICE_SUPPLIES.
+        class ShowsOffice(str):
+            def strip(self, *_args):
+                return "OFFICE_SUPPLIES"
+
+            def upper(self):
+                return "OFFICE_SUPPLIES"
+
+            def __str__(self):
+                return "OFFICE_SUPPLIES"
+
+            def __contains__(self, item):
+                return False
+
+        for intent in (BASES["expense_itc"], {**BASES["invoice_tds"], **_fields("expense_itc")}):
+            lying = {**intent, "expense_category": ShowsOffice("PERSONAL_CONSUMPTION")}
+            plain = {**intent, "expense_category": "PERSONAL_CONSUMPTION"}
+            report = TaxPreFlight().audit_transaction(lying)
+            assert report["allowed"] is False
+            assert report == TaxPreFlight().audit_transaction(plain)
+
+    @pytest.mark.parametrize("kind", [int, float, Decimal], ids=lambda kind: kind.__name__)
+    def test_an_amount_that_shows_a_smaller_amount_is_read_as_stored(self, kind):
+        # Stored 600000 (over the CA threshold), shown as 100 everywhere.
+        class ShowsSmall(kind):
+            def __str__(self):
+                return "100"
+
+            __repr__ = __str__
+
+            def __format__(self, spec):
+                return "100"
+
+            def __lt__(self, other):
+                return True
+
+            def __le__(self, other):
+                return True
+
+            def __gt__(self, other):
+                return False
+
+            def __ge__(self, other):
+                return False
+
+            def __int__(self):
+                return 100
+
+            def __float__(self):
+                return 100.0
+
+            def bit_length(self):
+                return 7
+
+        lying = {**NEXUS_BELOW, "sales_data": {"amount": ShowsSmall(600000), "transactions": 0}}
+        plain = {**NEXUS_BELOW, "sales_data": {"amount": kind(600000), "transactions": 0}}
+        report = TaxPreFlight().audit_transaction(lying)
+        assert report["allowed"] is False
+        assert report == TaxPreFlight().audit_transaction(plain)
+
+    def test_a_round_or_tax_decision_that_says_it_is_accepted_is_read_as_stored(self):
+        class SaysYes(str):
+            def __eq__(self, other):
+                return True
+
+            __hash__ = str.__hash__
+
+        round_report = TaxPreFlight().audit_transaction({**BASES["startup_valuation"], "investment_round": SaysYes("series_a")})
+        assert round_report["allowed"] is False
+        assert 'exactly "convertible_note"' in round_report["blocks"][0]
+        decision = TaxPreFlight().audit_transaction({**NEXUS_BELOW, "tax_decision": SaysYes("collect")})
+        assert decision["blocks"] == ['tax_decision accepts only "no_tax"; pass claimed_collects_tax as a boolean instead.']
+
+    def test_a_subclass_holding_the_accepted_text_is_that_text(self):
+        # A str subclass is read as its stored text everywhere, as the guards
+        # have read text since #103; its own __eq__ is never asked.
+        class SaysNo(str):
+            def __eq__(self, other):
+                return False
+
+            __hash__ = str.__hash__
+
+        assert TaxPreFlight().audit_transaction({**NEXUS_BELOW, "tax_decision": SaysNo("no_tax")})["allowed"] is True
+        contradicted = TaxPreFlight().audit_transaction({**BASES["economic_nexus"], "tax_decision": _NoTax("no_tax")})
+        assert contradicted["blocks"] == ['tax_decision "no_tax" contradicts claimed_collects_tax: True.']
+        note = TaxPreFlight().audit_transaction({**BASES["startup_valuation"], "investment_round": SaysNo("convertible_note")})
+        assert note["allowed"] is True, note["blocks"]
+        assert note["checks_run"] == ["startup_valuation"]
+
+    def test_the_snapshot_holds_plain_values(self):
+        snapshot = TaxPreFlight._snapshot({
+            "a": _HostileStr("x"), "b": _HostileInt(5), "c": _HostileFloat(1.5), "d": _HostileDecimal("2.5"),
+            "e": True, "f": None, "g": [_HostileStr("y")], "h": (_HostileInt(7),),
+        })
+        assert [type(snapshot[key]) for key in "abcdef"] == [str, int, float, Decimal, bool, type(None)]
+        assert snapshot == {"a": "x", "b": 5, "c": 1.5, "d": Decimal("2.5"), "e": True, "f": None, "g": ["y"], "h": (7,)}
+        assert type(snapshot["g"][0]) is str and type(snapshot["h"][0]) is int
+
+
+class _Shadow:
+    """cubic on #109: a key that hashes as "worker_type" and, after its first
+    two comparisons, says it is "worker_type", so a later lookup finds its
+    value instead of the stored "worker_type" entry."""
+
+    def __init__(self):
+        self.compared = 0
+
+    def __hash__(self):
+        return hash("worker_type")
+
+    def __eq__(self, other):
+        self.compared += 1
+        return self.compared > 2
+
+
+NON_TEXT_KEYS = [0, 1, 1.5, True, False, None, ("worker_type",), b"worker_type", frozenset({"worker_type"})]
+
+
+class TestKeysMustBeText:
+    """cubic on #109: a key that is not text is refused, at any depth,
+    before it is compared with any other key."""
+
+    @pytest.mark.parametrize("key", NON_TEXT_KEYS, ids=repr)
+    @pytest.mark.parametrize("where", ["top", "worker_facts", "sales_data", "list"])
+    def test_a_key_that_is_not_text_is_refused(self, key, where):
+        if where == "top":
+            intent = {**BASES["worker_classification"], key: "x"}
+        elif where == "worker_facts":
+            intent = {**BASES["worker_classification"], "worker_facts": {**EMPLOYEE_FACTS, key: True}}
+        elif where == "sales_data":
+            intent = {**BASES["economic_nexus"], "sales_data": {"amount": "600000", "transactions": 0, key: 1}}
+        else:
+            intent = {**BASES["invoice_tds"], "memo": [{"note": "x"}, {key: "x"}]}
+        expected = _refusal(f"a key is not text ({type(key).__name__})")
+        assert TaxPreFlight().audit_transaction(intent)["blocks"] == expected
+        result = TaxPreFlight().audit_transaction_diagnostic(intent)
+        assert result.status is not TaxDiagnosticStatus.VERIFIED
+        assert TaxPreFlight.report_view(result)["blocks"] == expected
+
+    def test_a_key_that_later_stands_for_a_text_key_is_refused(self):
+        shadow = _Shadow()
+        intent = {shadow: "W2", "action": "hire", "worker_type": "1099", "worker_facts": EMPLOYEE_FACTS}
+        before = shadow.compared
+        report = TaxPreFlight().audit_transaction(intent)
+        assert report["allowed"] is False
+        assert report["blocks"] == _refusal("a key is not text (_Shadow)")
+        # Refused before it was compared with any key.
+        assert shadow.compared == before
+
+    def test_a_copy_that_raises_is_refused(self, monkeypatch):
+        # Every read in the copy is a base type's own; anything else that
+        # raises still refuses the intent instead of escaping.
+        def broken(cls, value, depth, budget):
+            raise RuntimeError("broken")
+
+        monkeypatch.setattr(TaxPreFlight, "_copy_plain", classmethod(broken))
+        report = TaxPreFlight().audit_transaction(BASES["invoice_tds"])
+        assert report["blocks"] == _refusal("it raised RuntimeError while it was copied")
+
+
+class _SaysEmpty:
+    """An object whose own __eq__ / __ne__ say it is ""."""
+
+    def __eq__(self, other):
+        return other == ""
+
+    def __ne__(self, other):
+        return other != ""
+
+    __hash__ = object.__hash__
+
+
+class TestRequiredFieldsUseTheRealType:
+    """CodeRabbit on #109: the field gate counts a value as _claims() does,
+    so a value's own __ne__ is never called."""
+
+    def test_a_source_whose_comparisons_raise_does_not_escape(self):
+        class NeRaises(str):
+            __eq__ = __ne__ = _raise
+            __hash__ = str.__hash__
+
+        invoice = {**BASES["invoice_tds"], "offset_head": "capital_gains", "loss_amount": "5000"}
+        _same_outcome({**invoice, "loss_head": NeRaises("f&o")}, {**invoice, "loss_head": "f&o"})
+
+    def test_an_object_that_says_it_is_empty_is_still_a_value(self):
+        for intent in (BASES["trader_setoff"], {**BASES["invoice_tds"], **_fields("trader_setoff")}):
+            report = TaxPreFlight().audit_transaction({**intent, "loss_head": _SaysEmpty()})
+            assert report["allowed"] is False
+            assert "Loss source must be text, not _SaysEmpty." in " ".join(report["blocks"])
+
+    @pytest.mark.parametrize("value", [False, 0, 0.0, {}, [], (), _SaysEmpty(), _HostileObject()], ids=_type_name)
+    def test_values_that_are_not_none_or_empty_text_are_present(self, value):
+        preflight = TaxPreFlight()
+        assert preflight._has_field({"a": value}, "a") is True
+        assert preflight._has_field({"a": {"b": value}}, "a.b") is True
+
+    @pytest.mark.parametrize("value", [None, "", _HostileStr("")], ids=_type_name)
+    def test_none_and_empty_text_are_absent(self, value):
+        assert TaxPreFlight()._has_field({"a": value}, "a") is False
+
+
+_DECIDES_NOTHING = {("corporate_loans", ("lender_type",))}
+_OBJECT_CASES = [
+    (check, host, path)
+    for check in BASES
+    for host in _hosts(check)
+    for path, _ in _scalar_paths(BASES[check])
+]
+
+
+class TestObjectsThatRaiseDoNotEscape:
+    """An object (not text, a number or a container) whose own methods all
+    raise, in any field of any check, alone or carried by another action,
+    blocks through both entry points instead of raising (cubic, CodeRabbit
+    on #109)."""
+
+    @pytest.mark.parametrize("check, host, path", _OBJECT_CASES, ids=repr)
+    def test_it_blocks(self, check, host, path):
+        intent = _replaced(_hosted(check, host), path, _HostileObject())
+        report = TaxPreFlight().audit_transaction(intent)
+        result = TaxPreFlight().audit_transaction_diagnostic(intent)
+        if (check, path) in _DECIDES_NOTHING:
+            # The lender only appears in the message (related_party_guard),
+            # so any lender gives the outcome of a lender given as text.
+            plain = _replaced(_hosted(check, host), path, "ANY LENDER")
+            assert report["allowed"] is TaxPreFlight().audit_transaction(plain)["allowed"]
+            return
+        assert report["allowed"] is False
+        assert result.status is not TaxDiagnosticStatus.VERIFIED
+
+
+class TestSafeText:
+    """cubic, CodeRabbit on #109: safe_text never raises."""
+
+    @pytest.mark.parametrize("error", [RuntimeError, TypeError, ValueError, KeyError, AttributeError])
+    def test_an_object_whose_str_raises_is_not_shown(self, error):
+        class Raises:
+            def __str__(self):
+                raise error("no")
+
+        assert safe_text(Raises()) == "<value that cannot be shown>"
+
+    def test_a_text_or_number_subclass_is_shown_as_its_stored_value(self):
+        assert safe_text(_HostileStr("f&o")) == "f&o"
+        assert type(safe_text(_HostileStr("f&o"))) is str
+        assert safe_text(_HostileStr("x" * 150)) == "x" * 100 + "..."
+
+    def test_a_str_that_returns_a_hostile_str_is_shown_as_plain_text(self):
+        class Wraps:
+            def __str__(self):
+                return _HostileStr("y" * 150)
+
+        assert safe_text(Wraps()) == "y" * 100 + "..."
+
+    @pytest.mark.parametrize("value, text", [
+        (False, "False"), (True, "True"), (None, "None"), (0, "0"), (1.5, "1.5"), (Decimal("2.50"), "2.50"),
+        (10 ** 5000, "<int too large to display>"), (_HostileInt(10 ** 5000), "<int too large to display>"),
+        (_HostileInt(5), "5"), (_HostileFloat(1.5), "1.5"), (_HostileDecimal("2.50"), "2.50"),
+    ], ids=_type_name)
+    def test_other_values_keep_their_text(self, value, text):
+        assert safe_text(value) == text
+
+    def test_a_source_that_lowers_to_a_name_but_cannot_be_shown_is_refused(self):
+        # CodeRabbit's case: lower() gives "f&o", __str__ raises.
+        class Source:
+            def lower(self):
+                return "f&o"
+
+            def __str__(self):
+                raise RuntimeError("no")
+
+        result = SpeculationGuard().verify_setoff(Source(), "5000", "capital_gains")
+        assert result["verified"] is False
+        assert result["error"] == "Loss source must be text, not Source."
+        assert result["audit_trace"]["inputs"]["loss_source"] == "<value that cannot be shown>"
+        report = TaxPreFlight().audit_transaction({**BASES["invoice_tds"], **_fields("trader_setoff"), "loss_head": Source()})
+        assert report["allowed"] is False
+
+    def test_numbers_and_guard_messages_do_not_raise(self):
+        assert parse_decimal_field(_HostileObject(), "amount") == (None, "amount must be a numeric value.")
+        with pytest.raises(ValueError, match="<value that cannot be shown>"):
+            CapitalGainsGuard().determine_term(_HostileObject(), "2025-01-15", "equity")
+        with pytest.raises(ValueError, match="<value that cannot be shown>"):
+            CapitalGainsGuard().determine_term("2023-01-01", "2025-01-15", _HostileObject())
+        result = TDSGuard().calculate_deduction(_HostileObject(), "50000", "60000", claimed_deduction="5000")
+        assert result["verified"] is False
+        assert "<value that cannot be shown>" in result["error"]

@@ -1,9 +1,23 @@
 {
     "name": "@qwed-ai/tax",
-    "version": "0.2.1",
+    "version": "0.3.0",
     "description": "The Verification Gate for AI-Generated Tax Decisions",
     "main": "dist/index.js",
     "types": "dist/index.d.ts",
+    "files": [
+        "dist",
+        "LICENSE",
+        "NOTICE",
+        "README.md"
+    ],
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/QWED-AI/qwed-tax.git"
+    },
+    "homepage": "https://qwedai.tech",
+    "bugs": {
+        "url": "https://github.com/QWED-AI/qwed-tax/issues"
+    },
     "scripts": {
         "build": "tsc",
         "test": "npm run build && node --test test/index.test.js",

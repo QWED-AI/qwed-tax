@@ -1,6 +1,6 @@
 from decimal import Decimal
 from qwed_tax.models import PayrollEntry, TaxEntry, DeductionEntry, DeductionType
-from qwed_tax.payroll_guard import PayrollGuard
+from qwed_tax import PayrollGuard
 import json
 
 def run_demo():

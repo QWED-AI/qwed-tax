@@ -9,7 +9,7 @@ def run_advanced_demo():
     print("🚀 Running QWED-Tax Advanced Guard Demo")
     
     # --- 1. State Reciprocity ---
-    print("\n--- 🌐 Testing ReciprocityGuard (Z3) ---")
+    print("\n--- 🌐 Testing ReciprocityGuard ---")
     recip = ReciprocityGuard()
     
     # Case A: Live NJ, Work PA (Reciprocal -> Should pay NJ)
@@ -18,19 +18,20 @@ def run_advanced_demo():
         residence_address=Address(street="123 Main", city="Jersey City", state=State.NJ, zip_code="07302"),
         work_address=Address(street="456 Market", city="Philly", state=State.PA, zip_code="19104")
     )
-    res_a = recip.determine_withholding_state(worker_nj_pa)
+    # The guard verifies a claimed state; without one it only computes it.
+    res_a = recip.determine_withholding_state(worker_nj_pa, claimed_withholding_state=State.NJ)
     print(f"Case A (Live NJ, Work PA): {res_a['reason']}")
-    print(f"-> Withhold For: {res_a['withholding_state'].value}")
+    print(f"-> Withhold For: {res_a['withholding_state'].value} (claim verified: {res_a['verified']})")
     
-    # Case B: Live NY, Work CA (No Reciprocity -> Should pay Work State CA)
+    # Case B: Live NY, Work CA (a pair the guard does not model -> not verified)
     worker_ny_ca = WorkArrangement(
         employee_id="NY_RES_CA_WORK",
         residence_address=Address(street="1 Park Ave", city="NYC", state=State.NY, zip_code="10001"),
         work_address=Address(street="1 Infinite Loop", city="Cupertino", state=State.CA, zip_code="95014")
     )
     res_b = recip.determine_withholding_state(worker_ny_ca)
-    print(f"Case B (Live NY, Work CA): {res_b['reason']}")
-    print(f"-> Withhold For: {res_b['withholding_state'].value}")
+    print(f"Case B (Live NY, Work CA): {res_b['message']}")
+    print(f"-> Verified: {res_b['verified']}")
 
     # --- 2. 1099 Forms ---
     print("\n--- 📝 Testing Form1099Guard ---")

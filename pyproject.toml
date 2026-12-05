@@ -1,6 +1,6 @@
 [project]
 name = "qwed-tax"
-version = "0.2.1"
+version = "0.3.0"
 description = "The Verification Gate for AI-Generated Tax Decisions"
 authors = [
     {name = "QWED Team", email = "rahul@qwedai.tech"},
@@ -8,6 +8,20 @@ authors = [
 license = {text = "Apache-2.0"}
 readme = "README.md"
 requires-python = ">=3.10"
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Office/Business :: Financial :: Accounting",
+    "Topic :: Software Development :: Quality Assurance",
+]
 dependencies = [
     "z3-solver>=4.12.0",
     "pydantic>=2.0.0",

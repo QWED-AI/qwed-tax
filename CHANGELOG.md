@@ -15,7 +15,7 @@ All notable changes to this project will be documented in this file.
 - **npm `NexusGuard.checkNexus`.** It upper-cases only ASCII state codes. The fl ligature (U+FB02) was verified as Florida; the Python guard has refused it since 0.3.0.
 
 ### Behaviour change (npm)
-- **Actions.** `audit` requires `action`, as the Python SDK does. `"hire"` or `"economic_nexus"` chooses the first check, and the Python SDK's aliases are accepted. The other check also runs when its own fields are present, so no claim in the intent is ignored: classification for `worker_type` or `worker_facts`, nexus for `sales_data`, `claimed_collects_tax` or `tax_decision` (not `state`, which a hire intent may carry). The Python SDK runs only the action's check, so the TypeScript SDK is stricter here. A missing or other action blocks: a nexus intent that used to work without `action` must now pass `action: "economic_nexus"`. A field that cannot be read (a throwing getter or proxy) blocks instead of throwing; the other check still runs and reports its own block.
+- **Actions.** `audit` requires `action`, as the Python SDK does. `"hire"` or `"economic_nexus"` chooses the first check, and the Python SDK's aliases are accepted. The other check also runs when its own fields are present, so no claim in the intent is ignored: classification for `worker_type` or `worker_facts`, nexus for `sales_data`, `claimed_collects_tax` or `tax_decision` (not `state`, which a hire intent may carry). The Python SDK runs only the action's check, so the TypeScript SDK is stricter here. A missing or other action blocks: a nexus intent that used to work without `action` must now pass `action: "economic_nexus"`. A field that cannot be read (a throwing getter or proxy) blocks instead of throwing. The other check, when found, still runs and reports its own block. Which other check runs is decided before any field is read; if that lookup itself fails (a proxy trap), the intent blocks and only the action's check runs.
 - **`checks_run`.** `audit` returns `checks_run`: the checks that started, the action's first, including one whose field cannot be read. It names checks only; `allowed` and `blocks` give the outcome. It is empty when the intent is refused before a check is chosen: not an object, no supported action, or an action that cannot be read.
 - **Classification, as in Python.**
   - The three facts must be booleans.
@@ -27,7 +27,7 @@ All notable changes to this project will be documented in this file.
 - **`tax_decision`.** `"no_tax"` still reads as `claimed_collects_tax: false`. When present, it is now read and checked even next to `claimed_collects_tax`. Any other value, or `"no_tax"` with `claimed_collects_tax: true`, blocks. Before, it was ignored whenever `claimed_collects_tax` was given.
 
 ### Tests
-- npm: 327 passed (0.3.0: 31).
+- npm: 328 passed (0.3.0: 31).
 
 ## [0.3.0] - 2026-12-05
 

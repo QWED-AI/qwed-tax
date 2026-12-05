@@ -225,6 +225,28 @@ test('inherited fields do not start the other check', () => {
     assert.deepEqual(TaxPreFlight.audit(hire), { allowed: true, blocks: [], checks_run: ['worker_classification'] });
 });
 
+test('a getter on the first check cannot remove the other check before it is found', () => {
+    // cubic on #107: the worker_type getter deletes the nexus claim, but the
+    // nexus check was already chosen, so it runs on what is left and blocks.
+    const intent = { action: 'hire', worker_facts: EMPLOYEE_FACTS, state: 'NY', sales_data: { amount: 600000, transactions: 0 }, claimed_collects_tax: false };
+    Object.defineProperty(intent, 'worker_type', {
+        enumerable: true,
+        configurable: true,
+        get() { delete intent.sales_data; delete intent.claimed_collects_tax; return 'W2'; },
+    });
+    const result = blocked(intent, /sales_data must be an object/);
+    assert.deepEqual(result.checks_run, ['worker_classification', 'economic_nexus']);
+
+    const nexus = { ...NEXUS_OK, worker_facts: EMPLOYEE_FACTS };
+    Object.defineProperty(nexus, 'state', {
+        enumerable: true,
+        get() { delete nexus.worker_type; delete nexus.worker_facts; return 'CA'; },
+    });
+    Object.defineProperty(nexus, 'worker_type', { enumerable: true, configurable: true, writable: true, value: '1099' });
+    const second = blocked(nexus, /worker_facts must be an object/);
+    assert.deepEqual(second.checks_run, ['economic_nexus', 'worker_classification']);
+});
+
 test('looking for the other check does not read its fields twice', () => {
     const reads = { worker_type: 0, worker_facts: 0 };
     const intent = { ...NEXUS_OK };

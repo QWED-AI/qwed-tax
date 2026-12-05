@@ -261,7 +261,8 @@ export class TaxPreFlight {
         // worker_type or worker_facts, nexus for sales_data,
         // claimed_collects_tax or tax_decision. checks_run lists the
         // checks that started. A field that cannot be read blocks the
-        // intent; the other checks still run and report their own blocks.
+        // intent; the other checks found still run and report their own
+        // blocks.
         const first: CheckName = normalized === "hire" ? "worker_classification" : "economic_nexus";
         const checksRun: CheckName[] = [];
         const blocks: string[] = [];
@@ -283,13 +284,22 @@ export class TaxPreFlight {
                 unreadable();
             }
         };
-        runCheck(first);
+        // Which other checks the intent claims is decided before any field
+        // is read, so a getter on the first check's fields cannot remove
+        // the other check's fields first (cubic on #107). If that lookup
+        // fails (a proxy trap), the intent blocks; the action's check still
+        // runs, and it is the only one listed.
         let others: CheckName[] = [];
+        let lookupFailed = false;
         try {
             others = (Object.keys(CHECK_TRIGGERS) as CheckName[]).filter(
                 (name) => name !== first && CHECK_TRIGGERS[name].some((key) => hasOwn(record, key)),
             );
         } catch {
+            lookupFailed = true;
+        }
+        runCheck(first);
+        if (lookupFailed) {
             unreadable();
         }
         for (const name of others) {

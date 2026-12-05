@@ -63,27 +63,34 @@ test('blocks an intent whose fields cannot be read', () => {
         Object.defineProperty(intent, key, { enumerable: true, get() { throw new Error('boom'); } });
         return intent;
     };
-    for (const key of ['action', 'worker_type', 'worker_facts']) {
-        blocked(throwing(key), /could not be read/);
+    // Before a check is chosen (the action itself), checks_run is empty;
+    // after, it names the chosen check, which blocked.
+    assert.deepEqual(blocked(throwing('action'), /could not be read/).checks_run, []);
+    for (const key of ['worker_type', 'worker_facts']) {
+        assert.deepEqual(blocked(throwing(key), /could not be read/).checks_run, ['worker_classification']);
     }
     for (const key of ['state', 'sales_data', 'claimed_collects_tax']) {
-        blocked(throwing(key, 'economic_nexus'), /could not be read/);
+        assert.deepEqual(blocked(throwing(key, 'economic_nexus'), /could not be read/).checks_run, ['economic_nexus']);
     }
 
     const facts = { ...EMPLOYEE_FACTS };
     Object.defineProperty(facts, 'indefinite_relationship', { enumerable: true, get() { throw new Error('boom'); } });
-    blocked({ action: 'hire', worker_type: 'W2', worker_facts: facts }, /could not be read/);
+    const unreadableFact = blocked({ action: 'hire', worker_type: 'W2', worker_facts: facts }, /could not be read/);
+    assert.deepEqual(unreadableFact.checks_run, ['worker_classification']);
 
     for (const key of ['amount', 'transactions']) {
         const sales = { amount: 100, transactions: 0 };
         Object.defineProperty(sales, key, { enumerable: true, get() { throw new Error('boom'); } });
-        blocked({ ...NEXUS_OK, sales_data: sales }, /could not be read/);
+        assert.deepEqual(blocked({ ...NEXUS_OK, sales_data: sales }, /could not be read/).checks_run, ['economic_nexus']);
     }
 
     const trap = () => { throw new Error('boom'); };
     for (const handler of [{ getOwnPropertyDescriptor: trap }, { get: trap }, { has: trap, getOwnPropertyDescriptor: trap, get: trap }]) {
-        blocked(new Proxy({ ...HIRE_OK }, handler), /could not be read/);
+        assert.deepEqual(blocked(new Proxy({ ...HIRE_OK }, handler), /could not be read/).checks_run, []);
     }
+    // A proxy that lets the action through and throws on a later field.
+    const lateTrap = new Proxy({ ...HIRE_OK }, { get(target, key) { if (key === 'worker_facts') { throw new Error('boom'); } return target[key]; } });
+    assert.deepEqual(blocked(lateTrap, /could not be read/).checks_run, ['worker_classification']);
 });
 
 // --- Action -----------------------------------------------------------------

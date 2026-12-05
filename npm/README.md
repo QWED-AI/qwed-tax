@@ -44,7 +44,7 @@ if (!result.allowed) {
 
 ### `TaxPreFlight.audit(intent)`
 
-Returns `{ allowed: boolean, blocks: string[], checks_run: string[] }`.
+Returns `{ allowed: boolean, blocks: string[], checks_run: string[] }`. `checks_run` names the check the action chose, whether it passed or blocked. It is empty when the intent is refused before a check is chosen: not an object, no supported action, or an action that cannot be read.
 
 **Which checks run**
 

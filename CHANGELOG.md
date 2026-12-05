@@ -16,7 +16,7 @@ All notable changes to this project will be documented in this file.
 
 ### Behaviour change (npm)
 - **Actions.** `audit` requires `action`, as the Python SDK does. `"hire"` or `"economic_nexus"` runs only that check, and the Python SDK's aliases are accepted. Fields for the other check are not read, so they are not verified, as in Python; `checks_run` names the check that ran. A missing or other action blocks: a nexus intent that used to work without `action` must now pass `action: "economic_nexus"`. A field that cannot be read (a throwing getter or proxy) blocks instead of throwing.
-- **`checks_run`.** `audit` returns `checks_run`, the checks that ran.
+- **`checks_run`.** `audit` returns `checks_run`: the check the action chose, whether it passed or blocked, including when one of its fields cannot be read. It is empty when the intent is refused before a check is chosen: not an object, no supported action, or an action that cannot be read.
 - **Classification, as in Python.**
   - The three facts must be booleans.
   - Mixed facts are ambiguous and block.

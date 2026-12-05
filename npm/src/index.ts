@@ -19,6 +19,7 @@ const CLAIM_SEPARATORS = /[ _-]+/g;
 const ASCII_ONLY = /^[\x00-\x7F]*$/;
 // Longer text cannot be a claim or an action; refusing it first bounds the work.
 const MAX_TEXT_LENGTH = 256;
+const UNREADABLE_INTENT = "The intent could not be read.";
 
 const REQUIRED_FACTS = ["provides_tools", "reimburses_expenses", "indefinite_relationship"] as const;
 
@@ -225,7 +226,7 @@ export class TaxPreFlight {
         try {
             return TaxPreFlight.run(intent, refuse);
         } catch {
-            return refuse("The intent could not be read.");
+            return refuse(UNREADABLE_INTENT);
         }
     }
 
@@ -243,12 +244,19 @@ export class TaxPreFlight {
             return refuse(`Missing or unsupported action. The TypeScript SDK verifies: ${SUPPORTED_ACTIONS.join(", ")}.`);
         }
 
-        if (normalized === "hire") {
-            const reason = TaxPreFlight.classificationBlock(read("worker_type"), read("worker_facts"));
-            return { allowed: reason === null, blocks: reason === null ? [] : [reason], checks_run: ["worker_classification"] };
+        // Once the action has chosen its check, that check is reported in
+        // checks_run whether it passes or blocks, including when one of its
+        // fields cannot be read.
+        const check = normalized === "hire" ? "worker_classification" : "economic_nexus";
+        let reason: string | null;
+        try {
+            reason = normalized === "hire"
+                ? TaxPreFlight.classificationBlock(read("worker_type"), read("worker_facts"))
+                : TaxPreFlight.nexusBlock(read);
+        } catch {
+            reason = UNREADABLE_INTENT;
         }
-        const reason = TaxPreFlight.nexusBlock(read);
-        return { allowed: reason === null, blocks: reason === null ? [] : [reason], checks_run: ["economic_nexus"] };
+        return { allowed: reason === null, blocks: reason === null ? [] : [reason], checks_run: [check] };
     }
 
     private static classificationBlock(

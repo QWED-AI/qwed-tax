@@ -221,7 +221,9 @@ if (!result.allowed) {
 }
 ```
 
-> 🔐 **Fail-Closed Contract:** `TaxPreFlight` is strict by design, in Python and in the TypeScript SDK. Missing, ambiguous, or unsupported intent payloads are blocked (`allowed = false`) rather than treated as a successful verification. The TypeScript `TaxPreFlight.audit` verifies the `hire` and `economic_nexus` actions (and the Python SDK's aliases for them), blocks a missing or unsupported action, and lists what ran in `checks_run` ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)). The [npm README](https://github.com/QWED-AI/qwed-tax/blob/main/npm/README.md) has the details.
+> ⚠️ **`@qwed-ai/tax` 0.3.0 and earlier do not fail closed ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)).** In those versions `TaxPreFlight.audit` ignores `action` and runs only the checks whose fields are present: classification when `worker_facts` is truthy (`null` skips it), nexus when the intent has a `sales_data` key. An intent with neither, `{}` included, returns `allowed: true` with no check run. Treat `allowed: true` from those versions as "no check failed", not as a verification. The fix is merged but not yet published to npm; it ships in the next npm release (see `[Unreleased]` in the [CHANGELOG](https://github.com/QWED-AI/qwed-tax/blob/main/CHANGELOG.md)).
+
+> 🔐 **Fail-Closed Contract:** the Python `TaxPreFlight` is strict by design. Missing, ambiguous, or unsupported intent payloads are blocked (`allowed = false`) rather than treated as a successful verification. From the next npm release, the TypeScript `TaxPreFlight.audit` is too: it verifies the `hire` and `economic_nexus` actions (and the Python SDK's aliases for them), blocks a missing or unsupported action, and lists what ran in `checks_run`. The [npm README](https://github.com/QWED-AI/qwed-tax/blob/main/npm/README.md) describes that version.
 
 ## ⚡ Usage (Frontend)
 ```python
@@ -250,7 +252,7 @@ if not report["allowed"]:
 
 > ℹ️ A VERIFIED `TaxDiagnosticResult` keeps the evidence it rests on in `developer_fields["audit_trace"]`, and its `proof_ref` is sha256 over the RFC 8785 canonical JSON of that trace. `resolve_proof_ref(result)` takes a result or its `to_dict()` output and recomputes it: a `proof_ref` copied onto another trace, or a trace edited afterwards, does not resolve, and `TaxDiagnosticResult.from_dict` refuses it. Only the trace is covered, so read proven values from it. The hash is not keyed: it shows the trace is unchanged, not who produced it, so do not admit a VERIFIED result read from storage or another service on its `proof_ref` alone. Issuer authentication is tracked in [#104](https://github.com/QWED-AI/qwed-tax/issues/104).
 
-> ℹ️ Python: `worker_type` must be one of `W2` / `W-2` / `EMPLOYEE` or `1099` / `1099-NEC` / `CONTRACTOR` / `INDEPENDENT CONTRACTOR` (any case). Other text is rejected, not interpreted. All three `worker_facts` must be booleans. The TypeScript SDK uses the same vocabulary and requires the same boolean facts. It is stricter on padding: it trims only ASCII whitespace and refuses a claim over 256 characters, so a claim the TypeScript SDK accepts is always one Python accepts.
+> ℹ️ Python: `worker_type` must be one of `W2` / `W-2` / `EMPLOYEE` or `1099` / `1099-NEC` / `CONTRACTOR` / `INDEPENDENT CONTRACTOR` (any case). Other text is rejected, not interpreted. All three `worker_facts` must be booleans. From the next npm release, the TypeScript SDK uses the same vocabulary and requires the same boolean facts. It is stricter on padding: it trims only ASCII whitespace and refuses a claim over 256 characters, so a claim the TypeScript SDK accepts is always one Python accepts. In 0.3.0 and earlier it compares only the literals `W2` and `1099`, and skips the check when the claim or the facts are missing ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)).
 
 ## 📂 Examples
 Check the `examples/` directory for runnable scripts:

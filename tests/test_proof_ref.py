@@ -1232,29 +1232,12 @@ def _with_value(intent, path, value):
     return changed
 
 
-# Inputs that raise inside a guard's own type checks, on main as well:
-# objects that only claim str through __class__ (cubic, CodeRabbit on #105).
-# Each maps to its exception type and the package module it is raised in;
-# any other exception, or one raised elsewhere, fails the sweep.
-_RAISES_ON_MAIN = {
-    ("capital_gains", ("asset_type",), "_Claims"): (AttributeError, "capital_gains_guard.py"),
-    ("capital_gains", ("claimed_rate",), "_Claims"): (AttributeError, "capital_gains_guard.py"),
-    ("economic_nexus", ("sales_data", "amount"), "_Claims"): (TypeError, "numeric.py"),
-    ("expense_itc", ("expense_category",), "_Claims"): (AttributeError, "indirect_tax_guard.py"),
-    ("expense_itc", ("expense_category",), "_LookAlike"): (TypeError, "indirect_tax_guard.py"),
-    ("international_remittance", ("purpose",), "_Claims"): (TypeError, "remittance_guard.py"),
-    ("international_remittance", ("purpose",), "_LookAlike"): (TypeError, "remittance_guard.py"),
-    ("invoice_tds", ("claimed_deduction",), "_Claims"): (TypeError, "claims.py"),
-    ("invoice_tds", ("claimed_deduction",), "_LookAlike"): (TypeError, "claims.py"),
-    ("invoice_tds", ("service_type",), "_Claims"): (AttributeError, "tds_guard.py"),
-    ("startup_valuation", ("claimed_shares",), "_Claims"): (TypeError, "claims.py"),
-    ("startup_valuation", ("claimed_shares",), "_LookAlike"): (TypeError, "claims.py"),
-    ("trader_setoff", ("loss_amount",), "_Claims"): (TypeError, "numeric.py"),
-    # The set-off sources are refused when they are not text (CodeRabbit on
-    # #109), so these objects no longer raise in speculation_guard.py, and
-    # parse_decimal_field() refuses a value whose str() raises, so a
-    # look-alike claimed_rate no longer raises in numeric.py.
-}
+# Inputs that raised inside a guard's own type checks on main: objects that
+# only claim str through __class__ (cubic, CodeRabbit on #105). TaxPreFlight
+# now refuses a value of any type it does not read before a guard runs
+# (CodeRabbit on #109), so none of them raises; each maps to its exception
+# type and module if one ever has to be listed again.
+_RAISES_ON_MAIN: dict = {}
 
 
 def _preflight_sweep_cases():

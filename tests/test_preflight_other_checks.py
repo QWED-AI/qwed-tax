@@ -8,7 +8,9 @@ a check. A composite result binds that run, and only that run.
 import copy
 import json
 import re
+from datetime import date
 from decimal import Decimal
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -434,7 +436,9 @@ class TestClaimedChecksOnEarlyExits:
         assert report["checks_not_run"] == TaxPreFlight._compute_checks_not_run("trade_tax", [])
 
 
-NOT_TEXT = [False, True, 0, 1.5, {}, [], ["f&o"], ("f&o",), b"f&o"]
+# Values the snapshot reads that are not text. bytes is refused by the
+# snapshot itself (see TestOnlyTypesTheAuditReads).
+NOT_TEXT = [False, True, 0, 1.5, {}, [], ["f&o"], ("f&o",)]
 
 
 class TestSetoffSourcesThatAreNotText:
@@ -453,6 +457,12 @@ class TestSetoffSourcesThatAreNotText:
         label = "Loss source" if key == "loss_head" else "Profit source"
         assert f"{label} must be text, not {type(value).__name__}." in " ".join(report["blocks"])
         assert _diagnose(intent).status is TaxDiagnosticStatus.BLOCKED
+
+    def test_bytes_are_refused_by_the_guard_too(self):
+        res = SpeculationGuard().verify_setoff(b"f&o", "5000", "capital_gains")
+        assert res["error"] == "Loss source must be text, not bytes."
+        report = _audit({**BASES["invoice_tds"], **_fields("trader_setoff"), "loss_head": b"f&o"})
+        assert report["blocks"] == _refusal("a value is of type bytes, which the audit does not read")
 
     def test_the_guard_refuses_and_records_the_input(self):
         res = SpeculationGuard().verify_setoff(False, "5000", "f&o")
@@ -724,11 +734,16 @@ class TestScalarSubclassesAreReadAsStored:
             def __contains__(self, item):
                 return False
 
-        for intent in (BASES["expense_itc"], {**BASES["invoice_tds"], **_fields("expense_itc")}):
+        # On the invoice, the TDS claim matches the expense amount (10% of
+        # 1000), so only the ITC check can block (CodeRabbit on #109).
+        hosted = {**BASES["invoice_tds"], **_fields("expense_itc"), "claimed_deduction": "100"}
+        assert TaxPreFlight().audit_transaction({**hosted, "expense_category": "office_supplies"})["allowed"] is True
+        for intent in (BASES["expense_itc"], hosted):
             lying = {**intent, "expense_category": ShowsOffice("PERSONAL_CONSUMPTION")}
             plain = {**intent, "expense_category": "PERSONAL_CONSUMPTION"}
             report = TaxPreFlight().audit_transaction(lying)
-            assert report["allowed"] is False
+            assert "expense_itc" in report["checks_run"]
+            assert report["blocks"] == ["ITC is blocked for personal consumption."]
             assert report == TaxPreFlight().audit_transaction(plain)
 
     @pytest.mark.parametrize("kind", [int, float, Decimal], ids=lambda kind: kind.__name__)
@@ -895,10 +910,11 @@ class TestRequiredFieldsUseTheRealType:
         _same_outcome({**invoice, "loss_head": NeRaises("f&o")}, {**invoice, "loss_head": "f&o"})
 
     def test_an_object_that_says_it_is_empty_is_still_a_value(self):
+        # The gate counts it as present; the snapshot refuses its type.
+        assert TaxPreFlight()._has_field({"loss_head": _SaysEmpty()}, "loss_head") is True
         for intent in (BASES["trader_setoff"], {**BASES["invoice_tds"], **_fields("trader_setoff")}):
             report = TaxPreFlight().audit_transaction({**intent, "loss_head": _SaysEmpty()})
-            assert report["allowed"] is False
-            assert "Loss source must be text, not _SaysEmpty." in " ".join(report["blocks"])
+            assert report["blocks"] == _refusal("a value is of type _SaysEmpty, which the audit does not read")
 
     @pytest.mark.parametrize("value", [False, 0, 0.0, {}, [], (), _SaysEmpty(), _HostileObject()], ids=_type_name)
     def test_values_that_are_not_none_or_empty_text_are_present(self, value):
@@ -911,7 +927,6 @@ class TestRequiredFieldsUseTheRealType:
         assert TaxPreFlight()._has_field({"a": value}, "a") is False
 
 
-_DECIDES_NOTHING = {("corporate_loans", ("lender_type",))}
 _OBJECT_CASES = [
     (check, host, path)
     for check in BASES
@@ -920,25 +935,87 @@ _OBJECT_CASES = [
 ]
 
 
-class TestObjectsThatRaiseDoNotEscape:
-    """An object (not text, a number or a container) whose own methods all
-    raise, in any field of any check, alone or carried by another action,
-    blocks through both entry points instead of raising (cubic, CodeRabbit
-    on #109)."""
+class _ClaimsText:
+    """An object that only claims str through __class__ (#105)."""
 
+    @property
+    def __class__(self):
+        return str
+
+
+class _ClassRaises:
+    """An object whose __class__ raises, so isinstance raises too."""
+
+    @property
+    def __class__(self):
+        raise RuntimeError("no class")
+
+
+class _Flips:
+    """An amount whose str() gives 50000 first and 100000 after."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __str__(self):
+        self.calls += 1
+        return "50000" if self.calls == 1 else "100000"
+
+
+OTHER_TYPES = [
+    ("object", _HostileObject), ("bytes", lambda: b"x"), ("date", lambda: date(2024, 1, 1)),
+    ("claims_text", _ClaimsText), ("class_raises", _ClassRaises), ("flips", _Flips),
+    ("mock", lambda: MagicMock(spec=str)),
+]
+
+
+def _other_type_refusal(value):
+    return _refusal(f"a value is of type {type(value).__name__}, which the audit does not read")
+
+
+class TestOnlyTypesTheAuditReads:
+    """CodeRabbit on #109: a value of any type other than text, a number, a
+    Decimal, bool, None, a list, a tuple or a dict is refused before any
+    check runs, in any field of any check, alone or carried by another
+    action, through both entry points. Such an object would be read through
+    its own methods: it could raise, only claim str through __class__, or
+    give each check a different value."""
+
+    @pytest.mark.parametrize("name, make", OTHER_TYPES, ids=[name for name, _ in OTHER_TYPES])
     @pytest.mark.parametrize("check, host, path", _OBJECT_CASES, ids=repr)
-    def test_it_blocks(self, check, host, path):
-        intent = _replaced(_hosted(check, host), path, _HostileObject())
-        report = TaxPreFlight().audit_transaction(intent)
+    def test_it_is_refused(self, check, host, path, name, make):
+        value = make()
+        intent = _replaced(_hosted(check, host), path, value)
+        expected = _other_type_refusal(value)
+        assert TaxPreFlight().audit_transaction(intent)["blocks"] == expected
         result = TaxPreFlight().audit_transaction_diagnostic(intent)
-        if (check, path) in _DECIDES_NOTHING:
-            # The lender only appears in the message (related_party_guard),
-            # so any lender gives the outcome of a lender given as text.
-            plain = _replaced(_hosted(check, host), path, "ANY LENDER")
-            assert report["allowed"] is TaxPreFlight().audit_transaction(plain)["allowed"]
-            return
-        assert report["allowed"] is False
         assert result.status is not TaxDiagnosticStatus.VERIFIED
+        assert TaxPreFlight.report_view(result)["blocks"] == expected
+
+    def test_an_amount_that_reads_differently_is_refused_before_any_check(self):
+        # CodeRabbit's case: TDS would read 50000 and ITC 100000.
+        amount = _Flips()
+        intent = {**BASES["invoice_tds"], **_fields("expense_itc"), "amount": amount, "tax_paid": "30000"}
+        assert TaxPreFlight().audit_transaction(intent)["blocks"] == _other_type_refusal(amount)
+        assert amount.calls == 0
+
+    def test_text_fields_that_only_claim_text_are_refused(self):
+        # CodeRabbit's cases: service_type reached isascii() in TDSGuard,
+        # asset_type reached strip() in CapitalGainsGuard, and an
+        # expense_category whose __class__ raises reached isinstance().
+        invoice = {**BASES["worker_classification"], **_fields("invoice_tds"), "service_type": _ClaimsText()}
+        gains = {**BASES["worker_classification"], **_fields("capital_gains"), "asset_type": _ClaimsText()}
+        category = {**BASES["invoice_tds"], **_fields("expense_itc"), "expense_category": _ClassRaises()}
+        for intent, kind in ((invoice, "_ClaimsText"), (gains, "_ClaimsText"), (category, "_ClassRaises")):
+            expected = _refusal(f"a value is of type {kind}, which the audit does not read")
+            assert TaxPreFlight().audit_transaction(intent)["blocks"] == expected
+            assert TaxPreFlight().audit_transaction_diagnostic(intent).status is not TaxDiagnosticStatus.VERIFIED
+
+    def test_the_types_it_reads_are_kept(self):
+        snapshot = TaxPreFlight._snapshot({
+            "a": "x", "b": 1, "c": 1.5, "d": Decimal("2"), "e": True, "f": None, "g": [1], "h": (1,), "i": {"j": "k"},
+        })
+        assert snapshot == {"a": "x", "b": 1, "c": 1.5, "d": Decimal("2"), "e": True, "f": None, "g": [1], "h": (1,), "i": {"j": "k"}}
 
 
 class TestSafeText:

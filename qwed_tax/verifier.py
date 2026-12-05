@@ -629,15 +629,20 @@ class TaxPreFlight:
         handlers different values (its own strip(), upper(), __eq__ or
         __str__), a key cannot hide from a lookup through its own __hash__,
         and a change to the caller's objects during the audit is not seen.
-        Other values are kept as they are.
+        The copy runs none of the caller's code, so nothing on the same
+        thread can change the intent while it is copied; a caller that
+        shares the intent with other threads must not change it during the
+        audit.
 
-        The intent is refused when a key is not text (an object key's own
-        __eq__ could later make it stand for a text key), when two keys of
-        one dict are the same text, when it is nested more than MAX_DEPTH
-        levels deep (a cyclic value included), when it holds more than
-        MAX_VALUES values (so a shared container repeated at every level
-        cannot make the copy exponential), or when it raises while it is
-        copied.
+        The intent is refused when a value is of any other type (an object
+        the checks would read through its own methods, which could give
+        each check a different value, or only claim str through
+        __class__), when a key is not text (an object key's own __eq__
+        could later make it stand for a text key), when two keys of one
+        dict are the same text, when it is nested more than MAX_DEPTH levels
+        deep (a cyclic value included), when it holds more than MAX_VALUES
+        values (so a shared container repeated at every level cannot make
+        the copy exponential), or when it raises while it is copied.
         """
         budget = [MAX_VALUES]
         try:
@@ -666,7 +671,7 @@ class TaxPreFlight:
         if issubclass(kind, Decimal):
             return Decimal(value)
         if not issubclass(kind, (dict, list, tuple)):
-            return value
+            raise ValueError(f"a value is of type {kind.__name__}, which the audit does not read")
         if depth >= MAX_DEPTH:
             raise ValueError(f"it is nested more than {MAX_DEPTH} levels deep, or is cyclic")
         if issubclass(kind, dict):

@@ -152,7 +152,7 @@ These false VERIFIED results are closed in this release. Each was reproduced on 
 - Links and contact addresses moved to qwedai.tech (#91). The PyPI and npm pages pick this up with this release.
 - `NOTICE` and `TRADEMARKS.md` added, and `CONTRIBUTING.md` states the licensing terms (#92). The npm package ships `LICENSE` and `NOTICE` (#93).
 - The README names the three reciprocity pairs `ReciprocityGuard` covers (#94). It also notes claims, proofs, the composite pre-flight result and the ITC category list, and its usage comments show the messages the guards print. It uses the current QWED logo (`assets/qwed-lockup.svg`, with a white version for dark mode), the same as qwed-verification. The logo and the links to `LICENSE`, `ROADMAP.md` and `CONTRIBUTING.md` are absolute URLs, so they work on PyPI and npm too, where relative paths do not resolve. The fail-closed contract note is now scoped to the Python `TaxPreFlight`.
-- The npm package has its own README (`npm/README.md`), about the TypeScript SDK: install, usage, each function, and the #71 warning. `package.json` names the repository, homepage and issue tracker. The package now holds only `dist/`, `LICENSE`, `NOTICE` and that README, without `src/`, `test/` and `tsconfig.json`.
+- The npm package has its own README (`npm/README.md`), about the TypeScript SDK: install, usage, each function, and the #71 warning. `package.json` names the repository, homepage and issue tracker. Besides `package.json`, which npm always includes, the package now holds `dist/`, `LICENSE`, `NOTICE` and that README, and no longer `src/`, `test/` and `tsconfig.json`.
 - PyPI metadata declares classifiers, including `Development Status :: 4 - Beta` (#85).
 - `examples/demo_payroll.py`, `examples/demo_withholding.py` and `examples/demo_advanced.py` run again. They imported modules that no longer exist, or read result keys that are gone (same in 0.2.1).
 
@@ -165,7 +165,7 @@ These are not fixed in 0.3.0:
 - #72: the set-off guards verify some prohibited set-offs.
 - #59, #74, #77, #86, #87, #88, #89, #90: statutory values and domain rules still to correct.
 - #67: wrong-typed fields can raise instead of blocking in some guards.
-- #71: the npm SDK's `TaxPreFlight.audit` does not fail closed. It ignores `action` and returns `allowed: true` when none of its checks runs, `{}` included. It also has classification residuals, and it still returns `{allowed, blocks}`. The README and the npm README say so.
+- #71: the npm SDK's `TaxPreFlight.audit` does not fail closed. It ignores `action` and returns `allowed: true` when none of its checks runs, `{}` included. A missing or falsy `worker_type` is not compared, an omitted transaction count counts as 0, and mixed worker facts read as a contractor. It still returns `{allowed, blocks}`. The README and the npm README say so.
 - npm `NexusGuard.checkNexus` upper-cases the state before the lookup, so the fl ligature (U+FB02) is verified as Florida. The Python guard refuses non-ASCII state codes since this release (#60); the npm SDK does not yet.
 
 ### Tests

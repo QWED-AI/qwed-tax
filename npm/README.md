@@ -49,11 +49,11 @@ Returns `{ allowed: boolean, blocks: string[] }`. `allowed` is `true` when no ch
 - **Classification** runs when `intent.worker_facts` is present.
   - It computes the worker type from the facts and compares `intent.worker_type` with it exactly. Only `"W2"` and `"1099"` are valid values; the Python SDK also accepts aliases such as `"W-2"` or `"CONTRACTOR"`.
   - A mismatch blocks.
-  - An intent without `worker_type` is not compared.
+  - A missing or falsy `worker_type` (`""`, `0`) is not compared, so it does not block ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)).
 - **Nexus** runs when `intent` has a `sales_data` key.
-  - `sales_data` must be an object with numeric `amount` and `transactions`.
-  - `claimed_collects_tax` must be a boolean. Without it, `tax_decision: "no_tax"` is read as `false`.
-  - Anything else blocks.
+  - `sales_data` must be an object. A non-numeric `amount` or `transactions` blocks.
+  - An omitted `transactions` counts as 0. In NY, an intent below $500,000 that leaves out its transaction count therefore passes the count test without being checked against it ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)). Always pass the count.
+  - `claimed_collects_tax` must be a boolean. Without it, `tax_decision: "no_tax"` is read as `false`, and any other intent blocks as computed-only.
 
 ### `ClassificationGuard.verifyWorkerStatus(behavioralControl, financialControl, relationshipPermanence)`
 

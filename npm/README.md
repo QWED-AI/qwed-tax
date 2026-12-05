@@ -15,7 +15,7 @@ This package is the small TypeScript side of [QWED-Tax](https://github.com/QWED-
 
 The verification engine is the Python package [`qwed-tax`](https://pypi.org/project/qwed-tax/) (`pip install qwed-tax`). It has the other guards, the audit traces and the `proof_ref`s.
 
-> ⚠️ **`TaxPreFlight.audit` does not fail closed yet ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)).** It ignores `action` and runs only the checks whose fields are present: classification when `worker_facts` is given, nexus when `sales_data` is given. An intent with neither, `{}` included, returns `allowed: true` with no check run. Treat `allowed: true` as "no check failed", not as a verification. The Python `TaxPreFlight` does fail closed.
+> ⚠️ **`TaxPreFlight.audit` does not fail closed yet ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)).** It ignores `action` and runs only the checks whose fields are present: classification when `worker_facts` is truthy (`null` skips it), nexus when the intent has a `sales_data` key. An intent with neither, `{}` included, returns `allowed: true` with no check run. Treat `allowed: true` as "no check failed", not as a verification. The Python `TaxPreFlight` does fail closed.
 
 ## Install
 
@@ -46,7 +46,7 @@ if (!result.allowed) {
 
 Returns `{ allowed: boolean, blocks: string[] }`. `allowed` is `true` when no check added a block.
 
-- **Classification** runs when `intent.worker_facts` is present.
+- **Classification** runs when `intent.worker_facts` is truthy. A missing or `null` `worker_facts` skips it.
   - It computes the worker type from the facts and compares `intent.worker_type` with it exactly. Only `"W2"` and `"1099"` are valid values; the Python SDK also accepts aliases such as `"W-2"` or `"CONTRACTOR"`.
   - A mismatch blocks.
   - A missing or falsy `worker_type` (`""`, `0`) is not compared, so it does not block ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)).
@@ -59,7 +59,7 @@ Returns `{ allowed: boolean, blocks: string[] }`. `allowed` is `true` when no ch
 
 Returns `WorkerType.EMPLOYEE` (`"W2"`) when there is behavioural control together with financial control, or together with a permanent relationship. Otherwise it returns `WorkerType.CONTRACTOR` (`"1099"`).
 
-There is no ambiguous result, so mixed facts read as a contractor ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)); the Python guard reports them as ambiguous. `audit` takes the three facts from `worker_facts.provides_tools`, `reimburses_expenses` and `indefinite_relationship`.
+There is no ambiguous result. Facts that show an employee indicator but meet neither rule (behavioural control alone, or financial control or a permanent relationship without behavioural control) read as a contractor ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)); the Python guard reports them as ambiguous. `audit` takes the three facts from `worker_facts.provides_tools`, `reimburses_expenses` and `indefinite_relationship`.
 
 ### `NexusGuard.checkNexus(state, ytdSales, transactions = 0, claimedCollectsTax?)`
 

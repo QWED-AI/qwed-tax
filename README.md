@@ -221,7 +221,7 @@ if (!result.allowed) {
 }
 ```
 
-> ⚠️ **The TypeScript SDK does not fail closed yet ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)).** `TaxPreFlight.audit` ignores `action` and runs only the checks whose fields are present: classification when `worker_facts` is given, nexus when `sales_data` is given. An intent with neither, `{}` included, returns `allowed: true` with no check run. Treat `allowed: true` from the TypeScript SDK as "no check failed", not as a verification.
+> ⚠️ **The TypeScript SDK does not fail closed yet ([#71](https://github.com/QWED-AI/qwed-tax/issues/71)).** `TaxPreFlight.audit` ignores `action` and runs only the checks whose fields are present: classification when `worker_facts` is truthy (`null` skips it), nexus when the intent has a `sales_data` key. An intent with neither, `{}` included, returns `allowed: true` with no check run. Treat `allowed: true` from the TypeScript SDK as "no check failed", not as a verification.
 
 > 🔐 **Fail-Closed Contract (Python):** the Python `TaxPreFlight` is strict by design. Missing, ambiguous, or unsupported intent payloads are blocked (`allowed = false`) rather than treated as a successful verification.
 

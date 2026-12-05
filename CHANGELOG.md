@@ -165,7 +165,7 @@ These are not fixed in 0.3.0:
 - #72: the set-off guards verify some prohibited set-offs.
 - #59, #74, #77, #86, #87, #88, #89, #90: statutory values and domain rules still to correct.
 - #67: wrong-typed fields can raise instead of blocking in some guards.
-- #71: the npm SDK's `TaxPreFlight.audit` does not fail closed. It ignores `action` and returns `allowed: true` when none of its checks runs, `{}` included. A missing or falsy `worker_type` is not compared, an omitted transaction count counts as 0, and mixed worker facts read as a contractor. It still returns `{allowed, blocks}`. The README and the npm README say so.
+- #71: the npm SDK's `TaxPreFlight.audit` does not fail closed. It ignores `action` and returns `allowed: true` when none of its checks runs, `{}` included. A missing or falsy `worker_type` is not compared, an omitted transaction count counts as 0, and worker facts that show an employee indicator but meet neither employee rule read as a contractor (the Python guard reports them as ambiguous). It still returns `{allowed, blocks}`. The README and the npm README say so.
 - npm `NexusGuard.checkNexus` upper-cases the state before the lookup, so the fl ligature (U+FB02) is verified as Florida. The Python guard refuses non-ASCII state codes since this release (#60); the npm SDK does not yet.
 
 ### Tests

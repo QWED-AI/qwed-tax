@@ -15,7 +15,7 @@ This package is the small TypeScript side of [QWED-Tax](https://github.com/QWED-
 
 The verification engine is the Python package [`qwed-tax`](https://pypi.org/project/qwed-tax/) (`pip install qwed-tax`). It has the other guards, the audit traces and the `proof_ref`s.
 
-> 🔐 **Fail-closed contract.** `TaxPreFlight.audit` returns `allowed: true` only when the intent's action is supported and its check ran without a block. A missing, malformed, ambiguous or unsupported intent is blocked, not treated as verified. `checks_run` lists the check that ran.
+> 🔐 **Fail-closed contract.** `TaxPreFlight.audit` returns `allowed: true` only when the intent's action is supported and every check that ran passed. A missing, malformed, ambiguous or unsupported intent is blocked, not treated as verified. `checks_run` lists the checks that ran.
 
 ## Install
 
@@ -44,21 +44,25 @@ if (!result.allowed) {
 
 ### `TaxPreFlight.audit(intent)`
 
-Returns `{ allowed: boolean, blocks: string[], checks_run: string[] }`. `checks_run` names the check the action chose, whether it passed or blocked. It is empty when the intent is refused before a check is chosen: not an object, no supported action, or an action that cannot be read.
+Returns `{ allowed: boolean, blocks: string[], checks_run: string[] }`. `checks_run` lists the checks that started, the action's first, whether each passed or blocked. It is empty when the intent is refused before a check is chosen: not an object, no supported action, or an action that cannot be read.
 
 **Which checks run**
 
 - The intent must be an object; anything else (`null`, a string, an array) blocks.
-- `action` is required, as in the Python SDK, and only that action's check runs. The supported actions are:
+- `action` is required, as in the Python SDK, and its check runs first. The supported actions are:
   - `"hire"` (also `"hire_worker"` and `"worker_classification"`): worker classification;
   - `"economic_nexus"` (also `"sales_tax_check"` and `"sales_tax_assessment"`): economic nexus.
 
   Case and surrounding ASCII whitespace are ignored, and a space reads as `_`. A missing action, any other action, or a non-text one blocks, so `{}` blocks.
 
-  Fields for the other check are not read, so they are not verified: `worker_facts` on an `economic_nexus` intent is ignored, as in the Python SDK. Send one intent per action.
+  The other check also runs when its own fields are present, so no claim in the intent is ignored:
+  - classification when the intent has `worker_type` or `worker_facts`;
+  - nexus when it has `sales_data`, `claimed_collects_tax` or `tax_decision` (not `state`, which a hire intent may carry for the worker).
+
+  Every check that runs must pass. The Python SDK runs only the action's check, so the TypeScript SDK is stricter here.
 - Only the intent's own properties count, and each field is read once. A field that cannot be read (a getter or proxy that throws) blocks.
 
-**Worker classification** (`checks_run: ["worker_classification"]`)
+**Worker classification** (`"worker_classification"` in `checks_run`)
 
 - `worker_facts` must be an object with boolean `provides_tools`, `reimburses_expenses` and `indefinite_relationship`. A missing or non-boolean fact blocks; `"no"` and `1` are not booleans.
 - The facts decide the worker type, by the same rules as the Python guard:
@@ -71,7 +75,7 @@ Returns `{ allowed: boolean, blocks: string[], checks_run: string[] }`. `checks_
   - Anything else blocks, including an empty or missing claim.
 - A claim that differs from the facts blocks with `Misclassification Risk`.
 
-**Economic nexus** (`checks_run: ["economic_nexus"]`)
+**Economic nexus** (`"economic_nexus"` in `checks_run`)
 
 - `sales_data` must be an object with a numeric `amount` and `transactions`. A missing `transactions` blocks.
 - `claimed_collects_tax` must be a boolean. Without it, `tax_decision: "no_tax"` is read as `false`, and any other intent blocks as computed-only.

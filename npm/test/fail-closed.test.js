@@ -57,32 +57,40 @@ test('ignores inherited fields: they do not satisfy a check', () => {
 });
 
 test('blocks an intent whose fields cannot be read', () => {
-    // The getter is defined last: spreading the intent would run it.
-    const throwing = (key, action = 'hire') => {
-        const intent = { ...HIRE_OK, ...NEXUS_FIELDS, action };
+    // The getter is defined last: spreading the intent would run it. Each
+    // intent carries only its own action's fields, so one check runs.
+    const throwing = (key, base = HIRE_OK) => {
+        const intent = { ...base };
         Object.defineProperty(intent, key, { enumerable: true, get() { throw new Error('boom'); } });
         return intent;
     };
     // Before a check is chosen (the action itself), checks_run is empty;
-    // after, it names the chosen check, which blocked.
+    // after, it names the check that started, which blocked.
     assert.deepEqual(blocked(throwing('action'), /could not be read/).checks_run, []);
     for (const key of ['worker_type', 'worker_facts']) {
         assert.deepEqual(blocked(throwing(key), /could not be read/).checks_run, ['worker_classification']);
     }
     for (const key of ['state', 'sales_data', 'claimed_collects_tax']) {
-        assert.deepEqual(blocked(throwing(key, 'economic_nexus'), /could not be read/).checks_run, ['economic_nexus']);
+        assert.deepEqual(blocked(throwing(key, NEXUS_OK), /could not be read/).checks_run, ['economic_nexus']);
     }
 
-    const facts = { ...EMPLOYEE_FACTS };
-    Object.defineProperty(facts, 'indefinite_relationship', { enumerable: true, get() { throw new Error('boom'); } });
-    const unreadableFact = blocked({ action: 'hire', worker_type: 'W2', worker_facts: facts }, /could not be read/);
-    assert.deepEqual(unreadableFact.checks_run, ['worker_classification']);
+    for (const name of ['provides_tools', 'reimburses_expenses', 'indefinite_relationship']) {
+        const facts = { ...EMPLOYEE_FACTS };
+        Object.defineProperty(facts, name, { enumerable: true, get() { throw new Error('boom'); } });
+        const result = blocked({ action: 'hire', worker_type: 'W2', worker_facts: facts }, /could not be read/);
+        assert.deepEqual(result.checks_run, ['worker_classification']);
+    }
 
     for (const key of ['amount', 'transactions']) {
         const sales = { amount: 100, transactions: 0 };
         Object.defineProperty(sales, key, { enumerable: true, get() { throw new Error('boom'); } });
         assert.deepEqual(blocked({ ...NEXUS_OK, sales_data: sales }, /could not be read/).checks_run, ['economic_nexus']);
     }
+
+    // A field of the second check that cannot be read blocks too, and both
+    // checks are listed.
+    assert.deepEqual(blocked(throwing('worker_facts', NEXUS_OK), /could not be read/).checks_run, ['economic_nexus', 'worker_classification']);
+    assert.deepEqual(blocked(throwing('sales_data', HIRE_OK), /could not be read/).checks_run, ['worker_classification', 'economic_nexus']);
 
     const trap = () => { throw new Error('boom'); };
     for (const handler of [{ getOwnPropertyDescriptor: trap }, { get: trap }, { has: trap, getOwnPropertyDescriptor: trap, get: trap }]) {
@@ -91,6 +99,13 @@ test('blocks an intent whose fields cannot be read', () => {
     // A proxy that lets the action through and throws on a later field.
     const lateTrap = new Proxy({ ...HIRE_OK }, { get(target, key) { if (key === 'worker_facts') { throw new Error('boom'); } return target[key]; } });
     assert.deepEqual(blocked(lateTrap, /could not be read/).checks_run, ['worker_classification']);
+    // A proxy whose descriptor trap throws only after the action is read,
+    // while the second check is being looked for.
+    let descriptors = 0;
+    const lookupTrap = new Proxy({ ...NEXUS_OK }, {
+        getOwnPropertyDescriptor(target, key) { descriptors += 1; if (descriptors > 1) { throw new Error('boom'); } return Reflect.getOwnPropertyDescriptor(target, key); },
+    });
+    assert.deepEqual(blocked(lookupTrap, /could not be read/).checks_run, ['economic_nexus']);
 });
 
 // --- Action -----------------------------------------------------------------
@@ -125,21 +140,77 @@ for (const action of UNSUPPORTED_ACTIONS) {
     });
 }
 
-test('an action runs only its own check', () => {
+// #71: a claim in the intent is never ignored. The action's check runs
+// first; the other check runs too when its own fields are present. The
+// Python SDK runs only the action's check, so the TypeScript SDK is
+// stricter here.
+test('a check whose fields are present runs after the action check', () => {
     const hire = blocked({ action: 'hire', ...NEXUS_FIELDS }, /worker_facts must be an object/);
-    assert.deepEqual(hire.checks_run, ['worker_classification']);
+    assert.deepEqual(hire.checks_run, ['worker_classification', 'economic_nexus']);
+    assert.equal(hire.blocks.length, 1);
 
-    // As in the Python SDK, fields for the other check are not read, so
-    // they are not verified; checks_run names the one check that ran.
-    const nexus = TaxPreFlight.audit({ ...NEXUS_OK, worker_type: '1099', worker_facts: EMPLOYEE_FACTS });
-    assert.equal(nexus.allowed, true);
-    assert.deepEqual(nexus.checks_run, ['economic_nexus']);
+    const mismatch = blocked({ ...NEXUS_OK, worker_type: '1099', worker_facts: EMPLOYEE_FACTS }, /Misclassification Risk: Logic says W2, Intent says 1099/);
+    assert.deepEqual(mismatch.checks_run, ['economic_nexus', 'worker_classification']);
 
-    const unread = { ...NEXUS_OK };
-    for (const key of ['worker_type', 'worker_facts']) {
-        Object.defineProperty(unread, key, { enumerable: true, get() { throw new Error('read'); } });
+    assert.deepEqual(
+        TaxPreFlight.audit({ ...NEXUS_OK, worker_type: 'W-2', worker_facts: EMPLOYEE_FACTS }),
+        { allowed: true, blocks: [], checks_run: ['economic_nexus', 'worker_classification'] },
+    );
+    assert.deepEqual(
+        TaxPreFlight.audit({ ...HIRE_OK, ...NEXUS_FIELDS }),
+        { allowed: true, blocks: [], checks_run: ['worker_classification', 'economic_nexus'] },
+    );
+
+    // Both checks block: both reasons are reported, the action's first.
+    const both = blocked({ ...HIRE_OK, worker_type: '1099', state: 'NY', sales_data: { amount: 600000, transactions: 0 }, claimed_collects_tax: false });
+    assert.equal(both.blocks.length, 2);
+    assert.match(both.blocks[0], /Misclassification Risk/);
+    assert.match(both.blocks[1], /Nexus threshold exceeded in NY/);
+});
+
+for (const key of ['worker_type', 'worker_facts']) {
+    for (const value of [null, undefined, '', false, 0, {}, 'W2']) {
+        test(`a nexus intent with ${key} ${JSON.stringify(value)} also runs classification`, () => {
+            const result = blocked({ ...NEXUS_OK, [key]: value });
+            assert.deepEqual(result.checks_run, ['economic_nexus', 'worker_classification']);
+        });
     }
-    assert.deepEqual(TaxPreFlight.audit(unread), { allowed: true, blocks: [], checks_run: ['economic_nexus'] });
+}
+
+for (const key of ['sales_data', 'claimed_collects_tax', 'tax_decision']) {
+    for (const value of [null, undefined, '', false, 'no_tax']) {
+        test(`a hire intent with ${key} ${JSON.stringify(value)} also runs nexus`, () => {
+            const result = blocked({ ...HIRE_OK, [key]: value });
+            assert.deepEqual(result.checks_run, ['worker_classification', 'economic_nexus']);
+        });
+    }
+}
+
+test('field names are exact: a misspelled key is an unknown field', () => {
+    for (const key of ['workerType', 'Worker_Type', 'worker-type', 'worker_type ', 'WORKER_FACTS']) {
+        assert.deepEqual(TaxPreFlight.audit({ ...NEXUS_OK, [key]: '1099' }).checks_run, ['economic_nexus']);
+        blocked({ action: 'hire', [key]: 'W2', worker_facts: EMPLOYEE_FACTS }, /worker_type must be one of|worker_facts must be an object/);
+    }
+});
+
+test('state alone does not start the nexus check on a hire intent', () => {
+    assert.deepEqual(TaxPreFlight.audit({ ...HIRE_OK, state: 'NY' }), { allowed: true, blocks: [], checks_run: ['worker_classification'] });
+});
+
+test('inherited fields do not start the other check', () => {
+    const intent = Object.assign(Object.create({ worker_type: '1099', worker_facts: EMPLOYEE_FACTS }), NEXUS_OK);
+    assert.deepEqual(TaxPreFlight.audit(intent), { allowed: true, blocks: [], checks_run: ['economic_nexus'] });
+    const hire = Object.assign(Object.create({ sales_data: { amount: 600000, transactions: 0 }, claimed_collects_tax: false }), HIRE_OK);
+    assert.deepEqual(TaxPreFlight.audit(hire), { allowed: true, blocks: [], checks_run: ['worker_classification'] });
+});
+
+test('looking for the other check does not read its fields twice', () => {
+    const reads = { worker_type: 0, worker_facts: 0 };
+    const intent = { ...NEXUS_OK };
+    Object.defineProperty(intent, 'worker_type', { enumerable: true, get() { reads.worker_type += 1; return reads.worker_type === 1 ? 'W2' : '1099'; } });
+    Object.defineProperty(intent, 'worker_facts', { enumerable: true, get() { reads.worker_facts += 1; return reads.worker_facts === 1 ? EMPLOYEE_FACTS : CONTRACTOR_FACTS; } });
+    assert.deepEqual(TaxPreFlight.audit(intent), { allowed: true, blocks: [], checks_run: ['economic_nexus', 'worker_classification'] });
+    assert.deepEqual(reads, { worker_type: 1, worker_facts: 1 });
 });
 
 // --- Classification ---------------------------------------------------------

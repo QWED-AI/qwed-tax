@@ -15,8 +15,8 @@ All notable changes to this project will be documented in this file.
 - **npm `NexusGuard.checkNexus`.** It upper-cases only ASCII state codes. The fl ligature (U+FB02) was verified as Florida; the Python guard has refused it since 0.3.0.
 
 ### Behaviour change (npm)
-- **Actions.** `audit` requires `action`, as the Python SDK does. `"hire"` or `"economic_nexus"` runs only that check, and the Python SDK's aliases are accepted. Fields for the other check are not read, so they are not verified, as in Python; `checks_run` names the check that ran. A missing or other action blocks: a nexus intent that used to work without `action` must now pass `action: "economic_nexus"`. A field that cannot be read (a throwing getter or proxy) blocks instead of throwing.
-- **`checks_run`.** `audit` returns `checks_run`: the check the action chose, whether it passed or blocked, including when one of its fields cannot be read. It is empty when the intent is refused before a check is chosen: not an object, no supported action, or an action that cannot be read.
+- **Actions.** `audit` requires `action`, as the Python SDK does. `"hire"` or `"economic_nexus"` chooses the first check, and the Python SDK's aliases are accepted. The other check also runs when its own fields are present, so no claim in the intent is ignored: classification for `worker_type` or `worker_facts`, nexus for `sales_data`, `claimed_collects_tax` or `tax_decision` (not `state`, which a hire intent may carry). The Python SDK runs only the action's check, so the TypeScript SDK is stricter here. A missing or other action blocks: a nexus intent that used to work without `action` must now pass `action: "economic_nexus"`. A field that cannot be read (a throwing getter or proxy) blocks instead of throwing.
+- **`checks_run`.** `audit` returns `checks_run`: the checks that started, the action's first, whether each passed or blocked, including when one of its fields cannot be read. It is empty when the intent is refused before a check is chosen: not an object, no supported action, or an action that cannot be read.
 - **Classification, as in Python.**
   - The three facts must be booleans.
   - Mixed facts are ambiguous and block.
@@ -27,7 +27,7 @@ All notable changes to this project will be documented in this file.
 - **Unchanged.** `tax_decision: "no_tax"` still reads as `claimed_collects_tax: false`.
 
 ### Tests
-- npm: 261 passed (0.3.0: 31).
+- npm: 294 passed (0.3.0: 31).
 
 ## [0.3.0] - 2026-12-05
 

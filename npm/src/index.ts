@@ -20,6 +20,13 @@ const ASCII_ONLY = /^[\x00-\x7F]*$/;
 // Longer text cannot be a claim or an action; refusing it first bounds the work.
 const MAX_TEXT_LENGTH = 256;
 const UNREADABLE_INTENT = "The intent could not be read.";
+type CheckName = "worker_classification" | "economic_nexus";
+// The fields that make a check run even when the action chose the other one.
+// `state` is not one: a hire intent may carry the worker's state.
+const CHECK_TRIGGERS: Record<CheckName, readonly string[]> = {
+    worker_classification: ["worker_type", "worker_facts"],
+    economic_nexus: ["sales_data", "claimed_collects_tax", "tax_decision"],
+};
 
 const REQUIRED_FACTS = ["provides_tools", "reimburses_expenses", "indefinite_relationship"] as const;
 
@@ -206,18 +213,22 @@ export class NexusGuard {
 export interface AuditResult {
     allowed: boolean;
     blocks: string[];
-    /** The checks that ran: "worker_classification", "economic_nexus". */
+    /** The checks that ran, the action's first: "worker_classification", "economic_nexus". */
     checks_run: string[];
 }
 
 export class TaxPreFlight {
     /**
-     * Fails closed (#71): `allowed` is true only when the action's check ran
-     * and did not block.
+     * Fails closed (#71): `allowed` is true only when every check that ran
+     * passed.
      *
      * - The intent must be an object with an `action`: "hire" or
-     *   "economic_nexus", or an alias the Python SDK accepts. Only that
-     *   action's check runs. A missing or other action blocks, as in Python.
+     *   "economic_nexus", or an alias the Python SDK accepts. A missing or
+     *   other action blocks, as in Python.
+     * - The action's check runs first. The other check also runs when its
+     *   fields are present: classification for `worker_type` or
+     *   `worker_facts`, nexus for `sales_data`, `claimed_collects_tax` or
+     *   `tax_decision`. The Python SDK runs only the action's check.
      * - Only the intent's own properties count, and each field is read once.
      * - A field that cannot be read (a getter or proxy that throws) blocks.
      */
@@ -244,19 +255,35 @@ export class TaxPreFlight {
             return refuse(`Missing or unsupported action. The TypeScript SDK verifies: ${SUPPORTED_ACTIONS.join(", ")}.`);
         }
 
-        // Once the action has chosen its check, that check is reported in
-        // checks_run whether it passes or blocks, including when one of its
-        // fields cannot be read.
-        const check = normalized === "hire" ? "worker_classification" : "economic_nexus";
-        let reason: string | null;
+        // The action chooses the first check. Any other check whose own
+        // fields are present runs too, so a claim in the intent is never
+        // ignored (#71): classification for worker_type or worker_facts,
+        // nexus for sales_data, claimed_collects_tax or tax_decision. A
+        // check is listed in checks_run once it starts, whether it passes
+        // or blocks, including when one of its fields cannot be read.
+        const first: CheckName = normalized === "hire" ? "worker_classification" : "economic_nexus";
+        const checksRun: CheckName[] = [];
+        const blocks: string[] = [];
         try {
-            reason = normalized === "hire"
-                ? TaxPreFlight.classificationBlock(read("worker_type"), read("worker_facts"))
-                : TaxPreFlight.nexusBlock(read);
+            const checks = [first, ...(Object.keys(CHECK_TRIGGERS) as CheckName[]).filter(
+                (name) => name !== first && CHECK_TRIGGERS[name].some((key) => hasOwn(record, key)),
+            )];
+            for (const name of checks) {
+                checksRun.push(name);
+                const reason = name === "worker_classification"
+                    ? TaxPreFlight.classificationBlock(read("worker_type"), read("worker_facts"))
+                    : TaxPreFlight.nexusBlock(read);
+                if (reason !== null) {
+                    blocks.push(reason);
+                }
+            }
         } catch {
-            reason = UNREADABLE_INTENT;
+            if (checksRun.length === 0) {
+                checksRun.push(first);
+            }
+            blocks.push(UNREADABLE_INTENT);
         }
-        return { allowed: reason === null, blocks: reason === null ? [] : [reason], checks_run: [check] };
+        return { allowed: blocks.length === 0, blocks, checks_run: checksRun };
     }
 
     private static classificationBlock(

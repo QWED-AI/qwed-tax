@@ -1,22 +1,34 @@
 // #71: TaxPreFlight.audit fails closed, and the classification prong follows
-// the Python contract (boolean facts, ambiguous facts block, closed claim
-// vocabulary). Also the non-ASCII state fold in NexusGuard.
+// the Python contract (a supported action, boolean facts, ambiguous facts
+// block, closed claim vocabulary). Also the non-ASCII state fold in
+// NexusGuard.
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { TaxPreFlight, ClassificationGuard, NexusGuard, WorkerType, canonicalWorkerType } = require('../dist/index.js');
 
 const EMPLOYEE_FACTS = { provides_tools: true, reimburses_expenses: true, indefinite_relationship: true };
 const CONTRACTOR_FACTS = { provides_tools: false, reimburses_expenses: false, indefinite_relationship: false };
-const NEXUS_OK = { state: 'CA', sales_data: { amount: 100, transactions: 0 }, claimed_collects_tax: false };
+const NEXUS_FIELDS = { state: 'CA', sales_data: { amount: 100, transactions: 0 }, claimed_collects_tax: false };
+const HIRE_OK = { action: 'hire', worker_type: 'W2', worker_facts: EMPLOYEE_FACTS };
+const NEXUS_OK = { action: 'economic_nexus', ...NEXUS_FIELDS };
+// Every property name of Object.prototype (constructor, toString,
+// hasOwnProperty, the __proto__ accessor, ...), so no prototype key can be
+// read as a claim, an action or a state.
+const PROTOTYPE_KEYS = Object.getOwnPropertyNames(Object.prototype);
 
 const blocked = (intent, pattern) => {
     const result = TaxPreFlight.audit(intent);
-    assert.equal(result.allowed, false, JSON.stringify(intent));
+    assert.equal(result.allowed, false);
     if (pattern) {
         assert.match(result.blocks.join(' | '), pattern);
     }
     return result;
 };
+
+test('the passing fixtures pass', () => {
+    assert.deepEqual(TaxPreFlight.audit(HIRE_OK), { allowed: true, blocks: [], checks_run: ['worker_classification'] });
+    assert.deepEqual(TaxPreFlight.audit(NEXUS_OK), { allowed: true, blocks: [], checks_run: ['economic_nexus'] });
+});
 
 // --- Intake -----------------------------------------------------------------
 
@@ -27,25 +39,58 @@ for (const intent of [null, undefined, 'raw-response-text', '', 0, 42, true, fal
     });
 }
 
-test('blocks an empty intent: no check ran', () => {
-    const result = blocked({}, /No verification check ran/);
+test('blocks an empty intent', () => {
+    const result = blocked({}, /Missing or unsupported action/);
     assert.deepEqual(result.checks_run, []);
 });
 
-test('blocks an intent with only unrelated fields', () => {
-    blocked({ amount: 5000, vendor: 'ACME', service_type: 'professional_fees' }, /No verification check ran/);
+test('blocks an intent without an action even when its fields would pass', () => {
+    blocked({ worker_type: 'W2', worker_facts: EMPLOYEE_FACTS }, /Missing or unsupported action/);
+    blocked({ ...NEXUS_FIELDS }, /Missing or unsupported action/);
+    blocked({ worker_type: 'W2', worker_facts: EMPLOYEE_FACTS, ...NEXUS_FIELDS }, /Missing or unsupported action/);
+    blocked({ amount: 5000, vendor: 'ACME', service_type: 'professional_fees' }, /Missing or unsupported action/);
 });
 
-test('ignores inherited fields: they do not run or satisfy a check', () => {
-    const inherited = Object.create({ worker_type: 'W2', worker_facts: EMPLOYEE_FACTS });
-    blocked(inherited, /No verification check ran/);
+test('ignores inherited fields: they do not satisfy a check', () => {
+    blocked(Object.create(HIRE_OK), /Missing or unsupported action/);
+    blocked(Object.assign(Object.create({ worker_type: 'W2', worker_facts: EMPLOYEE_FACTS }), { action: 'hire' }), /worker_facts must be an object/);
+});
+
+test('blocks an intent whose fields cannot be read', () => {
+    // The getter is defined last: spreading the intent would run it.
+    const throwing = (key, action = 'hire') => {
+        const intent = { ...HIRE_OK, ...NEXUS_FIELDS, action };
+        Object.defineProperty(intent, key, { enumerable: true, get() { throw new Error('boom'); } });
+        return intent;
+    };
+    for (const key of ['action', 'worker_type', 'worker_facts']) {
+        blocked(throwing(key), /could not be read/);
+    }
+    for (const key of ['state', 'sales_data', 'claimed_collects_tax']) {
+        blocked(throwing(key, 'economic_nexus'), /could not be read/);
+    }
+
+    const facts = { ...EMPLOYEE_FACTS };
+    Object.defineProperty(facts, 'indefinite_relationship', { enumerable: true, get() { throw new Error('boom'); } });
+    blocked({ action: 'hire', worker_type: 'W2', worker_facts: facts }, /could not be read/);
+
+    for (const key of ['amount', 'transactions']) {
+        const sales = { amount: 100, transactions: 0 };
+        Object.defineProperty(sales, key, { enumerable: true, get() { throw new Error('boom'); } });
+        blocked({ ...NEXUS_OK, sales_data: sales }, /could not be read/);
+    }
+
+    const trap = () => { throw new Error('boom'); };
+    for (const handler of [{ getOwnPropertyDescriptor: trap }, { get: trap }, { has: trap, getOwnPropertyDescriptor: trap, get: trap }]) {
+        blocked(new Proxy({ ...HIRE_OK }, handler), /could not be read/);
+    }
 });
 
 // --- Action -----------------------------------------------------------------
 
-for (const action of ['hire', 'HIRE', ' hire ', 'Hire', 'hire_worker', 'hire worker', 'Hire Worker', 'worker_classification']) {
+for (const action of ['hire', 'HIRE', ' hire ', 'Hire', 'hire\n', '\thire', 'hire_worker', 'hire worker', 'Hire Worker', 'worker_classification']) {
     test(`accepts the hire action spelled ${JSON.stringify(action)}`, () => {
-        const result = TaxPreFlight.audit({ action, worker_type: 'W2', worker_facts: EMPLOYEE_FACTS });
+        const result = TaxPreFlight.audit({ ...HIRE_OK, action });
         assert.equal(result.allowed, true);
         assert.deepEqual(result.checks_run, ['worker_classification']);
     });
@@ -53,37 +98,33 @@ for (const action of ['hire', 'HIRE', ' hire ', 'Hire', 'hire_worker', 'hire wor
 
 for (const action of ['economic_nexus', 'Economic Nexus', 'ECONOMIC_NEXUS', 'sales_tax_check', 'sales tax assessment']) {
     test(`accepts the nexus action spelled ${JSON.stringify(action)}`, () => {
-        const result = TaxPreFlight.audit({ action, ...NEXUS_OK });
+        const result = TaxPreFlight.audit({ ...NEXUS_OK, action });
         assert.equal(result.allowed, true);
         assert.deepEqual(result.checks_run, ['economic_nexus']);
     });
 }
 
-for (const action of [
+const UNSUPPORTED_ACTIONS = [
     'pay_invoice', 'corporate_action', 'trade_tax', 'fire', 'hires', 'hired', 'hiring', 'hire-worker',
-    'economic__nexus', 'economic-nexus', '', ' ', null, undefined, 42, true, {}, ['hire'],
-    'hire​', '​hire', 'hіre', 'ｈｉｒｅ', 'hire ', ' hire', 'HIREİ',
-]) {
-    test(`blocks the unsupported action ${JSON.stringify(action)}`, () => {
-        const result = blocked({ action, worker_type: 'W2', worker_facts: EMPLOYEE_FACTS, ...NEXUS_OK }, /Unsupported action/);
+    'economic__nexus', 'economic-nexus', 'hirehire', '', ' ', null, undefined, 42, true, {}, ['hire'],
+    'hire\u200b', '\u200bhire', 'h\u0456re', '\uff48\uff49\uff52\uff45', 'hire\u00a0', '\u2003hire', 'HIRE\u0130',
+    'hire\u2028', 'hire\u2029', '\u2028hire', 'hire\u0085', ' '.repeat(300) + 'hire', ...PROTOTYPE_KEYS,
+];
+for (const action of UNSUPPORTED_ACTIONS) {
+    const label = typeof action === 'string' && action.length > 40 ? `${action.length} chars` : JSON.stringify(action);
+    test(`blocks the action ${label}`, () => {
+        const result = blocked({ ...HIRE_OK, ...NEXUS_FIELDS, action }, /Missing or unsupported action/);
         assert.deepEqual(result.checks_run, []);
     });
 }
 
 test('an action runs only its own check', () => {
-    // A hire intent that also carries passing nexus fields: only
-    // classification runs, so missing worker fields still block.
-    const result = blocked({ action: 'hire', ...NEXUS_OK }, /worker_facts must be an object/);
-    assert.deepEqual(result.checks_run, ['worker_classification']);
+    const hire = blocked({ action: 'hire', ...NEXUS_FIELDS }, /worker_facts must be an object/);
+    assert.deepEqual(hire.checks_run, ['worker_classification']);
 
-    const nexus = TaxPreFlight.audit({ action: 'economic_nexus', worker_type: '1099', worker_facts: EMPLOYEE_FACTS, ...NEXUS_OK });
+    const nexus = TaxPreFlight.audit({ ...NEXUS_OK, worker_type: '1099', worker_facts: EMPLOYEE_FACTS });
     assert.equal(nexus.allowed, true);
     assert.deepEqual(nexus.checks_run, ['economic_nexus']);
-});
-
-test('without an action, every check whose fields are present runs', () => {
-    const result = blocked({ worker_type: '1099', worker_facts: EMPLOYEE_FACTS, ...NEXUS_OK }, /Misclassification Risk/);
-    assert.deepEqual(result.checks_run, ['worker_classification', 'economic_nexus']);
 });
 
 // --- Classification ---------------------------------------------------------
@@ -131,14 +172,14 @@ test('verifyWorkerStatus returns null for a non-boolean fact', () => {
 
 for (const worker_facts of [null, undefined, 'yes', 1, true, [], [true, true, true]]) {
     test(`blocks worker_facts ${JSON.stringify(worker_facts)}`, () => {
-        blocked({ worker_type: 'W2', worker_facts }, /worker_facts must be an object/);
+        blocked({ action: 'hire', worker_type: 'W2', worker_facts }, /worker_facts must be an object/);
     });
 }
 
 for (const bad of ['true', 'false', 'no', 1, 0, null, undefined, {}, []]) {
     test(`blocks a worker fact given as ${JSON.stringify(bad)}`, () => {
         for (const name of ['provides_tools', 'reimburses_expenses', 'indefinite_relationship']) {
-            blocked({ worker_type: '1099', worker_facts: { ...CONTRACTOR_FACTS, [name]: bad } }, new RegExp(`worker_facts\\.${name} must be a boolean`));
+            blocked({ action: 'hire', worker_type: '1099', worker_facts: { ...CONTRACTOR_FACTS, [name]: bad } }, new RegExp(`worker_facts\\.${name} must be a boolean`));
         }
     });
 }
@@ -147,18 +188,15 @@ test('blocks a missing worker fact', () => {
     for (const name of ['provides_tools', 'reimburses_expenses', 'indefinite_relationship']) {
         const facts = { ...CONTRACTOR_FACTS };
         delete facts[name];
-        blocked({ worker_type: '1099', worker_facts: facts }, /must be a boolean/);
+        blocked({ action: 'hire', worker_type: '1099', worker_facts: facts }, /must be a boolean/);
     }
 });
 
-test('a worker_type alone runs classification and blocks', () => {
-    const result = blocked({ worker_type: '1099' }, /worker_facts must be an object/);
+test('a hire intent with only a claim, or only facts, blocks', () => {
+    const result = blocked({ action: 'hire', worker_type: '1099' }, /worker_facts must be an object/);
     assert.deepEqual(result.checks_run, ['worker_classification']);
-});
-
-test('worker_facts alone run classification and block on the missing claim', () => {
-    blocked({ worker_facts: EMPLOYEE_FACTS }, /worker_type must be one of/);
-    blocked({ worker_facts: CONTRACTOR_FACTS }, /worker_type must be one of/);
+    blocked({ action: 'hire', worker_facts: EMPLOYEE_FACTS }, /worker_type must be one of/);
+    blocked({ action: 'hire', worker_facts: CONTRACTOR_FACTS }, /worker_type must be one of/);
 });
 
 const VALID_CLAIMS = [
@@ -168,6 +206,8 @@ const VALID_CLAIMS = [
     ['contractor', '1099'], ['Independent Contractor', '1099'], ['independent-contractor', '1099'],
     ['independent_contractor', '1099'], ['independentcontractor', '1099'], ['Independent  Contractor', '1099'],
     [' W2 ', 'W2'], ['W2\t', 'W2'], ['\nW2', 'W2'], ['\r\n1099\r\n', '1099'],
+    // Separators are dropped wherever they are, as in Python.
+    ['-W2', 'W2'], ['W2-', 'W2'], ['_1099_', '1099'],
 ];
 for (const [claim, canonical] of VALID_CLAIMS) {
     test(`reads the claim ${JSON.stringify(claim)} as ${canonical}`, () => {
@@ -179,12 +219,13 @@ for (const [claim, canonical] of VALID_CLAIMS) {
 
 const INVALID_CLAIMS = [
     '', ' ', 'W', '2', 'W22', 'W2W2', 'W2s', 'employees', 'contractors', 'non-employee', '1099 contractor',
-    'contractor, not W-2', 'W.2', 'W/2', 'W2!', 'W2.', 'W​2', 'W2​', '﻿W2', 'W2 ', ' W2',
-    'W2 ', 'ЕMPLOYEE', 'ΕMPLOYEE', 'Ｗ２', 'W２', '１099', 'W̲' + '2',
-    'W' + '2'.repeat(100000), 0, 2, 1099, null, undefined, false, true, {}, ['W2'],
+    'contractor, not W-2', 'W.2', 'W/2', 'W2!', 'W2.', 'W\u200b2', 'W2\u200b', '\ufeffW2', 'W2\u00a0', '\u2003W2',
+    'W2\u2028', 'W2\u0085', '\u0415MPLOYEE', '\u0395MPLOYEE', '\uff37\uff12', 'W\uff12', '\uff11099', 'W\u03322',
+    'W' + '2'.repeat(100000), ' '.repeat(300) + 'W2', 'W2' + '\t'.repeat(60000) + '!',
+    0, 2, 1099, null, undefined, false, true, {}, ['W2'], ...PROTOTYPE_KEYS,
 ];
 for (const claim of INVALID_CLAIMS) {
-    const label = typeof claim === 'string' && claim.length > 40 ? `${claim.slice(0, 10)}... (${claim.length} chars)` : JSON.stringify(claim);
+    const label = typeof claim === 'string' && claim.length > 40 ? `${JSON.stringify(claim.slice(0, 6))}... (${claim.length} chars)` : JSON.stringify(claim);
     test(`refuses the claim ${label}`, () => {
         assert.equal(canonicalWorkerType(claim), null);
         blocked({ action: 'hire', worker_type: claim, worker_facts: EMPLOYEE_FACTS }, /worker_type must be one of/);
@@ -192,39 +233,46 @@ for (const claim of INVALID_CLAIMS) {
     });
 }
 
-test('canonicalWorkerType ignores prototype keys', () => {
-    for (const claim of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf']) {
+test('a long run of whitespace inside a claim is refused in linear time', () => {
+    // A regex that trims both ends backtracks over the run (CodeQL, #107).
+    const claim = 'W2' + '\t'.repeat(200) + '!';
+    const started = process.hrtime.bigint();
+    for (let i = 0; i < 1000; i += 1) {
         assert.equal(canonicalWorkerType(claim), null);
     }
+    const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
+    assert.ok(elapsedMs < 1000, `1000 claims took ${elapsedMs} ms`);
 });
 
-test('reads the claim and the facts once', () => {
-    let claimReads = 0;
-    let factReads = 0;
+test('reads the claim and every fact once', () => {
+    const reads = { worker_type: 0, provides_tools: 0, reimburses_expenses: 0, indefinite_relationship: 0 };
     const facts = {};
-    Object.defineProperty(facts, 'provides_tools', { enumerable: true, get() { factReads += 1; return factReads === 1; } });
-    facts.reimburses_expenses = true;
-    facts.indefinite_relationship = true;
+    for (const name of ['provides_tools', 'reimburses_expenses', 'indefinite_relationship']) {
+        // true on the first read, a non-boolean afterwards
+        Object.defineProperty(facts, name, { enumerable: true, get() { reads[name] += 1; return reads[name] === 1 ? true : 'later'; } });
+    }
     const intent = { action: 'hire', worker_facts: facts };
-    Object.defineProperty(intent, 'worker_type', { enumerable: true, get() { claimReads += 1; return claimReads === 1 ? 'W2' : '1099'; } });
+    Object.defineProperty(intent, 'worker_type', { enumerable: true, get() { reads.worker_type += 1; return reads.worker_type === 1 ? 'W2' : '1099'; } });
 
     const result = TaxPreFlight.audit(intent);
-    assert.equal(claimReads, 1);
-    assert.equal(factReads, 1);
+    assert.deepEqual(reads, { worker_type: 1, provides_tools: 1, reimburses_expenses: 1, indefinite_relationship: 1 });
     assert.equal(result.allowed, true);
 });
 
 // --- Nexus ------------------------------------------------------------------
 
 test('blocks a nexus intent without a transaction count', () => {
-    blocked({ state: 'NY', sales_data: { amount: 100 }, claimed_collects_tax: false }, /sales_data\.transactions is required/);
-    blocked({ state: 'CA', sales_data: { amount: 100 }, claimed_collects_tax: false }, /sales_data\.transactions is required/);
-    blocked({ state: 'NY', sales_data: { amount: 100, transactions: undefined }, claimed_collects_tax: false }, /finite numeric value/);
+    blocked({ action: 'economic_nexus', state: 'NY', sales_data: { amount: 100 }, claimed_collects_tax: false }, /sales_data\.transactions is required/);
+    blocked({ action: 'economic_nexus', state: 'CA', sales_data: { amount: 100 }, claimed_collects_tax: false }, /sales_data\.transactions is required/);
+    blocked({ action: 'economic_nexus', state: 'NY', sales_data: { amount: 100, transactions: undefined }, claimed_collects_tax: false }, /finite numeric value/);
+});
+
+test('blocks a nexus intent without sales_data', () => {
+    blocked({ action: 'economic_nexus', state: 'NY', claimed_collects_tax: false }, /sales_data must be an object/);
 });
 
 test('blocks the NY count prong it can no longer skip', () => {
-    // 0.3.0 allowed this: the omitted count read as 0.
-    blocked({ state: 'NY', sales_data: { amount: 100, transactions: 150 }, claimed_collects_tax: false }, /Nexus threshold exceeded in NY/);
+    blocked({ action: 'economic_nexus', state: 'NY', sales_data: { amount: 100, transactions: 150 }, claimed_collects_tax: false }, /Nexus threshold exceeded in NY/);
 });
 
 test('checkNexus requires the count only for a state with a count prong', () => {
@@ -233,32 +281,31 @@ test('checkNexus requires the count only for a state with a count prong', () => 
     assert.deepEqual(NexusGuard.checkNexus('FL', 200000, undefined, true), { verified: true });
 });
 
-for (const state of ['ﬂ', 'ıl', 'ıL', 'F​L', 'ＦＬ', 'СА', 'CА', ' CA', 'CA ', 'C A', 'CAL', '__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
+const NOT_A_STATE = ['\ufb02', '\u0131l', '\u0131L', 'F\u200bL', '\uff26\uff2c', '\u0421\u0410', 'C\u0410', ' CA', 'CA ', 'C A', 'CAL', ...PROTOTYPE_KEYS];
+for (const state of NOT_A_STATE) {
     test(`does not read the state ${JSON.stringify(state)} as a configured state`, () => {
         assert.match(NexusGuard.checkNexus(state, 200000, 0, true).error, /not in configured nexus threshold table/);
-        blocked({ state, sales_data: { amount: 200000, transactions: 0 }, claimed_collects_tax: true }, /not in configured nexus threshold table/);
+        blocked({ action: 'economic_nexus', state, sales_data: { amount: 200000, transactions: 0 }, claimed_collects_tax: true }, /not in configured nexus threshold table/);
     });
 }
 
 test('ASCII state codes are still case-insensitive', () => {
     for (const state of ['fl', 'Fl', 'FL', 'ny', 'Ca', 'tX']) {
-        const expected = NexusGuard.checkNexus(state.toUpperCase(), 200000, 0, true);
-        assert.equal(NexusGuard.checkNexus(state, 200000, 0, true).verified, expected.verified);
-        assert.doesNotMatch(NexusGuard.checkNexus(state, 200000, 0, true).error || '', /not in configured/);
+        const result = NexusGuard.checkNexus(state, 200000, 0, true);
+        assert.equal(result.verified, NexusGuard.checkNexus(state.toUpperCase(), 200000, 0, true).verified);
+        assert.doesNotMatch(result.error || '', /not in configured/);
     }
 });
 
-test('reads sales_data fields once', () => {
-    let reads = 0;
-    const sales = { amount: 100 };
-    Object.defineProperty(sales, 'transactions', { enumerable: true, get() { reads += 1; return reads === 1 ? 150 : 0; } });
-    // Called directly: the blocked() helper stringifies the intent, which
-    // would run the getter again.
-    const result = TaxPreFlight.audit({ state: 'NY', sales_data: sales, claimed_collects_tax: false });
-    assert.equal(reads, 1);
+test('reads each sales_data field once', () => {
+    const reads = { amount: 0, transactions: 0 };
+    const sales = {};
+    Object.defineProperty(sales, 'amount', { enumerable: true, get() { reads.amount += 1; return reads.amount === 1 ? 100 : 900000; } });
+    Object.defineProperty(sales, 'transactions', { enumerable: true, get() { reads.transactions += 1; return reads.transactions === 1 ? 150 : 0; } });
+    const result = TaxPreFlight.audit({ action: 'economic_nexus', state: 'NY', sales_data: sales, claimed_collects_tax: false });
+    assert.deepEqual(reads, { amount: 1, transactions: 1 });
     assert.equal(result.allowed, false);
     assert.match(result.blocks[0], /Nexus threshold exceeded in NY/);
-    assert.deepEqual(result.checks_run, ['economic_nexus']);
 });
 
 test('exports the worker type values', () => {

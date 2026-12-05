@@ -16,10 +16,9 @@ const CLAIM_ALIASES: Record<string, WorkerType> = {
 };
 const CLAIM_ALLOWED = /^[A-Za-z0-9 _-]+$/;
 const CLAIM_SEPARATORS = /[ _-]+/g;
-// Only ASCII whitespace is trimmed, so the SDK never accepts a claim that
-// the Python guard (which strips Unicode whitespace too) would refuse.
-const ASCII_EDGE_SPACE = /^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g;
 const ASCII_ONLY = /^[\x00-\x7F]*$/;
+// Longer text cannot be a claim or an action; refusing it first bounds the work.
+const MAX_TEXT_LENGTH = 256;
 
 const REQUIRED_FACTS = ["provides_tools", "reimburses_expenses", "indefinite_relationship"] as const;
 
@@ -31,9 +30,6 @@ const ACTION_ALIASES: Record<string, string> = {
 };
 const SUPPORTED_ACTIONS = ["economic_nexus", "hire"];
 
-const CLASSIFICATION_FIELDS = ["worker_type", "worker_facts"];
-const NEXUS_FIELDS = ["state", "sales_data", "claimed_collects_tax", "tax_decision"];
-
 function hasOwn(obj: object, key: string): boolean {
     return Object.prototype.hasOwnProperty.call(obj, key);
 }
@@ -42,12 +38,34 @@ function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isAsciiSpace(code: number): boolean {
+    // space, \t, \n, \v, \f, \r
+    return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+}
+
+/**
+ * Trims ASCII whitespace only, in one pass from each end, so a long run of
+ * whitespace inside the text costs linear time. The Python guard strips
+ * Unicode whitespace too, so the SDK never accepts a claim it would refuse.
+ */
+function trimAsciiSpace(text: string): string {
+    let start = 0;
+    let end = text.length;
+    while (start < end && isAsciiSpace(text.charCodeAt(start))) {
+        start += 1;
+    }
+    while (end > start && isAsciiSpace(text.charCodeAt(end - 1))) {
+        end -= 1;
+    }
+    return text.slice(start, end);
+}
+
 /** The WorkerType a claim names in the closed vocabulary, or null. */
 export function canonicalWorkerType(claim: unknown): WorkerType | null {
-    if (typeof claim !== "string") {
+    if (typeof claim !== "string" || claim.length > MAX_TEXT_LENGTH) {
         return null;
     }
-    const trimmed = claim.replace(ASCII_EDGE_SPACE, "");
+    const trimmed = trimAsciiSpace(claim);
     if (!CLAIM_ALLOWED.test(trimmed)) {
         return null;
     }
@@ -56,10 +74,10 @@ export function canonicalWorkerType(claim: unknown): WorkerType | null {
 }
 
 function normalizeAction(action: unknown): string | null {
-    if (typeof action !== "string" || !ASCII_ONLY.test(action)) {
+    if (typeof action !== "string" || action.length > MAX_TEXT_LENGTH || !ASCII_ONLY.test(action)) {
         return null;
     }
-    const text = action.trim().toLowerCase().replace(/ /g, "_");
+    const text = trimAsciiSpace(action).toLowerCase().replace(/ /g, "_");
     const normalized = hasOwn(ACTION_ALIASES, text) ? ACTION_ALIASES[text] : text;
     return SUPPORTED_ACTIONS.includes(normalized) ? normalized : null;
 }
@@ -193,22 +211,25 @@ export interface AuditResult {
 
 export class TaxPreFlight {
     /**
-     * Fails closed (#71): `allowed` is true only when at least one check ran
-     * and none of them added a block.
+     * Fails closed (#71): `allowed` is true only when the action's check ran
+     * and did not block.
      *
-     * - The intent must be an object.
-     * - With an `action`, it must be "hire" or "economic_nexus" (or an alias
-     *   the Python SDK accepts), and only that action's check runs.
-     * - Without one, classification runs when `worker_type` or
-     *   `worker_facts` is present, and nexus runs when `state`,
-     *   `sales_data`, `claimed_collects_tax` or `tax_decision` is present.
-     * - Each field is read once.
+     * - The intent must be an object with an `action`: "hire" or
+     *   "economic_nexus", or an alias the Python SDK accepts. Only that
+     *   action's check runs. A missing or other action blocks, as in Python.
+     * - Only the intent's own properties count, and each field is read once.
+     * - A field that cannot be read (a getter or proxy that throws) blocks.
      */
     static audit(intent: unknown): AuditResult {
-        const blocks: string[] = [];
-        const checksRun: string[] = [];
         const refuse = (reason: string): AuditResult => ({ allowed: false, blocks: [reason], checks_run: [] });
+        try {
+            return TaxPreFlight.run(intent, refuse);
+        } catch {
+            return refuse("The intent could not be read.");
+        }
+    }
 
+    private static run(intent: unknown, refuse: (reason: string) => AuditResult): AuditResult {
         if (!isRecord(intent)) {
             return refuse("Intent must be an object.");
         }
@@ -216,43 +237,18 @@ export class TaxPreFlight {
         const read = (key: string): { present: boolean; value: unknown } =>
             hasOwn(record, key) ? { present: true, value: record[key] } : { present: false, value: undefined };
 
-        let runClassification: boolean;
-        let runNexus: boolean;
         const action = read("action");
-        if (action.present) {
-            const normalized = normalizeAction(action.value);
-            if (normalized === null) {
-                return refuse(`Unsupported action. The TypeScript SDK verifies: ${SUPPORTED_ACTIONS.join(", ")}.`);
-            }
-            runClassification = normalized === "hire";
-            runNexus = normalized === "economic_nexus";
-        } else {
-            runClassification = CLASSIFICATION_FIELDS.some((key) => hasOwn(record, key));
-            runNexus = NEXUS_FIELDS.some((key) => hasOwn(record, key));
+        const normalized = action.present ? normalizeAction(action.value) : null;
+        if (normalized === null) {
+            return refuse(`Missing or unsupported action. The TypeScript SDK verifies: ${SUPPORTED_ACTIONS.join(", ")}.`);
         }
 
-        if (runClassification) {
-            checksRun.push("worker_classification");
+        if (normalized === "hire") {
             const reason = TaxPreFlight.classificationBlock(read("worker_type"), read("worker_facts"));
-            if (reason !== null) {
-                blocks.push(reason);
-            }
+            return { allowed: reason === null, blocks: reason === null ? [] : [reason], checks_run: ["worker_classification"] };
         }
-        if (runNexus) {
-            checksRun.push("economic_nexus");
-            const reason = TaxPreFlight.nexusBlock(read);
-            if (reason !== null) {
-                blocks.push(reason);
-            }
-        }
-
-        if (checksRun.length === 0) {
-            return refuse(
-                "No verification check ran. Pass action \"hire\" with worker_type and worker_facts, " +
-                "or action \"economic_nexus\" with state, sales_data and claimed_collects_tax."
-            );
-        }
-        return { allowed: blocks.length === 0, blocks, checks_run: checksRun };
+        const reason = TaxPreFlight.nexusBlock(read);
+        return { allowed: reason === null, blocks: reason === null ? [] : [reason], checks_run: ["economic_nexus"] };
     }
 
     private static classificationBlock(

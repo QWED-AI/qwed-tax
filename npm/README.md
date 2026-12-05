@@ -15,7 +15,7 @@ This package is the small TypeScript side of [QWED-Tax](https://github.com/QWED-
 
 The verification engine is the Python package [`qwed-tax`](https://pypi.org/project/qwed-tax/) (`pip install qwed-tax`). It has the other guards, the audit traces and the `proof_ref`s.
 
-> 🔐 **Fail-closed contract.** `TaxPreFlight.audit` returns `allowed: true` only when at least one check ran and none of them blocked. A missing, malformed, ambiguous or unsupported intent is blocked, not treated as verified. `checks_run` lists the checks that ran.
+> 🔐 **Fail-closed contract.** `TaxPreFlight.audit` returns `allowed: true` only when the intent's action is supported and its check ran without a block. A missing, malformed, ambiguous or unsupported intent is blocked, not treated as verified. `checks_run` lists the check that ran.
 
 ## Install
 
@@ -49,14 +49,12 @@ Returns `{ allowed: boolean, blocks: string[], checks_run: string[] }`.
 **Which checks run**
 
 - The intent must be an object; anything else (`null`, a string, an array) blocks.
-- With an `action`, only that action's check runs. The supported actions are:
+- `action` is required, as in the Python SDK, and only that action's check runs. The supported actions are:
   - `"hire"` (also `"hire_worker"` and `"worker_classification"`): worker classification;
   - `"economic_nexus"` (also `"sales_tax_check"` and `"sales_tax_assessment"`): economic nexus.
 
-  Case and surrounding spaces are ignored, and a space reads as `_`. Any other action, or a non-text one, blocks.
-- Without an `action`, worker classification runs when `worker_type` or `worker_facts` is present. Economic nexus runs when `state`, `sales_data`, `claimed_collects_tax` or `tax_decision` is present.
-- An intent that runs no check, `{}` included, blocks.
-- Only the intent's own properties count, and each field is read once.
+  Case and surrounding ASCII whitespace are ignored, and a space reads as `_`. A missing action, any other action, or a non-text one blocks, so `{}` blocks.
+- Only the intent's own properties count, and each field is read once. A field that cannot be read (a getter or proxy that throws) blocks.
 
 **Worker classification** (`checks_run: ["worker_classification"]`)
 
@@ -65,7 +63,10 @@ Returns `{ allowed: boolean, blocks: string[], checks_run: string[] }`.
   - W2 when `provides_tools` (behavioural control) is true together with `reimburses_expenses` (financial control) or `indefinite_relationship`;
   - 1099 when none of the three indicators is present;
   - otherwise **ambiguous**, which blocks for manual review.
-- `worker_type` is the claim. It must be one of `W2` / `W-2` / `EMPLOYEE` or `1099` / `1099-NEC` / `CONTRACTOR` / `INDEPENDENT CONTRACTOR`. Case is ignored, and spaces, hyphens and underscores between the parts are dropped. Anything else blocks, including an empty or missing claim.
+- `worker_type` is the claim. It must be one of `W2` / `W-2` / `EMPLOYEE` or `1099` / `1099-NEC` / `CONTRACTOR` / `INDEPENDENT CONTRACTOR`, at most 256 characters.
+  - Case is ignored, and surrounding ASCII whitespace is trimmed.
+  - Spaces, hyphens and underscores are dropped wherever they are, as in Python, so `-W2` is also W2.
+  - Anything else blocks, including an empty or missing claim.
 - A claim that differs from the facts blocks with `Misclassification Risk`.
 
 **Economic nexus** (`checks_run: ["economic_nexus"]`)

@@ -55,7 +55,7 @@ Returns `{ allowed: boolean, blocks: string[], checks_run: string[] }`. `checks_
 
   Case and surrounding ASCII whitespace are ignored, and a space reads as `_`. A missing action, any other action, or a non-text one blocks, so `{}` blocks.
 
-  The other check also runs when its own fields are present, so no claim in the intent is ignored:
+  The other check also runs when its own fields are present, so no claim for either check is ignored:
   - classification when the intent has `worker_type` or `worker_facts`;
   - nexus when it has `sales_data`, `claimed_collects_tax` or `tax_decision` (not `state`, which a hire intent may carry for the worker).
 

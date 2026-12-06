@@ -666,6 +666,33 @@ class TaxPreFlight:
         """
         return safe_text("".join((type.__dict__["__name__"].__get__(kind),)))
 
+    @staticmethod
+    def _plain_scalar(value: Any, kind: type) -> Any:
+        """An int, float, str or Decimal, or a subclass of one, as its plain
+        value: the base type's own conversion, so no override of the
+        subclass runs."""
+        if issubclass(kind, int):
+            return int.__int__(value)
+        if issubclass(kind, float):
+            return float.__float__(value)
+        if issubclass(kind, str):
+            return str.__str__(value)
+        return Decimal(value)
+
+    @classmethod
+    def _copy_dict(cls, value: Dict[Any, Any], depth: int, budget: list[int]) -> Dict[str, Any]:
+        """A plain copy of a dict, read from its stored entries: every key
+        text, and no two keys the same text."""
+        plain: Dict[str, Any] = {}
+        for key, item in dict.items(value):
+            if not issubclass(type(key), str):
+                raise ValueError(f"a key is not text ({cls._type_name(type(key))})")
+            key = str.__str__(key)
+            if key in plain:
+                raise ValueError("two of its keys are the same text")
+            plain[key] = cls._copy_plain(item, depth + 1, budget)
+        return plain
+
     @classmethod
     def _copy_plain(cls, value: Any, depth: int, budget: list[int]) -> Any:
         """A plain copy of one value, for _snapshot()."""
@@ -675,29 +702,14 @@ class TaxPreFlight:
         kind = type(value)
         if kind is bool or value is None:
             return value
-        # The base type's own conversion, so no override of the subclass runs.
-        if issubclass(kind, int):
-            return int.__int__(value)
-        if issubclass(kind, float):
-            return float.__float__(value)
-        if issubclass(kind, str):
-            return str.__str__(value)
-        if issubclass(kind, Decimal):
-            return Decimal(value)
+        if issubclass(kind, (int, float, str, Decimal)):
+            return cls._plain_scalar(value, kind)
         if not issubclass(kind, (dict, list, tuple)):
             raise ValueError(f"a value is of type {cls._type_name(kind)}, which the audit does not read")
         if depth >= MAX_DEPTH:
             raise ValueError(f"it is nested more than {MAX_DEPTH} levels deep, or is cyclic")
         if issubclass(kind, dict):
-            plain: Dict[Any, Any] = {}
-            for key, item in dict.items(value):
-                if not issubclass(type(key), str):
-                    raise ValueError(f"a key is not text ({cls._type_name(type(key))})")
-                key = str.__str__(key)
-                if key in plain:
-                    raise ValueError("two of its keys are the same text")
-                plain[key] = cls._copy_plain(item, depth + 1, budget)
-            return plain
+            return cls._copy_dict(value, depth, budget)
         items = list.__iter__(value) if issubclass(kind, list) else tuple.__iter__(value)
         copied = [cls._copy_plain(item, depth + 1, budget) for item in items]
         return copied if issubclass(kind, list) else tuple(copied)

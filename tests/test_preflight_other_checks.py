@@ -821,7 +821,8 @@ class TestScalarSubclassesAreReadAsStored:
         })
         assert [type(snapshot[key]) for key in "abcdef"] == [str, int, float, Decimal, bool, type(None)]
         assert snapshot == {"a": "x", "b": 5, "c": 1.5, "d": Decimal("2.5"), "e": True, "f": None, "g": ["y"], "h": (7,)}
-        assert type(snapshot["g"][0]) is str and type(snapshot["h"][0]) is int
+        assert type(snapshot["g"][0]) is str
+        assert type(snapshot["h"][0]) is int
 
 
 class _Shadow:
@@ -1067,10 +1068,11 @@ class TestSafeText:
 
     def test_numbers_and_guard_messages_do_not_raise(self):
         assert parse_decimal_field(_HostileObject(), "amount") == (None, "amount must be a numeric value.")
+        guard, hostile = CapitalGainsGuard(), _HostileObject()
         with pytest.raises(ValueError, match="<value that cannot be shown>"):
-            CapitalGainsGuard().determine_term(_HostileObject(), "2025-01-15", "equity")
+            guard.determine_term(hostile, "2025-01-15", "equity")
         with pytest.raises(ValueError, match="<value that cannot be shown>"):
-            CapitalGainsGuard().determine_term("2023-01-01", "2025-01-15", _HostileObject())
+            guard.determine_term("2023-01-01", "2025-01-15", hostile)
         result = TDSGuard().calculate_deduction(_HostileObject(), "50000", "60000", claimed_deduction="5000")
         assert result["verified"] is False
         assert "<value that cannot be shown>" in result["error"]

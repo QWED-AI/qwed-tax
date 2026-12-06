@@ -27,7 +27,7 @@ All notable changes to this project will be documented in this file.
 - **`tax_decision`.** `"no_tax"` still reads as `claimed_collects_tax: false`. When present, it is now read and checked even next to `claimed_collects_tax`. Any other value, or `"no_tax"` with `claimed_collects_tax: true`, blocks. Before, it was ignored whenever `claimed_collects_tax` was given.
 
 ### Tests
-- npm: 353 passed (0.3.0: 31).
+- npm: 357 passed (0.3.0: 31).
 
 ## [0.3.0] - 2026-12-05
 

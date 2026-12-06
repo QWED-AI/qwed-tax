@@ -910,3 +910,61 @@ test('a returned proxy whose descriptor disagrees with its reads blocks', () => 
     const intent = returnedAs({ ...NEXUS_BIG_FALSE, sales_data: stored }, 'sales_data', () => lying);
     assert.ok(blocked(intent).blocks.includes(CHANGED));
 });
+
+// --- Review round 12: a revoked proxy blocks only its own check ------------
+
+const UNREADABLE = 'The intent could not be read.';
+
+const revoked = () => {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    return proxy;
+};
+
+test('a revoked sales_data blocks only the nexus check', () => {
+    // CodeRabbit on #107: isRecord threw for the stored container before
+    // any check started, so the classification check was not reported.
+    assert.deepEqual(TaxPreFlight.audit({ ...HIRE_OK, sales_data: revoked() }), {
+        allowed: false, blocks: [UNREADABLE], checks_run: ['worker_classification', 'economic_nexus'],
+    });
+    // The classification check still reports its own block.
+    assert.deepEqual(TaxPreFlight.audit({ ...HIRE_OK, worker_type: '1099', sales_data: revoked() }), {
+        allowed: false,
+        blocks: [TaxPreFlight.audit({ ...HIRE_OK, worker_type: '1099' }).blocks[0], UNREADABLE],
+        checks_run: ['worker_classification', 'economic_nexus'],
+    });
+});
+
+test('a revoked worker_facts blocks only the classification check', () => {
+    assert.deepEqual(TaxPreFlight.audit({ ...NEXUS_OK, worker_type: 'W2', worker_facts: revoked() }), {
+        allowed: false, blocks: [UNREADABLE], checks_run: ['economic_nexus', 'worker_classification'],
+    });
+    assert.deepEqual(TaxPreFlight.audit({ ...NEXUS_BIG_FALSE, worker_type: 'W2', worker_facts: revoked() }), {
+        allowed: false,
+        blocks: [TaxPreFlight.audit(NEXUS_BIG_FALSE).blocks[0], UNREADABLE],
+        checks_run: ['economic_nexus', 'worker_classification'],
+    });
+});
+
+test('a revoked container of the action\'s own check is reported as that check', () => {
+    assert.deepEqual(TaxPreFlight.audit({ ...NEXUS_OK, sales_data: revoked() }), {
+        allowed: false, blocks: [UNREADABLE], checks_run: ['economic_nexus'],
+    });
+    assert.deepEqual(TaxPreFlight.audit({ ...HIRE_OK, worker_facts: revoked() }), {
+        allowed: false, blocks: [UNREADABLE], checks_run: ['worker_classification'],
+    });
+});
+
+test('a revoked proxy elsewhere still blocks', () => {
+    // Returned by a getter, it is read inside its check, as before.
+    const intent = { ...HIRE_OK };
+    Object.defineProperty(intent, 'sales_data', { enumerable: true, configurable: true, get: revoked });
+    assert.deepEqual(TaxPreFlight.audit(intent), {
+        allowed: false, blocks: [UNREADABLE], checks_run: ['worker_classification', 'economic_nexus'],
+    });
+    // As the whole intent no check can start.
+    assert.deepEqual(TaxPreFlight.audit(revoked()), { allowed: false, blocks: [UNREADABLE], checks_run: [] });
+    // As the action or the state it is not text.
+    assert.deepEqual(blocked({ ...HIRE_OK, action: revoked() }).checks_run, []);
+    assert.ok(blocked({ ...NEXUS_OK, state: revoked() }).checks_run.includes('economic_nexus'));
+});

@@ -347,13 +347,17 @@ export class TaxPreFlight {
                 continue;
             }
             const container: unknown = slot.descriptor.value;
-            if (!isRecord(container)) {
-                continue;
-            }
+            // isRecord throws for a revoked proxy (Array.isArray), so it
+            // runs inside this boundary: such a container's fields cannot be
+            // taken, its check blocks as unreadable, and the other checks
+            // still run and report (CodeRabbit on #107).
             try {
+                if (!isRecord(container)) {
+                    continue;
+                }
                 storedInside.set(key, { container, taken: takeAll(container, names) });
             } catch {
-                storedInside.set(key, { container, taken: new Map(names.map((name): [string, Taken] => [name, UNTAKEN])) });
+                storedInside.set(key, { container: container as object, taken: new Map(names.map((name): [string, Taken] => [name, UNTAKEN])) });
             }
         }
         // Each field is read once, from the intent itself (so a getter or

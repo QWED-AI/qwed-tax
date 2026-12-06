@@ -14,7 +14,7 @@ from .guards.indirect_tax_guard import InputCreditGuard
 from .guards.tds_guard import TDSGuard
 from .guards.classification_guard import ClassificationGuard
 from .guards.nexus_guard import NexusGuard
-from .numeric import decimal_evidence
+from .numeric import decimal_evidence, safe_text
 from .jurisdictions.us.payroll_guard import PayrollGuard
 from .jurisdictions.india.guards.crypto_guard import CryptoTaxGuard
 from .jurisdictions.india.guards.investment_guard import InvestmentGuard
@@ -628,11 +628,11 @@ class TaxPreFlight:
         subclass cannot show the claim selection, the field gates and the
         handlers different values (its own strip(), upper(), __eq__ or
         __str__), a key cannot hide from a lookup through its own __hash__,
-        and a change to the caller's objects during the audit is not seen.
-        The copy runs none of the caller's code, so nothing on the same
-        thread can change the intent while it is copied; a caller that
-        shares the intent with other threads must not change it during the
-        audit.
+        and a change to the caller's objects after the copy is taken is not
+        seen. The copy runs none of the caller's code, a refused type's name
+        included (_type_name), so nothing on the same thread can change the
+        intent while it is copied; a caller that shares the intent with
+        other threads must not change it during the audit.
 
         The intent is refused when a value is of any other type (an object
         the checks would read through its own methods, which could give
@@ -650,7 +650,18 @@ class TaxPreFlight:
         except ValueError:
             raise
         except Exception as exc:
-            raise ValueError(f"it raised {type(exc).__name__} while it was copied") from exc
+            raise ValueError(f"it raised {cls._type_name(type(exc))} while it was copied") from exc
+
+    @staticmethod
+    def _type_name(kind: type) -> str:
+        """kind's stored name, for a refusal: at most 100 characters.
+
+        Read through type's own descriptor, so a metaclass that defines
+        __name__ runs no code here and cannot raise out of the audit, and
+        a name stored as a str subclass is shown as its plain text (cubic
+        on #109).
+        """
+        return safe_text(type.__dict__["__name__"].__get__(kind))
 
     @classmethod
     def _copy_plain(cls, value: Any, depth: int, budget: list[int]) -> Any:
@@ -671,14 +682,14 @@ class TaxPreFlight:
         if issubclass(kind, Decimal):
             return Decimal(value)
         if not issubclass(kind, (dict, list, tuple)):
-            raise ValueError(f"a value is of type {kind.__name__}, which the audit does not read")
+            raise ValueError(f"a value is of type {cls._type_name(kind)}, which the audit does not read")
         if depth >= MAX_DEPTH:
             raise ValueError(f"it is nested more than {MAX_DEPTH} levels deep, or is cyclic")
         if issubclass(kind, dict):
             plain: Dict[Any, Any] = {}
             for key, item in dict.items(value):
                 if not issubclass(type(key), str):
-                    raise ValueError(f"a key is not text ({type(key).__name__})")
+                    raise ValueError(f"a key is not text ({cls._type_name(type(key))})")
                 key = str.__str__(key)
                 if key in plain:
                     raise ValueError("two of its keys are the same text")

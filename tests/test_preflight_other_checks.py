@@ -1074,3 +1074,138 @@ class TestSafeText:
         result = TDSGuard().calculate_deduction(_HostileObject(), "50000", "60000", claimed_deduction="5000")
         assert result["verified"] is False
         assert "<value that cannot be shown>" in result["error"]
+
+
+# --- Review round 5: a refused type's name runs no caller code -------------
+
+_NAME_CALLS: list = []
+
+
+def _named(name, effect):
+    """A class named `name` whose metaclass defines __name__ as effect()."""
+
+    class Meta(type):
+        @property
+        def __name__(cls):
+            _NAME_CALLS.append(name)
+            return effect()
+
+    return Meta(name, (), {})
+
+
+def _exits():
+    raise SystemExit("from __name__")
+
+
+def _interrupts():
+    raise KeyboardInterrupt
+
+
+def _generator_exit():
+    raise GeneratorExit
+
+
+def _runtime_error():
+    raise RuntimeError("from __name__")
+
+
+def _lies():
+    return "str"
+
+
+NAME_EFFECTS = [
+    ("system_exit", _exits), ("keyboard_interrupt", _interrupts), ("generator_exit", _generator_exit),
+    ("runtime_error", _runtime_error), ("lies", _lies),
+]
+
+
+def _value_at(where, value):
+    if where == "top":
+        return {**BASES["worker_classification"], "worker_type": value}
+    if where == "nested":
+        return {**BASES["worker_classification"], "worker_facts": {**EMPLOYEE_FACTS, "provides_tools": value}}
+    if where == "hosted":
+        return {**BASES["invoice_tds"], **_fields("expense_itc"), "expense_category": value}
+    return {**BASES["invoice_tds"], "memo": ["x", value]}
+
+
+def _key_at(where, key):
+    if where == "top":
+        return {**BASES["worker_classification"], key: "x"}
+    return {**BASES["worker_classification"], "worker_facts": {**EMPLOYEE_FACTS, key: True}}
+
+
+def _both_refuse(intent, expected):
+    assert TaxPreFlight().audit_transaction(intent)["blocks"] == expected
+    result = TaxPreFlight().audit_transaction_diagnostic(intent)
+    assert result.status is not TaxDiagnosticStatus.VERIFIED
+    assert TaxPreFlight.report_view(result)["blocks"] == expected
+
+
+class _LoudName(str):
+    """A name whose own text methods exit the interpreter."""
+
+    def __str__(self):
+        raise SystemExit("str")
+
+    def __format__(self, spec):
+        raise SystemExit("format")
+
+    def __repr__(self):
+        raise SystemExit("repr")
+
+
+class _HidesBase(type):
+    """A metaclass whose mro() leaves out the class's real base."""
+
+    def mro(cls):
+        return [cls, object]
+
+
+class TestTypeNamesRunNoCallerCode:
+    """cubic on #109: the refusal read a refused type's name through its
+    metaclass, so a metaclass that defines __name__ could run code there or
+    raise SystemExit out of the audit; 0.3.0 blocked such intents. The name
+    is now read from the type itself."""
+
+    @pytest.mark.parametrize("effect_name, effect", NAME_EFFECTS, ids=[name for name, _ in NAME_EFFECTS])
+    @pytest.mark.parametrize("where", ["top", "nested", "hosted", "list"])
+    def test_a_value_is_refused_without_running_its_metaclass(self, where, effect_name, effect):
+        _NAME_CALLS.clear()
+        value = _named("Odd", effect)()
+        _both_refuse(_value_at(where, value), _refusal("a value is of type Odd, which the audit does not read"))
+        assert _NAME_CALLS == []
+
+    @pytest.mark.parametrize("effect_name, effect", NAME_EFFECTS, ids=[name for name, _ in NAME_EFFECTS])
+    @pytest.mark.parametrize("where", ["top", "worker_facts"])
+    def test_a_key_is_refused_without_running_its_metaclass(self, where, effect_name, effect):
+        _NAME_CALLS.clear()
+        key = _named("OddKey", effect)()
+        _both_refuse(_key_at(where, key), _refusal("a key is not text (OddKey)"))
+        assert _NAME_CALLS == []
+
+    def test_a_name_stored_as_a_str_subclass_is_shown_as_its_text(self):
+        kind = type("Plain", (), {})
+        kind.__name__ = _LoudName("Shown")
+        _both_refuse(_value_at("top", kind()), _refusal("a value is of type Shown, which the audit does not read"))
+        _both_refuse(_key_at("top", kind()), _refusal("a key is not text (Shown)"))
+
+    @pytest.mark.parametrize("length", [0, 1, 99, 100, 101, 10_000])
+    def test_a_long_name_is_cut_at_100_characters(self, length):
+        name = "N" * length
+        shown = name if length <= 100 else name[:100] + "..."
+        value = type(name, (), {})()
+        _both_refuse(_value_at("top", value), _refusal(f"a value is of type {shown}, which the audit does not read"))
+
+    def test_a_str_subclass_whose_mro_leaves_out_str_is_refused(self):
+        # Its mro() hides str, so it is not read as text: it is refused,
+        # even holding exactly the accepted round.
+        hidden = _HidesBase("Hidden", (str,), {})("convertible_note")
+        intent = {**BASES["startup_valuation"], "investment_round": hidden}
+        _both_refuse(intent, _refusal("a value is of type Hidden, which the audit does not read"))
+
+    def test_an_intent_whose_mro_leaves_out_dict_is_refused(self):
+        hidden = _HidesBase("HiddenDict", (dict,), {})(BASES["worker_classification"])
+        report = TaxPreFlight().audit_transaction(hidden)
+        assert report["allowed"] is False
+        assert report["blocks"] == ["TaxPreFlight requires a non-empty intent payload with an explicit action."]

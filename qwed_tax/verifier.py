@@ -657,11 +657,14 @@ class TaxPreFlight:
         """kind's stored name, for a refusal: at most 100 characters.
 
         Read through type's own descriptor, so a metaclass that defines
-        __name__ runs no code here and cannot raise out of the audit, and
-        a name stored as a str subclass is shown as its plain text (cubic
-        on #109).
+        __name__ runs no code here and cannot raise out of the audit (cubic
+        on #109). A stored name is always text to the interpreter, but it
+        can be a str subclass whose metaclass leaves str out of its mro(),
+        which issubclass() then misses; "".join() copies its characters
+        into a plain str without calling any of its methods (Devin on
+        #109).
         """
-        return safe_text(type.__dict__["__name__"].__get__(kind))
+        return safe_text("".join((type.__dict__["__name__"].__get__(kind),)))
 
     @classmethod
     def _copy_plain(cls, value: Any, depth: int, budget: list[int]) -> Any:

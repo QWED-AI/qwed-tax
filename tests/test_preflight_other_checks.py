@@ -1209,3 +1209,75 @@ class TestTypeNamesRunNoCallerCode:
         report = TaxPreFlight().audit_transaction(hidden)
         assert report["allowed"] is False
         assert report["blocks"] == ["TaxPreFlight requires a non-empty intent payload with an explicit action."]
+
+
+# --- Review round 6: a stored name whose class hides str -------------------
+
+_TEXT_METHODS = [
+    "__str__", "__repr__", "__format__", "__len__", "__iter__", "__getitem__", "__hash__",
+    "__eq__", "__add__", "__mod__", "__contains__", "__bool__",
+]
+
+
+def _hidden_name(text, effect):
+    """A str subclass holding `text` whose mro() leaves out str and whose
+    text methods record the call and then run effect()."""
+
+    def method(label):
+        def run(self, *args, **kwargs):
+            _NAME_CALLS.append(label)
+            return effect()
+        return run
+
+    kind = _HidesBase("HiddenName", (str,), {label: method(label) for label in _TEXT_METHODS})
+    return kind(text)
+
+
+def _kind_named(name):
+    kind = type("Plain", (), {})
+    kind.__name__ = name
+    return kind
+
+
+class TestHiddenTextNamesRunNoCallerCode:
+    """Devin on #109: a name stored as a str subclass whose metaclass leaves
+    str out of its mro() was not seen as text, so safe_text() called its own
+    __str__, and a SystemExit from it escaped both audit APIs. The name's
+    characters are now copied into a plain str without calling its methods."""
+
+    @pytest.mark.parametrize("effect_name, effect", NAME_EFFECTS, ids=[name for name, _ in NAME_EFFECTS])
+    @pytest.mark.parametrize("where", ["top", "nested", "hosted", "list"])
+    def test_a_value_is_refused_without_running_its_name_methods(self, where, effect_name, effect):
+        _NAME_CALLS.clear()
+        value = _kind_named(_hidden_name("Shown", effect))()
+        _both_refuse(_value_at(where, value), _refusal("a value is of type Shown, which the audit does not read"))
+        assert _NAME_CALLS == []
+
+    @pytest.mark.parametrize("effect_name, effect", NAME_EFFECTS, ids=[name for name, _ in NAME_EFFECTS])
+    @pytest.mark.parametrize("where", ["top", "worker_facts"])
+    def test_a_key_is_refused_without_running_its_name_methods(self, where, effect_name, effect):
+        _NAME_CALLS.clear()
+        key = _kind_named(_hidden_name("ShownKey", effect))()
+        _both_refuse(_key_at(where, key), _refusal("a key is not text (ShownKey)"))
+        assert _NAME_CALLS == []
+
+    @pytest.mark.parametrize("length", [0, 1, 99, 100, 101, 10_000])
+    def test_a_long_hidden_name_is_cut_at_100_characters(self, length):
+        _NAME_CALLS.clear()
+        name = "N" * length
+        shown = name if length <= 100 else name[:100] + "..."
+        value = _kind_named(_hidden_name(name, _exits))()
+        _both_refuse(_value_at("top", value), _refusal(f"a value is of type {shown}, which the audit does not read"))
+        assert _NAME_CALLS == []
+
+    def test_a_name_that_only_claims_str_cannot_be_stored(self):
+        # What the copy relies on: the interpreter stores only real text as
+        # a type's name, so an object that claims str through __class__ is
+        # refused when it is set, before any audit reads it.
+        class ClaimsText:
+            __class__ = property(lambda self: str)
+
+        kind = type("Plain", (), {})
+        with pytest.raises(TypeError):
+            kind.__name__ = ClaimsText()
+        assert type.__dict__["__name__"].__get__(kind) == "Plain"

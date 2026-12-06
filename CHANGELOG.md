@@ -37,7 +37,7 @@ All notable changes to this project will be documented in this file.
 - **`checks_not_run`.** When the audit stops before any check starts (missing fields, an unsupported round, no handler, or none of the action's checks), `checks_not_run` lists the action's checks and every claimed check of another action.
 - **One snapshot.** The audit reads one plain copy of the intent. Dicts, lists and tuples, nested ones included, are rebuilt from their stored entries, and text keys (a `str` subclass included) become plain text. A `str`, `int`, `float` or `Decimal` subclass becomes its plain value, as `proof_ref` hashing reads it; `bool` and `None` stay as they are. Claim selection, the field gates and the handlers see the same values, whatever a subclass's own methods do, and a change the caller makes to its objects after the copy is taken is not seen.
   - The intent is refused when it holds a value of any other type (bytes, a `date`, a `numpy.int64`, an object), has a key that is not text, is nested more than 100 levels deep (a cyclic value included), holds more than 100,000 values, or has two keys of the same text in one dict. The bounds are the ones `proof_ref` hashing already uses. Such an object was read through its own methods, so it could raise, only claim `str` through `__class__`, or give two checks two different amounts. Convert such values to text or numbers first.
-  - The copy runs none of the caller's code, so nothing on the same thread can change the intent while it is taken. A refused type's name is read from the type itself, so a metaclass that defines `__name__` runs no code either. Do not change an intent from another thread while it is audited.
+  - The copy runs none of the caller's code, so nothing on the same thread can change the intent while it is taken. A refused type's name is read from the type itself and copied into plain text, so neither a metaclass that defines `__name__` nor a name whose class leaves `str` out of its `mro()` runs any code. Do not change an intent from another thread while it is audited.
   - A `str` subclass is read as its stored text everywhere, as the guards have read text since #103. So an `investment_round` given as a `str` subclass holding exactly `"convertible_note"` is that round; 0.3.0 refused any `str` subclass there.
 - **Advisories.** A blocked result carries no advisory, as 0.3.0 intends. With several checks in one run, `invoice_tds` could pass and give the deduction to make while another check blocked.
 - **Composite results.** `report_view` admits the action's checks followed by the other checks the intent claimed, in a fixed order. It still refuses a composite with none of the action's checks, with a check repeated, or with checks in another order.
@@ -46,7 +46,7 @@ All notable changes to this project will be documented in this file.
 - **TypeScript SDK.** `@qwed-ai/tax` 0.3.0 does not read `action`. It runs classification when `worker_facts` is truthy and nexus when the intent has a `sales_data` key, whatever the action. So a `worker_type` without `worker_facts`, or a `claimed_collects_tax` or `tax_decision` without `sales_data`, is not checked, and a `tax_decision` other than `"no_tax"` is ignored. #107 fixes these, together with the npm fail-closed fixes (#71).
 
 ### Tests
-- Python: 6719 passed (0.3.0: 3949).
+- Python: 6756 passed (0.3.0: 3949).
 
 ## [0.3.0] - 2026-12-05
 

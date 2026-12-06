@@ -20,7 +20,7 @@
     },
     "scripts": {
         "build": "tsc",
-        "test": "npm run build && node --test test/index.test.js",
+        "test": "npm run build && node --test test/index.test.js test/fail-closed.test.js",
         "prepack": "node -e \"for (const f of ['LICENSE', 'NOTICE']) require('fs').copyFileSync('../' + f, f)\"",
         "postpack": "node -e \"for (const f of ['LICENSE', 'NOTICE']) require('fs').rmSync(f, { force: true })\""
     },

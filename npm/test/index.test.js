@@ -3,6 +3,7 @@ const { test } = require('node:test');
 const { TaxPreFlight } = require('../dist/index.js');
 
 const overThresholdIntent = (claim) => ({
+    action: 'economic_nexus',
     state: 'NY',
     sales_data: { amount: 600000, transactions: 0 },
     ...(claim === undefined ? {} : { claimed_collects_tax: claim }),
@@ -24,6 +25,7 @@ test('allows an over-threshold sale with a structured tax-collection claim', () 
 
 test('keeps the legacy no-tax claim working for over-threshold sales', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         ...overThresholdIntent(),
         tax_decision: 'no_tax',
     });
@@ -48,6 +50,7 @@ test('blocks an over-threshold sale with a non-boolean tax claim', () => {
 
 test('does not let the legacy fallback mask an invalid structured claim', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         ...overThresholdIntent('false'),
         tax_decision: 'no_tax',
     });
@@ -58,6 +61,7 @@ test('does not let the legacy fallback mask an invalid structured claim', () => 
 
 test('allows a below-threshold sale with a structured no-tax claim', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         ...overThresholdIntent(false),
         sales_data: { amount: 100, transactions: 0 },
     });
@@ -68,6 +72,7 @@ test('allows a below-threshold sale with a structured no-tax claim', () => {
 
 test('does not treat a zero transaction threshold as crossed', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 'CA',
         sales_data: { amount: 100, transactions: 0 },
         claimed_collects_tax: false,
@@ -79,6 +84,7 @@ test('does not treat a zero transaction threshold as crossed', () => {
 
 test('blocks an unknown state instead of treating it as verified', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 'WA',
         sales_data: { amount: 100, transactions: 0 },
         claimed_collects_tax: false,
@@ -90,6 +96,7 @@ test('blocks an unknown state instead of treating it as verified', () => {
 
 test('blocks a NaN sales amount instead of reading it as below-threshold', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 'CA',
         sales_data: { amount: NaN, transactions: 0 },
         claimed_collects_tax: false,
@@ -101,6 +108,7 @@ test('blocks a NaN sales amount instead of reading it as below-threshold', () =>
 
 test('blocks NaN transactions on a transaction-threshold state', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 'NY',
         sales_data: { amount: 100, transactions: NaN },
         claimed_collects_tax: false,
@@ -112,6 +120,7 @@ test('blocks NaN transactions on a transaction-threshold state', () => {
 
 test('blocks an infinite sales amount', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 'CA',
         sales_data: { amount: Infinity, transactions: 0 },
         claimed_collects_tax: true,
@@ -123,6 +132,7 @@ test('blocks an infinite sales amount', () => {
 
 test('blocks a non-numeric sales amount', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 'CA',
         sales_data: { amount: '100000', transactions: 0 },
         claimed_collects_tax: false,
@@ -134,6 +144,7 @@ test('blocks a non-numeric sales amount', () => {
 
 test('blocks a negative sales amount instead of reading it as below-threshold', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 'CA',
         sales_data: { amount: -5000, transactions: 0 },
         claimed_collects_tax: false,
@@ -145,6 +156,7 @@ test('blocks a negative sales amount instead of reading it as below-threshold', 
 
 test('blocks negative transactions', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 'NY',
         sales_data: { amount: 100, transactions: -3 },
         claimed_collects_tax: false,
@@ -159,6 +171,7 @@ test('blocks negative transactions', () => {
 for (const transactions of [99.5, 2.5, 100.5, 0.1, Number.EPSILON]) {
     test(`blocks a fractional transaction count (${transactions})`, () => {
         const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
             state: 'NY',
             sales_data: { amount: 100, transactions },
             claimed_collects_tax: false,
@@ -171,11 +184,13 @@ for (const transactions of [99.5, 2.5, 100.5, 0.1, Number.EPSILON]) {
 
 test('accepts an integral transaction count written as a float', () => {
     const below = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 'NY',
         sales_data: { amount: 100, transactions: 99.0 },
         claimed_collects_tax: false,
     });
     const above = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 'NY',
         sales_data: { amount: 100, transactions: 100.0 },
         claimed_collects_tax: true,
@@ -187,6 +202,7 @@ test('accepts an integral transaction count written as a float', () => {
 
 test('blocks a non-string state instead of crashing', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 42,
         sales_data: { amount: 100, transactions: 0 },
         claimed_collects_tax: false,
@@ -198,6 +214,7 @@ test('blocks a non-string state instead of crashing', () => {
 
 test('does not let an empty-string state skip nexus validation', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: '',
         sales_data: { amount: 600000, transactions: 0 },
         claimed_collects_tax: false,
@@ -209,6 +226,7 @@ test('does not let an empty-string state skip nexus validation', () => {
 
 test('does not let a null state skip nexus validation', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: null,
         sales_data: { amount: 600000, transactions: 0 },
         claimed_collects_tax: false,
@@ -221,6 +239,7 @@ test('does not let a null state skip nexus validation', () => {
 // Falsy-but-present sales_data must fail closed, not skip validation.
 test('blocks null sales_data instead of skipping nexus validation', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 'NY',
         sales_data: null,
         claimed_collects_tax: false,
@@ -232,6 +251,7 @@ test('blocks null sales_data instead of skipping nexus validation', () => {
 
 test('blocks false sales_data instead of skipping nexus validation', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 'NY',
         sales_data: false,
         claimed_collects_tax: false,
@@ -243,6 +263,7 @@ test('blocks false sales_data instead of skipping nexus validation', () => {
 
 test('blocks zero sales_data instead of skipping nexus validation', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 'NY',
         sales_data: 0,
         claimed_collects_tax: false,
@@ -254,6 +275,7 @@ test('blocks zero sales_data instead of skipping nexus validation', () => {
 
 test('blocks empty-string sales_data instead of skipping nexus validation', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 'NY',
         sales_data: '',
         claimed_collects_tax: false,
@@ -265,6 +287,7 @@ test('blocks empty-string sales_data instead of skipping nexus validation', () =
 
 test('blocks array sales_data instead of skipping nexus validation', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 'NY',
         sales_data: [{ amount: 600000, transactions: 0 }],
         claimed_collects_tax: false,
@@ -276,6 +299,7 @@ test('blocks array sales_data instead of skipping nexus validation', () => {
 
 test('blocks explicit undefined sales_data instead of skipping nexus validation', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 'NY',
         sales_data: undefined,
         tax_decision: 'no_tax',
@@ -285,12 +309,16 @@ test('blocks explicit undefined sales_data instead of skipping nexus validation'
     assert.match(result.blocks[0], /sales_data must be an object/);
 });
 
-test('skips nexus when sales_data is not provided', () => {
+// #71: a nexus intent without sales_data used to skip the check and be
+// allowed with nothing verified.
+test('blocks a nexus intent that has no sales_data', () => {
     const result = TaxPreFlight.audit({
+        action: 'economic_nexus',
         state: 'NY',
         claimed_collects_tax: false,
     });
 
-    assert.equal(result.allowed, true);
-    assert.deepEqual(result.blocks, []);
+    assert.equal(result.allowed, false);
+    assert.match(result.blocks[0], /sales_data must be an object/);
+    assert.deepEqual(result.checks_run, ['economic_nexus']);
 });

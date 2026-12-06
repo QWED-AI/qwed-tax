@@ -2,6 +2,33 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Security
+- **npm `TaxPreFlight.audit` fails closed (#71).** Up to 0.3.0 it allowed:
+  - `{}`, a string intent, an intent with only unrelated fields, and an unsupported `action` such as `"pay_invoice"`;
+  - a worker claim with no facts, facts with no claim, and a missing or falsy claim;
+  - worker facts given as strings, and mixed facts, which read as a contractor;
+  - a nexus intent without `sales_data`, and a NY intent without its transaction count, which read as 0.
+
+  `audit(null)` threw `TypeError`. All of these now block.
+- **npm `NexusGuard.checkNexus`.** It upper-cases only ASCII state codes. The fl ligature (U+FB02) was verified as Florida; the Python guard has refused it since 0.3.0.
+
+### Behaviour change (npm)
+- **Actions.** `audit` requires `action`, as the Python SDK does. `"hire"` or `"economic_nexus"` chooses the first check, and the Python SDK's aliases are accepted. The other check also runs when its own fields are present, so no claim in the intent is ignored: classification for `worker_type` or `worker_facts`, nexus for `sales_data`, `claimed_collects_tax` or `tax_decision` (not `state`, which a hire intent may carry). The Python SDK runs only the action's check, so the TypeScript SDK is stricter here. A missing or other action blocks: a nexus intent that used to work without `action` must now pass `action: "economic_nexus"`. A field that cannot be read (a throwing getter or proxy) blocks instead of throwing. The other check, when found, still runs and reports its own block. Which other check runs is decided from the fields the intent stores before any of them is read, the action included. A field whose stored state cannot be taken (a proxy trap) blocks the intent as unreadable, and if it belongs to the other check, that check runs too. When a field is read, its descriptor must still be the one taken before the audit (its value or accessors and its flags) and the value read must agree with it, the fields inside a `worker_facts` or `sales_data` returned by a getter, or returned by a proxy as another object, included; a field added, removed or rewritten by the end of the audit blocks too: `The intent changed while it was audited.` A `Proxy` whose descriptor trap changes the intent while it runs is outside this guarantee.
+- **`checks_run`.** `audit` returns `checks_run`: the checks that started, the action's first, including one whose field cannot be read. It names checks only; `allowed` and `blocks` give the outcome. It is empty when the intent is refused before a check is chosen: not an object, no supported action, or an action that cannot be read.
+- **Classification, as in Python.**
+  - The three facts must be booleans.
+  - Mixed facts are ambiguous and block.
+  - The claim accepts the Python vocabulary (`W2` / `W-2` / `EMPLOYEE` or `1099` / `1099-NEC` / `CONTRACTOR` / `INDEPENDENT CONTRACTOR`; case ignored, spaces, hyphens and underscores dropped, at most 256 characters), and anything else blocks.
+- **`verifyWorkerStatus`.** `ClassificationGuard.verifyWorkerStatus` returns `WorkerType | null`: `null` for ambiguous facts or a non-boolean argument, where it returned `CONTRACTOR`.
+- **`canonicalWorkerType`.** New export: `canonicalWorkerType(claim)` returns the claim's `WorkerType` or `null`.
+- **Transaction count.** `audit` requires `sales_data.transactions`. The `transactions` argument of `NexusGuard.checkNexus` may be left out only for a state without a count threshold; it defaulted to 0.
+- **`tax_decision`.** `"no_tax"` still reads as `claimed_collects_tax: false`. When present, it is now read and checked even next to `claimed_collects_tax`. Any other value, or `"no_tax"` with `claimed_collects_tax: true`, blocks. Before, it was ignored whenever `claimed_collects_tax` was given.
+
+### Tests
+- npm: 357 passed (0.3.0: 31).
+
 ## [0.3.0] - 2026-12-05
 
 Minor release with behaviour changes. It changes what `VERIFIED` and `allowed` mean. The guards that used to verify a value they computed themselves now compare it with a caller's claim, and a VERIFIED result's `proof_ref` must resolve. A guard that takes no claim, such as `RelatedPartyGuard` for loan compliance, is VERIFIED when its own checks pass. `TaxPreFlight` allows an intent only when every check it ran is VERIFIED. Read "Upgrading from 0.2.x" before upgrading. Each fix was reported in a public issue and reviewed in a public pull request; there is no separate security advisory for this release.

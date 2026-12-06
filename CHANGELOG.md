@@ -2,7 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-06
+
+Minor release with behaviour changes. It closes a false VERIFIED result in `PayrollGuard.verify_fica_tax` ([GHSA-x4rh-4vcm-mgj7](https://github.com/QWED-AI/qwed-tax/security/advisories/GHSA-x4rh-4vcm-mgj7)), makes `TaxPreFlight` run every check whose claim fields an intent carries, whatever the action (#108), and makes the npm `TaxPreFlight.audit` fail closed (#71). Intents that were allowed on 0.3.0 can block on 0.4.0, so read "Upgrading from 0.3.0" first. The FICA fix has a GitHub security advisory; the other fixes were reported in public issues and reviewed in public pull requests.
+
+### Upgrading from 0.3.0
+- **`verify_fica_tax` inputs (GHSA-x4rh-4vcm-mgj7).** Pass `gross_ytd` as the year-to-date gross with this period included, so it is at least `current_gross`, and keep all three amounts non-negative. Other inputs return `verified=False`.
+- **`TaxPreFlight` claims (#108).** Every check whose claim fields the intent carries now runs and must pass, whatever the action. Remove the fields of a check you do not mean to run, or make them verify. A field set to `None` or `""` does not select a check. The README lists the claim fields.
+- **`TaxPreFlight` intent values.** Values must be text, numbers (`int`, `float`, `Decimal`), `True` / `False`, `None`, lists, tuples or dicts, and keys must be text. Convert bytes, dates, `numpy` numbers and other objects first: such an intent is refused. So is one nested more than 100 levels deep, holding more than 100,000 values, or with two keys of the same text in one dict.
+- **`tax_decision`.** When present, it must be exactly `"no_tax"`, and must not contradict `claimed_collects_tax: True`.
+- **npm `TaxPreFlight.audit` (#71).**
+  - Pass `action`: `"hire"` or `"economic_nexus"`, or one of the Python SDK's aliases. A nexus intent that worked without it now blocks.
+  - The three worker facts must be booleans, and `sales_data.transactions` is required.
+  - A field that starts a check (`worker_type`, `worker_facts`, `sales_data`, `claimed_collects_tax`, `tax_decision`) runs that check even when it is `null`, `undefined` or `""`, and the check blocks. `state` starts no check: on a `hire` intent, `state: null` does not run the nexus check, and the checks that do run decide the result.
+  - The result has a new `checks_run` list of the checks that started.
+- **npm `ClassificationGuard.verifyWorkerStatus`** returns `null` for ambiguous facts or a non-boolean argument, where it returned `CONTRACTOR`. Treat `null` as "manual review required".
+- **npm `NexusGuard.checkNexus`.** Pass `transactions` for a state with a count threshold (NY); it defaulted to 0.
 
 ### Security
 - **`PayrollGuard.verify_fica_tax` certified a Social Security figure that skipped the wage base (GHSA-x4rh-4vcm-mgj7).** `gross_ytd` is the year-to-date gross with this period included. When it was below `current_gross`, the earlier year-to-date gross came out negative. The guard then skipped the wage base, or applied it to more than the wage base, and certified that figure: for one $500,000 payment it certified $31,000.00 with `gross_ytd=0` and $29,518.20 with `gross_ytd=200000`, where the tax is $10,918.20. A negative amount certified a negative tax. Such inputs now fail closed: `gross_ytd` must be at least `current_gross`, and all three amounts must be non-negative. The calculation was the same since 0.1.0. `TaxPreFlight`, `TaxVerifier` and the Gusto interceptor do not call it; it is reached by calling `PayrollGuard` directly.
@@ -52,7 +67,7 @@ All notable changes to this project will be documented in this file.
 - **Composite results.** `report_view` admits the action's checks followed by the other checks the intent claimed, in a fixed order. It still refuses a composite with none of the action's checks, with a check repeated, or with checks in another order.
 
 ### Behaviour change (npm)
-- **Actions.** `audit` requires `action`, as the Python SDK does. `"hire"` or `"economic_nexus"` chooses the first check, and the Python SDK's aliases are accepted. The other check also runs when its own fields are present, so no claim in the intent is ignored: classification for `worker_type` or `worker_facts`, nexus for `sales_data`, `claimed_collects_tax` or `tax_decision` (not `state`, which a hire intent may carry). The Python SDK does the same (#108), but it treats a field set to `None` or `""` as absent; the TypeScript SDK runs that field's check for `null`, `undefined` or `""` too, and blocks. A missing or other action blocks: a nexus intent that used to work without `action` must now pass `action: "economic_nexus"`. A field that cannot be read (a throwing getter or proxy) blocks instead of throwing. The other check, when found, still runs and reports its own block. Which other check runs is decided from the fields the intent stores before any of them is read, the action included. A field whose stored state cannot be taken (a proxy trap) blocks the intent as unreadable, and if it belongs to the other check, that check runs too. When a field is read, its descriptor must still be the one taken before the audit (its value or accessors and its flags) and the value read must agree with it, the fields inside a `worker_facts` or `sales_data` returned by a getter, or returned by a proxy as another object, included; a field added, removed or rewritten by the end of the audit blocks too: `The intent changed while it was audited.` A `Proxy` whose descriptor trap changes the intent while it runs is outside this guarantee.
+- **Actions.** `audit` requires `action`, as the Python SDK does. `"hire"` or `"economic_nexus"` chooses the first check, and the Python SDK's aliases are accepted. The other check also runs when its own fields are present, so no claim for either check is ignored: classification for `worker_type` or `worker_facts`, nexus for `sales_data`, `claimed_collects_tax` or `tax_decision` (not `state`, which a hire intent may carry). The Python SDK does the same (#108), but it treats a field set to `None` or `""` as absent; the TypeScript SDK runs that field's check for `null`, `undefined` or `""` too, and blocks. A missing or other action blocks: a nexus intent that used to work without `action` must now pass `action: "economic_nexus"`. A field that cannot be read (a throwing getter or proxy) blocks instead of throwing. The other check, when found, still runs and reports its own block. Which other check runs is decided from the fields the intent stores before any of them is read, the action included. A field whose stored state cannot be taken (a proxy trap) blocks the intent as unreadable, and if it belongs to the other check, that check runs too. When a field is read, its descriptor must still be the one taken before the audit (its value or accessors and its flags) and the value read must agree with it, the fields inside a `worker_facts` or `sales_data` returned by a getter, or returned by a proxy as another object, included; a field added, removed or rewritten by the end of the audit blocks too: `The intent changed while it was audited.` A `Proxy` whose descriptor trap changes the intent while it runs is outside this guarantee.
 - **`checks_run`.** `audit` returns `checks_run`: the checks that started, the action's first, including one whose field cannot be read. It names checks only; `allowed` and `blocks` give the outcome. It is empty when the intent is refused before a check is chosen: not an object, no supported action, or an action that cannot be read.
 - **Classification, as in Python.**
   - The three facts must be booleans.
@@ -62,6 +77,16 @@ All notable changes to this project will be documented in this file.
 - **`canonicalWorkerType`.** New export: `canonicalWorkerType(claim)` returns the claim's `WorkerType` or `null`.
 - **Transaction count.** `audit` requires `sales_data.transactions`. The `transactions` argument of `NexusGuard.checkNexus` may be left out only for a state without a count threshold; it defaulted to 0.
 - **`tax_decision`.** `"no_tax"` still reads as `claimed_collects_tax: false`. When present, it is now read and checked even next to `claimed_collects_tax`. Any other value, or `"no_tax"` with `claimed_collects_tax: true`, blocks. Before, it was ignored whenever `claimed_collects_tax` was given.
+
+### Documentation
+- The README states the `verify_fica_tax` input contract, lists the claim fields that select a check in `TaxPreFlight` (#108), and describes the npm SDK as of 0.4.0. The npm README covers the action rules, `checks_run`, and the block for an intent that changes while it is audited.
+
+### Known issues
+These are not fixed in 0.4.0:
+- #104: a VERIFIED result is not keyed. Do not admit one read from storage or from another service on its `proof_ref` alone.
+- #72: the set-off guards verify some prohibited set-offs.
+- #59, #74, #77, #86, #87, #88, #89, #90: statutory values and domain rules still to correct. `verify_fica_tax` still uses the 2025 wage base (#90).
+- #67: wrong-typed fields can raise instead of blocking in some guards.
 
 ### Tests
 - Python: 6854 passed (0.3.0: 3949).

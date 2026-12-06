@@ -318,7 +318,7 @@ class TestNoAdvisoryOnABlockedRun:
 
     def test_the_composite_carries_none(self):
         result = _diagnose(self.INTENT)
-        assert result.status is not TaxDiagnosticStatus.VERIFIED
+        assert result.status is TaxDiagnosticStatus.BLOCKED
         assert result.developer_fields["advisories"] == []
 
     def test_the_view_ignores_one_written_into_a_refused_result(self):
@@ -861,7 +861,7 @@ class TestKeysMustBeText:
         expected = _refusal(f"a key is not text ({type(key).__name__})")
         assert TaxPreFlight().audit_transaction(intent)["blocks"] == expected
         result = TaxPreFlight().audit_transaction_diagnostic(intent)
-        assert result.status is not TaxDiagnosticStatus.VERIFIED
+        assert result.status is TaxDiagnosticStatus.BLOCKED
         assert TaxPreFlight.report_view(result)["blocks"] == expected
 
     def test_a_key_that_later_stands_for_a_text_key_is_refused(self):
@@ -989,7 +989,7 @@ class TestOnlyTypesTheAuditReads:
         expected = _other_type_refusal(value)
         assert TaxPreFlight().audit_transaction(intent)["blocks"] == expected
         result = TaxPreFlight().audit_transaction_diagnostic(intent)
-        assert result.status is not TaxDiagnosticStatus.VERIFIED
+        assert result.status is TaxDiagnosticStatus.BLOCKED
         assert TaxPreFlight.report_view(result)["blocks"] == expected
 
     def test_an_amount_that_reads_differently_is_refused_before_any_check(self):
@@ -1009,7 +1009,7 @@ class TestOnlyTypesTheAuditReads:
         for intent, kind in ((invoice, "_ClaimsText"), (gains, "_ClaimsText"), (category, "_ClassRaises")):
             expected = _refusal(f"a value is of type {kind}, which the audit does not read")
             assert TaxPreFlight().audit_transaction(intent)["blocks"] == expected
-            assert TaxPreFlight().audit_transaction_diagnostic(intent).status is not TaxDiagnosticStatus.VERIFIED
+            assert TaxPreFlight().audit_transaction_diagnostic(intent).status is TaxDiagnosticStatus.BLOCKED
 
     def test_the_types_it_reads_are_kept(self):
         snapshot = TaxPreFlight._snapshot({
@@ -1138,7 +1138,7 @@ def _key_at(where, key):
 def _both_refuse(intent, expected):
     assert TaxPreFlight().audit_transaction(intent)["blocks"] == expected
     result = TaxPreFlight().audit_transaction_diagnostic(intent)
-    assert result.status is not TaxDiagnosticStatus.VERIFIED
+    assert result.status is TaxDiagnosticStatus.BLOCKED
     assert TaxPreFlight.report_view(result)["blocks"] == expected
 
 

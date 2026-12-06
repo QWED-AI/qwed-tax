@@ -14,7 +14,7 @@ Minor release with behaviour changes. It closes a false VERIFIED result in `Payr
 - **npm `TaxPreFlight.audit` (#71).**
   - Pass `action`: `"hire"` or `"economic_nexus"`, or one of the Python SDK's aliases. A nexus intent that worked without it now blocks.
   - The three worker facts must be booleans, and `sales_data.transactions` is required.
-  - A field that starts a check (`worker_type`, `worker_facts`, `sales_data`, `claimed_collects_tax`, `tax_decision`) runs that check even when it is `null`, `undefined` or `""`, and the check blocks. `state` starts no check, so a `hire` intent with `state: null` is still allowed.
+  - A field that starts a check (`worker_type`, `worker_facts`, `sales_data`, `claimed_collects_tax`, `tax_decision`) runs that check even when it is `null`, `undefined` or `""`, and the check blocks. `state` starts no check: on a `hire` intent, `state: null` does not run the nexus check, and the checks that do run decide the result.
   - The result has a new `checks_run` list of the checks that started.
 - **npm `ClassificationGuard.verifyWorkerStatus`** returns `null` for ambiguous facts or a non-boolean argument, where it returned `CONTRACTOR`. Treat `null` as "manual review required".
 - **npm `NexusGuard.checkNexus`.** Pass `transactions` for a state with a count threshold (NY); it defaulted to 0.

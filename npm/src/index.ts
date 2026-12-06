@@ -47,22 +47,27 @@ type Slot = { target: object; key: string; descriptor: PropertyDescriptor | unde
 const UNTAKEN: unique symbol = Symbol("untaken");
 type Taken = Slot | typeof UNTAKEN;
 
-/**
- * Whether two descriptors are the same stored field: the same value and
- * writable flag, or the same getter and setter, and the same enumerable and
- * configurable flags (cubic on #107).
- */
-function sameField(a: PropertyDescriptor | undefined, b: PropertyDescriptor | undefined): boolean {
+/** Whether two descriptors hold the same content: the same value, or the same getter and setter. */
+function sameContent(a: PropertyDescriptor | undefined, b: PropertyDescriptor | undefined): boolean {
     if (a === undefined || b === undefined) {
         return a === b;
     }
-    if (a.enumerable !== b.enumerable || a.configurable !== b.configurable) {
-        return false;
-    }
     if ("value" in a || "value" in b) {
-        return "value" in a && "value" in b && a.writable === b.writable && Object.is(a.value, b.value);
+        return "value" in a && "value" in b && Object.is(a.value, b.value);
     }
     return a.get === b.get && a.set === b.set;
+}
+
+/**
+ * Whether two descriptors are the same stored field: the same content and
+ * the same writable, enumerable and configurable flags (cubic on #107).
+ */
+function sameField(a: PropertyDescriptor | undefined, b: PropertyDescriptor | undefined): boolean {
+    if (!sameContent(a, b)) {
+        return false;
+    }
+    return a === undefined || b === undefined
+        || (a.writable === b.writable && a.enumerable === b.enumerable && a.configurable === b.configurable);
 }
 
 /**
@@ -333,7 +338,7 @@ export class TaxPreFlight {
         // they are taken, and compared at the end, before the fields that
         // follow it (Devin, CodeRabbit on #107).
         const top = new Map<string, Taken>();
-        const storedInside = new Map<string, Map<string, Taken>>();
+        const storedInside = new Map<string, { container: object; taken: Map<string, Taken> }>();
         for (const key of WATCHED_FIELDS) {
             const slot = take(record, key);
             top.set(key, slot);
@@ -342,12 +347,13 @@ export class TaxPreFlight {
                 continue;
             }
             const container: unknown = slot.descriptor.value;
+            if (!isRecord(container)) {
+                continue;
+            }
             try {
-                if (isRecord(container)) {
-                    storedInside.set(key, takeAll(container, names));
-                }
+                storedInside.set(key, { container, taken: takeAll(container, names) });
             } catch {
-                storedInside.set(key, new Map(names.map((name): [string, Taken] => [name, UNTAKEN])));
+                storedInside.set(key, { container, taken: new Map(names.map((name): [string, Taken] => [name, UNTAKEN])) });
             }
         }
         // Each field is read once, from the intent itself (so a getter or
@@ -370,9 +376,35 @@ export class TaxPreFlight {
             return field;
         };
         const read = (key: string): Field => readTaken(top.get(key), record, key);
+        // A container read as the object stored is read against the fields
+        // taken above; one a getter returns has its fields taken now. A
+        // container read as another object (a proxy that wraps or copies
+        // the record it stores) has its own fields taken now too, before any
+        // is read, so its flags are compared with its own and the final
+        // comparison watches it as well as the stored record. Each of its
+        // fields must also hold what the stored record's field holds (the
+        // same value, or the same getter), whatever their flags (Devin,
+        // CodeRabbit on #107).
         const inside = (parent: string, container: Record<string, unknown>): ((name: string) => Field) => {
-            const taken = storedInside.get(parent) ?? takeAll(container, NESTED_FIELDS[parent]);
-            return (name) => readTaken(taken.get(name), container, name);
+            const stored = storedInside.get(parent);
+            if (stored !== undefined && stored.container === container) {
+                return (name) => readTaken(stored.taken.get(name), container, name);
+            }
+            const own = takeAll(container, NESTED_FIELDS[parent]);
+            if (stored === undefined) {
+                return (name) => readTaken(own.get(name), container, name);
+            }
+            return (name) => {
+                const kept = stored.taken.get(name);
+                const mine = own.get(name);
+                if (kept === undefined || kept === UNTAKEN || mine === undefined || mine === UNTAKEN) {
+                    throw new Error(UNREADABLE_INTENT);
+                }
+                if (!sameContent(kept.descriptor, mine.descriptor)) {
+                    changed = true;
+                }
+                return readTaken(mine, container, name);
+            };
         };
 
         const action = read("action");

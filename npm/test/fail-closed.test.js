@@ -845,3 +845,68 @@ test('flags set before the audit are part of the stored state', () => {
     Object.defineProperty(hidden, 'claimed_collects_tax', { enumerable: false });
     assert.deepEqual(TaxPreFlight.audit(hidden), { allowed: true, blocks: [], checks_run: ['economic_nexus'] });
 });
+
+// --- Review round 11: a record returned as another object -------------------
+
+const returnedAs = (base, parent, returned, onGet = {}) => new Proxy({ ...base }, {
+    get(target, key) {
+        if (Object.prototype.hasOwnProperty.call(onGet, key)) { onGet[key](); }
+        return key === parent ? returned(target[key]) : target[key];
+    },
+});
+
+test('a frozen record returned as a copy is not a change', () => {
+    // Devin on #107: the copy's flags differ from the frozen record's, and
+    // the copy was compared with the record's stored descriptors.
+    const nexus = returnedAs({ ...NEXUS_OK, sales_data: Object.freeze({ amount: 100, transactions: 0 }) }, 'sales_data', (v) => ({ ...v }));
+    assert.deepEqual(TaxPreFlight.audit(nexus), { allowed: true, blocks: [], checks_run: ['economic_nexus'] });
+    const hire = returnedAs({ ...HIRE_OK, worker_facts: Object.freeze({ ...EMPLOYEE_FACTS }) }, 'worker_facts', (v) => ({ ...v }));
+    assert.deepEqual(TaxPreFlight.audit(hire), { allowed: true, blocks: [], checks_run: ['worker_classification'] });
+});
+
+test('a returned record changed after it is read blocks', () => {
+    // CodeRabbit on #107: a proxy returns a separate sales_data with the
+    // stored fields; the state read raises its amount after the nested
+    // reads, and the final comparison watched only the stored record.
+    const sales = { amount: 100, transactions: 0 };
+    const nexus = returnedAs({ ...NEXUS_OK, sales_data: { amount: 100, transactions: 0 } }, 'sales_data', () => sales, {
+        state: () => { sales.amount = 600000; },
+    });
+    assert.deepEqual(TaxPreFlight.audit(nexus), { allowed: false, blocks: [CHANGED], checks_run: ['economic_nexus'] });
+
+    // The same for worker_facts, changed by the nexus check's state read.
+    const facts = { ...EMPLOYEE_FACTS };
+    const hire = returnedAs({ ...HIRE_OK, ...NEXUS_FIELDS, worker_facts: { ...EMPLOYEE_FACTS } }, 'worker_facts', () => facts, {
+        state: () => { facts.provides_tools = false; },
+    });
+    assert.deepEqual(TaxPreFlight.audit(hire), {
+        allowed: false, blocks: [CHANGED], checks_run: ['worker_classification', 'economic_nexus'],
+    });
+});
+
+test('a returned record must show the stored fields', () => {
+    // A field the stored record lacks, or holds with another value, blocks.
+    const added = returnedAs({ ...NEXUS_OK, sales_data: { amount: 100 } }, 'sales_data', () => ({ amount: 100, transactions: 0 }));
+    assert.ok(blocked(added).blocks.includes(CHANGED));
+    const lower = returnedAs({ ...NEXUS_BIG_FALSE }, 'sales_data', () => ({ amount: 100, transactions: 0 }));
+    assert.ok(blocked(lower).blocks.includes(CHANGED));
+    const flipped = returnedAs({ ...HIRE_OK, worker_type: '1099', worker_facts: { ...CONTRACTOR_FACTS } }, 'worker_facts', () => ({ ...EMPLOYEE_FACTS }));
+    assert.ok(blocked(flipped).blocks.includes(CHANGED));
+});
+
+test('a returned copy cannot replace a stored getter', () => {
+    // A copy shows amount 100 where the stored record has a getter giving
+    // 600000; the stored getter is not run again, so the copy blocks.
+    const sales = { transactions: 0 };
+    Object.defineProperty(sales, 'amount', { enumerable: true, configurable: true, get: () => 600000 });
+    const intent = returnedAs({ ...NEXUS_BIG_FALSE, sales_data: sales }, 'sales_data', () => ({ amount: 100, transactions: 0 }));
+    assert.ok(blocked(intent).blocks.includes(CHANGED));
+});
+
+test('a returned proxy whose descriptor disagrees with its reads blocks', () => {
+    // Its descriptor shows the stored 600000, its get trap gives 100.
+    const stored = { amount: 600000, transactions: 0 };
+    const lying = new Proxy(stored, { get: (target, key) => (key === 'amount' ? 100 : target[key]) });
+    const intent = returnedAs({ ...NEXUS_BIG_FALSE, sales_data: stored }, 'sales_data', () => lying);
+    assert.ok(blocked(intent).blocks.includes(CHANGED));
+});

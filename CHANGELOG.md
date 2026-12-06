@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Security
+- **`PayrollGuard.verify_fica_tax` certified a Social Security figure that skipped the wage base (GHSA-x4rh-4vcm-mgj7).** `gross_ytd` is the year-to-date gross with this period included. When it was below `current_gross`, the earlier year-to-date gross came out negative. The guard then skipped the wage base, or applied it to more than the wage base, and certified that figure: for one $500,000 payment it certified $31,000.00 with `gross_ytd=0` and $29,518.20 with `gross_ytd=200000`, where the tax is $10,918.20. A negative amount certified a negative tax. Such inputs now fail closed: `gross_ytd` must be at least `current_gross`, and all three amounts must be non-negative. The calculation was the same since 0.1.0. `TaxPreFlight`, `TaxVerifier` and the Gusto interceptor do not call it; it is reached by calling `PayrollGuard` directly.
 - **`TaxPreFlight` ignored claims outside the intent's action (#108).** Up to 0.3.0 it ran only the action's checks. A claim the intent carried for another check was not read, and `checks_not_run` did not list it. For example:
   - an `economic_nexus` intent with `worker_type: "1099"` and employee facts was allowed;
   - a `pay_invoice` intent with a speculative loss set off against salary was allowed.
@@ -63,7 +64,7 @@ All notable changes to this project will be documented in this file.
 - **`tax_decision`.** `"no_tax"` still reads as `claimed_collects_tax: false`. When present, it is now read and checked even next to `claimed_collects_tax`. Any other value, or `"no_tax"` with `claimed_collects_tax: true`, blocks. Before, it was ignored whenever `claimed_collects_tax` was given.
 
 ### Tests
-- Python: 6756 passed (0.3.0: 3949).
+- Python: 6854 passed (0.3.0: 3949).
 - npm: 357 passed (0.3.0: 31).
 
 ## [0.3.0] - 2026-12-05

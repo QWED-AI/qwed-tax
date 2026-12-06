@@ -194,6 +194,8 @@ print(res.message)
 # -> "⚠️ Section 115BBH Alert: Loss from VDA (Crypto/NFT) cannot be set off against any other income. It must lapse."
 ```
 
+> ℹ️ `verify_fica_tax` reads `gross_ytd` as the year-to-date gross with this period included, so it must be at least `current_gross`. A `gross_ytd` below `current_gross`, or a negative amount, fails closed (`verified=False`).
+
 ## 🧾 Accounts Payable Verification
 `qwed-tax` verifies tax decisions in the Procure-to-Pay cycle for AI Agents:
 *   **Validation:** Checks GSTIN/VAT ID formats.

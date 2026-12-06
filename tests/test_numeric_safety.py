@@ -254,9 +254,19 @@ class TestPayrollExactness:
         assert "cannot be computed exactly" in result.message
 
     def test_fica_beyond_the_default_precision_is_computed(self):
-        # quantize raised InvalidOperation at about 1E+26 in the default context.
-        result = PayrollGuard().verify_fica_tax(Decimal("1000"), Decimal("1E+30"), Decimal("6.2E+28"))
+        # quantize ran in the default 28-digit context. An amount with more
+        # significant digits than that context holds is still taxed exactly.
+        amount = Decimal("1000.000000000000000000000000001")
+        result = PayrollGuard().verify_fica_tax(amount, amount, Decimal("62.00"))
         assert result.verified is True
+
+    def test_fica_period_gross_above_the_ytd_fails_closed(self):
+        # This used to certify 6.2E+28: a gross_ytd below current_gross made
+        # the earlier gross negative and the wage base was skipped
+        # (GHSA-x4rh-4vcm-mgj7).
+        result = PayrollGuard().verify_fica_tax(Decimal("1000"), Decimal("1E+30"), Decimal("6.2E+28"))
+        assert result.verified is False
+        assert "gross_ytd must include current_gross" in result.message
 
     def test_fica_capped_large_ytd_is_unchanged(self):
         result = PayrollGuard().verify_fica_tax(Decimal("1E+30"), Decimal("1E+30"), Decimal("10918.20"))

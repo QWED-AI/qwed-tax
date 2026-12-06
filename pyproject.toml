@@ -1,6 +1,6 @@
 [project]
 name = "qwed-tax"
-version = "0.3.0"
+version = "0.4.0"
 description = "The Verification Gate for AI-Generated Tax Decisions"
 authors = [
     {name = "QWED Team", email = "rahul@qwedai.tech"},

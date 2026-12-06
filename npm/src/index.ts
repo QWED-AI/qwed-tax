@@ -47,13 +47,20 @@ type Slot = { target: object; key: string; descriptor: PropertyDescriptor | unde
 const UNTAKEN: unique symbol = Symbol("untaken");
 type Taken = Slot | typeof UNTAKEN;
 
-/** Whether two descriptors store the same field: the same value, or the same accessors. */
+/**
+ * Whether two descriptors are the same stored field: the same value and
+ * writable flag, or the same getter and setter, and the same enumerable and
+ * configurable flags (cubic on #107).
+ */
 function sameField(a: PropertyDescriptor | undefined, b: PropertyDescriptor | undefined): boolean {
     if (a === undefined || b === undefined) {
         return a === b;
     }
+    if (a.enumerable !== b.enumerable || a.configurable !== b.configurable) {
+        return false;
+    }
     if ("value" in a || "value" in b) {
-        return "value" in a && "value" in b && Object.is(a.value, b.value);
+        return "value" in a && "value" in b && a.writable === b.writable && Object.is(a.value, b.value);
     }
     return a.get === b.get && a.set === b.set;
 }
@@ -345,11 +352,11 @@ export class TaxPreFlight {
         }
         // Each field is read once, from the intent itself (so a getter or
         // proxy gives the audit what it gives any reader). Its descriptor
-        // must still be the one taken above (the same value, or the same
-        // getter), and the value read must agree with it. So a getter that
-        // changes a field before it is read, or swaps another getter for a
-        // value, blocks the intent even if the change is undone later
-        // (CodeRabbit on #107).
+        // must still be the one taken above (sameField: the value or the
+        // accessors, and the flags), and the value read must agree with it.
+        // So a getter that changes a field or one of its flags before it is
+        // read, or swaps another getter for a value, blocks the intent even
+        // if the change is undone later (CodeRabbit, cubic on #107).
         const readTaken = (taken: Taken | undefined, target: Record<string, unknown>, key: string): Field => {
             if (taken === undefined || taken === UNTAKEN) {
                 throw new Error(UNREADABLE_INTENT);

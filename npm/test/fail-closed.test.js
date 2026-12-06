@@ -784,3 +784,64 @@ test('state is compared after the fields inside sales_data', () => {
     assert.deepEqual(TaxPreFlight.audit(intent), { allowed: false, blocks: [CHANGED], checks_run: ['economic_nexus'] });
     assert.equal(calls, 3);
 });
+
+// --- Review round 10: the whole descriptor must stay the one taken ----------
+
+const FLAGS = ['writable', 'enumerable', 'configurable'];
+
+test('a flag changed on a field before it is read blocks', () => {
+    // cubic on #107: only the value or the accessors were compared, so a
+    // getter could change a field's writable, enumerable or configurable
+    // flag and the audit would not see it.
+    for (const flag of FLAGS) {
+        const intent = withGetter(NEXUS_OK, 'action', (self) => {
+            Object.defineProperty(self, 'claimed_collects_tax', { [flag]: false });
+            return 'economic_nexus';
+        });
+        assert.deepEqual(TaxPreFlight.audit(intent), { allowed: false, blocks: [CHANGED], checks_run: ['economic_nexus'] }, flag);
+    }
+});
+
+test('a flag changed on a nested field before it is read blocks', () => {
+    for (const flag of FLAGS) {
+        const sales = { amount: 100, transactions: 0 };
+        const intent = withGetter({ ...NEXUS_OK, sales_data: sales }, 'action', () => {
+            Object.defineProperty(sales, 'amount', { [flag]: false });
+            return 'economic_nexus';
+        });
+        assert.ok(blocked(intent).blocks.includes(CHANGED), flag);
+    }
+});
+
+test('a flag changed on a getter field before it is read blocks', () => {
+    for (const flag of ['enumerable', 'configurable']) {
+        const intent = withGetter(NEXUS_OK, 'state', () => 'CA');
+        Object.defineProperty(intent, 'action', {
+            enumerable: true, configurable: true,
+            get() { Object.defineProperty(intent, 'state', { [flag]: false }); return 'economic_nexus'; },
+        });
+        assert.ok(blocked(intent).blocks.includes(CHANGED), flag);
+    }
+});
+
+test('a flag changed after a field is read blocks', () => {
+    // The state getter runs after action was read; the final comparison
+    // still sees the changed flag.
+    for (const flag of FLAGS) {
+        const intent = withGetter(NEXUS_OK, 'state', (self) => {
+            Object.defineProperty(self, 'action', { [flag]: false });
+            return 'CA';
+        });
+        assert.ok(blocked(intent).blocks.includes(CHANGED), flag);
+    }
+});
+
+test('flags set before the audit are part of the stored state', () => {
+    // No false positive: a frozen intent, or one with a hidden field,
+    // that does not change during the audit is read as it is.
+    const frozen = Object.freeze({ ...NEXUS_OK, sales_data: Object.freeze({ amount: 100, transactions: 0 }) });
+    assert.deepEqual(TaxPreFlight.audit(frozen), { allowed: true, blocks: [], checks_run: ['economic_nexus'] });
+    const hidden = { ...NEXUS_OK };
+    Object.defineProperty(hidden, 'claimed_collects_tax', { enumerable: false });
+    assert.deepEqual(TaxPreFlight.audit(hidden), { allowed: true, blocks: [], checks_run: ['economic_nexus'] });
+});

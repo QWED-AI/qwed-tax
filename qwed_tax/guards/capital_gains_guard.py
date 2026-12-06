@@ -30,7 +30,7 @@ class CapitalGainsGuard:
             days = (d2 - d1).days
         except (TypeError, ValueError) as exc:
             raise ValueError(
-                f"Invalid date format. Expected YYYY-MM-DD, got '{purchase_date}' and '{sale_date}'."
+                f"Invalid date format. Expected YYYY-MM-DD, got '{safe_text(purchase_date)}' and '{safe_text(sale_date)}'."
             ) from exc
         # A negative holding period is no holding period: it was read as
         # STCG and could be verified (#105).
@@ -48,7 +48,7 @@ class CapitalGainsGuard:
         }
 
         if not isinstance(asset_type, str) or not asset_type.strip():
-            raise ValueError(f"Unknown asset type '{asset_type}'. Known types: equity, real_estate, debt, debt_fund.")
+            raise ValueError(f"Unknown asset type '{safe_text(asset_type)}'. Known types: equity, real_estate, debt, debt_fund.")
 
         asset_key = asset_type.strip().lower()
 
@@ -58,7 +58,7 @@ class CapitalGainsGuard:
             return "STCG"
 
         if asset_key not in thresholds:
-            raise ValueError(f"Unknown asset type '{asset_type}'. Known types: equity, real_estate, debt, debt_fund.")
+            raise ValueError(f"Unknown asset type '{safe_text(asset_type)}'. Known types: equity, real_estate, debt, debt_fund.")
 
         limit = thresholds[asset_key]
         return "LTCG" if days > limit else "STCG"

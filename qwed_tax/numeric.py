@@ -46,13 +46,30 @@ def parse_decimal_field(value: Any, field_name: str) -> Tuple[Optional[Decimal],
 
     try:
         parsed = Decimal(str(value))
-    except (InvalidOperation, ValueError):
+    except Exception:
+        # Not a number, or an object whose own __str__ raises: neither has
+        # a numeric value, and this never raises (#109 review).
         return None, f"{field_name} must be a numeric value."
 
     if not parsed.is_finite():
         return None, f"{field_name} must be a finite numeric value."
 
     return parsed, None
+
+
+def _plain_text(value: Any, kind: type) -> str:
+    """str(value), read through the base type for text and numbers."""
+    if kind is bool or value is None:
+        return str(value)
+    if issubclass(kind, str):
+        return str.__str__(value)
+    if issubclass(kind, int):
+        return int.__repr__(value)
+    if issubclass(kind, float):
+        return float.__repr__(value)
+    if issubclass(kind, Decimal):
+        return Decimal.__str__(value)
+    return str.__str__(str(value))
 
 
 def parse_decimal_input(value: Any, field_name: str) -> Decimal:
@@ -169,17 +186,29 @@ def same_decimal_values(values: Iterable[Any]) -> bool:
     return bool(parsed) and all(item == parsed[0] for item in parsed)
 
 
+# What safe_text() shows for a value whose own __str__ raises.
+_UNSHOWN = "<value that cannot be shown>"
+
+
 def safe_text(value: Any, limit: int = 100) -> str:
     """A short text form of a caller-supplied value, for traces and messages.
 
     str() of an int past the interpreter's digit limit raises ValueError, so
     an error path that echoes the raw input could raise again; this never
-    raises and never returns more than `limit` characters.
+    raises and never returns more than `limit` characters. A subclass of
+    str, int, float or Decimal is shown as its plain value (the base type's
+    own conversion), and a value whose own __str__ raises, or returns a str
+    subclass, cannot make this raise (cubic, CodeRabbit on #109).
     """
+    kind = type(value)
     try:
-        text = str(value)
+        text = _plain_text(value, kind)
     except ValueError:
-        return f"<{type(value).__name__} too large to display>"
+        if issubclass(kind, int):
+            return "<int too large to display>"
+        return _UNSHOWN
+    except Exception:
+        return _UNSHOWN
     return text if len(text) <= limit else text[:limit] + "..."
 
 

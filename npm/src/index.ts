@@ -291,7 +291,9 @@ export class TaxPreFlight {
      * - The action's check runs first. The other check also runs when its
      *   fields are present: classification for `worker_type` or
      *   `worker_facts`, nexus for `sales_data`, `claimed_collects_tax` or
-     *   `tax_decision`. The Python SDK runs only the action's check.
+     *   `tax_decision`, as in the Python SDK (#108). A field set to null,
+     *   undefined or "" is present here; Python treats None and "" as
+     *   absent.
      * - Only the intent's own properties count, and each field is read once.
      * - A field that cannot be read (a getter or proxy that throws) blocks.
      * - The intent must not change while it is audited. The stored state

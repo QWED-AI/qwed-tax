@@ -170,9 +170,9 @@ for (const action of UNSUPPORTED_ACTIONS) {
 }
 
 // #71: a claim in the intent is never ignored. The action's check runs
-// first; the other check runs too when its own fields are present. The
-// Python SDK runs only the action's check, so the TypeScript SDK is
-// stricter here.
+// first; the other check runs too when its own fields are present, as in
+// the Python SDK (#108). A field set to null, undefined or "" is present
+// here; Python treats None and "" as absent, so this SDK is stricter there.
 test('a check whose fields are present runs after the action check', () => {
     const hire = blocked({ action: 'hire', ...NEXUS_FIELDS }, /worker_facts must be an object/);
     assert.deepEqual(hire.checks_run, ['worker_classification', 'economic_nexus']);

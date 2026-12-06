@@ -14,6 +14,7 @@ from qwed_tax.numeric import (
     decimal_text,
     exact_arithmetic,
     parse_decimal_input,
+    safe_text,
     same_decimal_values,
     within_exact_range,
 )
@@ -162,7 +163,7 @@ class TDSGuard:
         if not rule:
             return {
                 "verified": False,
-                "error": f"No TDS rule configured for service type '{service_type}'. Cannot verify — block pending rule configuration.",
+                "error": f"No TDS rule configured for service type '{safe_text(service_type)}'. Cannot verify — block pending rule configuration.",
             }
 
         try:

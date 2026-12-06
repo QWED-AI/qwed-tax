@@ -22,9 +22,23 @@ class SpeculationGuard:
         F&O == Non-Speculative (Business).
         Delivery == Capital Gains.
         """
+        # The real type and the plain text, as the other guards read text
+        # (#103). A source that is not text is refused instead of raising
+        # (CodeRabbit on #109).
+        for label, source in (("Loss source", loss_source), ("Profit source", profit_source)):
+            if not issubclass(type(source), str):
+                return {
+                    "verified": False,
+                    "error": f"{label} must be text, not {type(source).__name__}.",
+                    "fix": 'Pass each trading source as a name, such as "intraday" or "f&o".',
+                    "audit_trace": build_trace(
+                        SPECULATIVE_43_5, "INVALID_INPUT",
+                        {"loss_source": safe_text(loss_source), "profit_source": safe_text(profit_source)},
+                    ),
+                }
         # Normalize inputs
-        loss_source = loss_source.lower()
-        profit_source = profit_source.lower()
+        loss_source = str.__str__(loss_source).lower()
+        profit_source = str.__str__(profit_source).lower()
         # Bounded, so the loss amount echoed in the result cannot expand into
         # megabytes of text (#68). The reason is a fixed message.
         parsed_loss_amount, loss_reason = parse_bounded_decimal_field(loss_amount, "loss_amount")

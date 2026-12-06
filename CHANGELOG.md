@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Security
+- **`TaxPreFlight` ignored claims outside the intent's action (#108).** Up to 0.3.0 it ran only the action's checks. A claim the intent carried for another check was not read, and `checks_not_run` did not list it. For example:
+  - an `economic_nexus` intent with `worker_type: "1099"` and employee facts was allowed;
+  - a `pay_invoice` intent with a speculative loss set off against salary was allowed.
+
+  These intents now block.
+- **Values were read through the caller's own methods.** On 0.3.0 each of these was allowed:
+  - a `sales_data` dict subclass whose `__getitem__` gave `"100"` over a stored `"600000"`, with `claimed_collects_tax: False`;
+  - a `float` or `Decimal` subclass amount of 600000 whose `__str__` and comparisons gave 100, with `claimed_collects_tax: False`;
+  - an `expense_category` stored as `"PERSONAL_CONSUMPTION"` whose own `strip()` and `upper()` gave `"OFFICE_SUPPLIES"`, which was given ITC;
+  - a `hire` intent with `worker_type: "1099"` and employee facts, plus an object key that hashes as `"worker_type"` and later compares equal to it, so the lookup found its `"W2"`.
+
+  The audit now reads one plain copy of the intent, and refuses a key that is not text (see Behaviour change).
 - **npm `TaxPreFlight.audit` fails closed (#71).** Up to 0.3.0 it allowed:
   - `{}`, a string intent, an intent with only unrelated fields, and an unsupported `action` such as `"pay_invoice"`;
   - a worker claim with no facts, facts with no claim, and a missing or falsy claim;
@@ -14,8 +26,32 @@ All notable changes to this project will be documented in this file.
   `audit(null)` threw `TypeError`. All of these now block.
 - **npm `NexusGuard.checkNexus`.** It upper-cases only ASCII state codes. The fl ligature (U+FB02) was verified as Florida; the Python guard has refused it since 0.3.0.
 
+### Fixed
+- **A set-off source that is not text raised.** `loss_head` or `offset_head` set to `False`, a number, a list or bytes passed every field check, then raised in `SpeculationGuard` (`False.lower()`) instead of returning a blocked result. With #108 this could happen on any action. Such a source is now refused, and a `str` subclass is read as its plain text.
+- **A value whose own methods raise made the audit raise.** These places called the value's own methods, so the audit raised instead of returning a blocked result. Each one happened on 0.3.0 for the action's own checks, and with #108 on any action:
+  - the field check (`value != ""`), for every required field;
+  - `safe_text`, which echoes a refused input in a trace;
+  - `parse_decimal_field`, for every amount;
+  - the capital gains date and asset type messages, and the TDS service type message.
+
+  The field check now reads only the value's type and length, as the claim check does. `safe_text` and `parse_decimal_field` never raise, and the three messages use `safe_text`. `safe_text` also shows a `str`, `int`, `float` or `Decimal` subclass as its plain value.
+
+### Behaviour change
+- **Claimed checks run whatever the action (#108).** The action's checks run first. Then every other check whose own claim fields are present runs, and must pass. The claim fields and the fields that do not start a check are listed in the README.
+  - A field set to `None` or `""` does not select a check. Only its type and length are read, never its own `__eq__`, so an object that says it equals `""` is still a value. A selected check may still refuse `""` in a field it reads.
+  - An intent that carried another check's fields and passed now blocks until those fields verify or are removed.
+- **Inside an action.** A check whose claim field is present runs even when its other trigger fields are missing, and then blocks as incomplete. For example, `trade_tax` with a set-off claim plus `claimed_rate` blocks. Such a check used to be skipped and listed in `checks_not_run`.
+- **`tax_decision`.** When present (not `None` or `""`), it is read and checked: it must be exactly `"no_tax"`, and `"no_tax"` with `claimed_collects_tax: True` is a contradiction. Either blocks.
+- **`checks_not_run`.** When the audit stops before any check starts (missing fields, an unsupported round, no handler, or none of the action's checks), `checks_not_run` lists the action's checks and every claimed check of another action.
+- **One snapshot.** The audit reads one plain copy of the intent. Dicts, lists and tuples, nested ones included, are rebuilt from their stored entries, and text keys (a `str` subclass included) become plain text. A `str`, `int`, `float` or `Decimal` subclass becomes its plain value, as `proof_ref` hashing reads it; `bool` and `None` stay as they are. Claim selection, the field gates and the handlers see the same values, whatever a subclass's own methods do, and a change the caller makes to its objects after the copy is taken is not seen.
+  - The intent is refused when it holds a value of any other type (bytes, a `date`, a `numpy.int64`, an object), has a key that is not text, is nested more than 100 levels deep (a cyclic value included), holds more than 100,000 values, or has two keys of the same text in one dict. The bounds are the ones `proof_ref` hashing already uses. Such an object was read through its own methods, so it could raise, only claim `str` through `__class__`, or give two checks two different amounts. Convert such values to text or numbers first.
+  - The copy runs none of the caller's code, so nothing on the same thread can change the intent while it is taken. A refused type's name is read from the type itself and copied into plain text, so neither a metaclass that defines `__name__` nor a name whose class leaves `str` out of its `mro()` runs any code. Do not change an intent from another thread while it is audited.
+  - A `str` subclass is read as its stored text everywhere, as the guards have read text since #103. So an `investment_round` given as a `str` subclass holding exactly `"convertible_note"` is that round; 0.3.0 refused any `str` subclass there.
+- **Advisories.** A blocked result carries no advisory, as 0.3.0 intends. With several checks in one run, `invoice_tds` could pass and give the deduction to make while another check blocked.
+- **Composite results.** `report_view` admits the action's checks followed by the other checks the intent claimed, in a fixed order. It still refuses a composite with none of the action's checks, with a check repeated, or with checks in another order.
+
 ### Behaviour change (npm)
-- **Actions.** `audit` requires `action`, as the Python SDK does. `"hire"` or `"economic_nexus"` chooses the first check, and the Python SDK's aliases are accepted. The other check also runs when its own fields are present, so no claim in the intent is ignored: classification for `worker_type` or `worker_facts`, nexus for `sales_data`, `claimed_collects_tax` or `tax_decision` (not `state`, which a hire intent may carry). The Python SDK runs only the action's check, so the TypeScript SDK is stricter here. A missing or other action blocks: a nexus intent that used to work without `action` must now pass `action: "economic_nexus"`. A field that cannot be read (a throwing getter or proxy) blocks instead of throwing. The other check, when found, still runs and reports its own block. Which other check runs is decided from the fields the intent stores before any of them is read, the action included. A field whose stored state cannot be taken (a proxy trap) blocks the intent as unreadable, and if it belongs to the other check, that check runs too. When a field is read, its descriptor must still be the one taken before the audit (its value or accessors and its flags) and the value read must agree with it, the fields inside a `worker_facts` or `sales_data` returned by a getter, or returned by a proxy as another object, included; a field added, removed or rewritten by the end of the audit blocks too: `The intent changed while it was audited.` A `Proxy` whose descriptor trap changes the intent while it runs is outside this guarantee.
+- **Actions.** `audit` requires `action`, as the Python SDK does. `"hire"` or `"economic_nexus"` chooses the first check, and the Python SDK's aliases are accepted. The other check also runs when its own fields are present, so no claim in the intent is ignored: classification for `worker_type` or `worker_facts`, nexus for `sales_data`, `claimed_collects_tax` or `tax_decision` (not `state`, which a hire intent may carry). The Python SDK does the same (#108), but it treats a field set to `None` or `""` as absent; the TypeScript SDK runs that field's check for `null`, `undefined` or `""` too, and blocks. A missing or other action blocks: a nexus intent that used to work without `action` must now pass `action: "economic_nexus"`. A field that cannot be read (a throwing getter or proxy) blocks instead of throwing. The other check, when found, still runs and reports its own block. Which other check runs is decided from the fields the intent stores before any of them is read, the action included. A field whose stored state cannot be taken (a proxy trap) blocks the intent as unreadable, and if it belongs to the other check, that check runs too. When a field is read, its descriptor must still be the one taken before the audit (its value or accessors and its flags) and the value read must agree with it, the fields inside a `worker_facts` or `sales_data` returned by a getter, or returned by a proxy as another object, included; a field added, removed or rewritten by the end of the audit blocks too: `The intent changed while it was audited.` A `Proxy` whose descriptor trap changes the intent while it runs is outside this guarantee.
 - **`checks_run`.** `audit` returns `checks_run`: the checks that started, the action's first, including one whose field cannot be read. It names checks only; `allowed` and `blocks` give the outcome. It is empty when the intent is refused before a check is chosen: not an object, no supported action, or an action that cannot be read.
 - **Classification, as in Python.**
   - The three facts must be booleans.
@@ -27,6 +63,7 @@ All notable changes to this project will be documented in this file.
 - **`tax_decision`.** `"no_tax"` still reads as `claimed_collects_tax: false`. When present, it is now read and checked even next to `claimed_collects_tax`. Any other value, or `"no_tax"` with `claimed_collects_tax: true`, blocks. Before, it was ignored whenever `claimed_collects_tax` was given.
 
 ### Tests
+- Python: 6756 passed (0.3.0: 3949).
 - npm: 357 passed (0.3.0: 31).
 
 ## [0.3.0] - 2026-12-05

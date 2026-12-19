@@ -1,7 +1,7 @@
 [project]
 name = "qwed-tax"
 version = "0.4.0"
-description = "The Verification Gate for AI-Generated Tax Decisions"
+description = "Verification gate for AI-made tax decisions in the US and India: classification, withholding and set-off rules, checked with Z3 and exact decimals. Not a calculator or a filing platform."
 authors = [
     {name = "QWED Team", email = "rahul@qwedai.tech"},
 ]
